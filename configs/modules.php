@@ -58,6 +58,7 @@ return [
 	'ModuleList.bbCode'       => boolField('config_label_ModuleList.bbCode', true),
 	'ModuleList.wordFilter'   => boolField('config_label_ModuleList.wordFilter', true),
 	'ModuleList.countryFlags' => boolField('config_label_ModuleList.countryFlags', false),
+	'ModuleList.proxyCheck'   => boolField('config_label_ModuleList.proxyCheck', false),
 	'ModuleList.antiFlood'    => boolField('config_label_ModuleList.antiFlood', true),
 	'ModuleList.fieldTraps'   => boolField('config_label_ModuleList.fieldTraps', true),
 	'ModuleList.readOnly'     => boolField('config_label_ModuleList.readOnly', false),

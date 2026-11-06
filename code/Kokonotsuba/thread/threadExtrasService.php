@@ -23,24 +23,28 @@ class threadExtrasService {
 		private string $displayIpTable,
 		private string $noteTable,
 		private string $threadThemeTable,
+		private string $proxyCheckTable,
 	) {}
 
 	/**
-	 * Copy the votes, flag, shown address and staff notes of every copied post onto its copy.
+	 * Copy the votes, flag, shown address, staff notes and proxy check of every copied post onto its copy.
 	 *
 	 * @param array $postUidMap Original post uid => new post uid.
 	 * @return void
 	 */
 	public function copyPostExtras(array $postUidMap): void {
+		// table => its auto-increment column, dropped from the copies ('' when it has none)
 		$tables = [
-			$this->soudaneTable,
-			$this->countryFlagTable,
-			$this->displayIpTable,
-			$this->noteTable,
+			$this->soudaneTable => 'id',
+			$this->countryFlagTable => 'id',
+			$this->displayIpTable => 'id',
+			$this->noteTable => 'id',
+			// keyed on post_uid alone
+			$this->proxyCheckTable => '',
 		];
 
-		foreach ($tables as $table) {
-			$this->copierFor($table)->copyRowsToNewKeys('post_uid', $postUidMap, 'id');
+		foreach ($tables as $table => $autoColumn) {
+			$this->copierFor($table)->copyRowsToNewKeys('post_uid', $postUidMap, $autoColumn);
 		}
 	}
 

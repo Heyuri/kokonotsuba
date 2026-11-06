@@ -15,6 +15,7 @@ global/.installed
 # Runtime log, written by the app
 global/error.log
 global/front-page-cache/
+global/proxy-lists/
 
 # Per-board storage (thread cache, online counter, ...) written at runtime; the example keeps the directory
 global/board-storages/*

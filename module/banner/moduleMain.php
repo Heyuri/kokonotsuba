@@ -87,8 +87,6 @@ class moduleMain extends abstractModuleMain {
 		$this->listenAboveThreadsGlobal('onRenderAboveThreadArea');
 		$this->listenBelowThreadsGlobal('onRenderBelowThreadArea');
 
-		// How a reader reaches the banner listing and, where a preset takes them, its submit form.
-		$this->addTopLink($this->modulePageUrl, _T('banner_toplink'));
 		$this->listenModuleHeader('onModuleHeaderStylesheet');
 	}
 
@@ -300,6 +298,7 @@ class moduleMain extends abstractModuleMain {
 			'{$UPLOAD_BUTTON}' => _T('banner_submit_button'),
 			'{$REQUIREMENTS}' => array_map(fn (string $rule): array => ['{$RULE}' => sanitizeStr($rule)], $preset->requirements()),
 			'{$USES_LINK}' => $preset->usesLink ? '1' : '',
+			'{$COLUMN_COUNT}' => $preset->usesLink ? '3' : '2',
 			'{$ALLOW_SUBMISSIONS}' => $preset->allowSubmissions ? '1' : '',
 			'{$STATUS_MESSAGE}' => $statusMessage,
 			'{$ROWS}' => $rows,

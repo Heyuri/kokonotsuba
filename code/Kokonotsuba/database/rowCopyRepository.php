@@ -16,7 +16,7 @@ class rowCopyRepository extends baseRepository {
 	 *
 	 * @param string $keyColumn  Column holding the key being remapped.
 	 * @param array  $keyMap     Old key => new key.
-	 * @param string $autoColumn Auto-increment column, dropped from the copies.
+	 * @param string $autoColumn Auto-increment column, dropped from the copies; '' when there is none.
 	 * @return void
 	 */
 	public function copyRowsToNewKeys(string $keyColumn, array $keyMap, string $autoColumn): void {
@@ -45,7 +45,9 @@ class rowCopyRepository extends baseRepository {
 			}
 
 			foreach ($rows as $row) {
-				unset($row[$autoColumn]);
+				if ($autoColumn !== '') {
+					unset($row[$autoColumn]);
+				}
 				$row[$keyColumn] = $newKey;
 				$this->insert($row);
 			}

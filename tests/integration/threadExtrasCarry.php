@@ -143,6 +143,8 @@ $pdo->exec(
 $pdo->exec("INSERT INTO `{$tableNames['COUNTRY_FLAG_TABLE']}` (post_uid, country) VALUES (1, 'jp')");
 $pdo->exec("INSERT INTO `{$tableNames['DISPLAY_IP_TABLE']}` (post_uid, ip_part) VALUES (2, '10.0.0.x')");
 $pdo->exec("INSERT INTO `{$tableNames['NOTE_TABLE']}` (post_uid, note_text) VALUES (1, 'keep an eye on this')");
+// proxyConnectionType: 3 tor, 2 vpn
+$pdo->exec("INSERT INTO `{$tableNames['PROXY_CHECK_TABLE']}` (post_uid, connection_type, checked_at) VALUES (1, 3, '2026-11-06 12:00:00'), (2, 2, '2026-11-06 12:00:00')");
 
 $insertTheme = $pdo->prepare(
 	"INSERT INTO `{$tableNames['THREAD_THEMES_TABLE']}` (thread_uid, background_hex_color, raw_styling)
@@ -158,6 +160,7 @@ $extras = new threadExtrasService(
 	$tableNames['DISPLAY_IP_TABLE'],
 	$tableNames['NOTE_TABLE'],
 	$tableNames['THREAD_THEMES_TABLE'],
+	$tableNames['PROXY_CHECK_TABLE'],
 );
 
 $countFor = static function (string $table, string $column, mixed $value) use ($pdo, $tableNames): int {
@@ -199,6 +202,12 @@ testCase('the country flag follows the post', function () use ($valueFor) {
 
 testCase('the shown address follows the post', function () use ($valueFor) {
 	assertSameValue('10.0.0.x', (string)$valueFor('DISPLAY_IP_TABLE', 'ip_part', 'post_uid', 4), 'copied ip part');
+});
+
+testCase('the proxy check follows the post', function () use ($valueFor) {
+	assertSameValue('3', (string)$valueFor('PROXY_CHECK_TABLE', 'connection_type', 'post_uid', 3), 'copied tor verdict');
+	assertSameValue('2', (string)$valueFor('PROXY_CHECK_TABLE', 'connection_type', 'post_uid', 4), 'copied vpn verdict');
+	assertSameValue('2026-11-06 12:00:00', (string)$valueFor('PROXY_CHECK_TABLE', 'checked_at', 'post_uid', 3), 'check time kept');
 });
 
 testCase('staff notes follow the post', function () use ($valueFor) {

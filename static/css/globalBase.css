@@ -625,6 +625,12 @@ a.linkjs {
 
 /* Settings */
 
+/* The window sizes to its contents, so this sets its width; capped to the viewport. */
+
+#settcontents {
+	width: min(46em, calc(100vw - 2em));
+}
+
 #settabs {
 	padding: 0.5em;
 	padding-bottom: 0;
@@ -650,15 +656,24 @@ a.linkjs {
 	user-select: none;
 }
 
-/* General tab: fixed height, scroll overflow */
+/* General tab: fixed height, scroll overflow; sections wrap two to a row when there is room. */
 
 #settarea.settarea_general {
-	height: 420px;
-	max-height: calc(100vh - 5em);
+	flex-direction: row;
+	flex-wrap: wrap;
+	align-content: flex-start;
+	column-gap: 1em;
+	height: min(36em, calc(100vh - 8em));
+	max-height: calc(100vh - 8em);
 }
 
 #settarea > .settsection {
 	flex-direction: column;
+}
+
+#settarea.settarea_general > .settsection {
+	flex: 1 1 18em;
+	min-width: 0;
 }
 
 .settsection label {

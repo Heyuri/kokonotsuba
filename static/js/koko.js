@@ -1091,14 +1091,8 @@ const kkjs = {
 			win.remove();
 			return;
 		}
-		var offs = el.getBoundingClientRect();
-		var d = $doc.documentElement;
-		win = new kkwmWindow("Settings", {
-			x: offs.right - 125,
-			y: offs.bottom + 10,
-			w: 300,
-			h: 400,
-		});
+		// no x/y: kkwmWindow centres it on its real size; the size itself comes from #settcontents
+		win = new kkwmWindow("Settings", { w: 720, h: 560 });
 		win.div.innerHTML+= '<div id="settcontents"><div id="settabs"><a href="javascript:kkjs.sett_tab(\'general\');" id="settab_general">General</a></div>'+
 			'<hr class="hrThin">'+
 			'<div id="settarea"></div></div>';

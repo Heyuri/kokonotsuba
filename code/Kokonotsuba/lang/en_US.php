@@ -251,6 +251,12 @@ $language['posts_itt_display_ip'] = "Posts in this thread will display IP addres
 // countryFlags
 $language['posts_itt_display_flag'] = "Posts in this thread will display country flags.";
 
+// proxyCheck
+$language['proxy_check_tor'] = 'Tor exit node';
+$language['proxy_check_vpn'] = 'VPN or datacenter address';
+$language['proxy_check_bare'] = 'Bare connection';
+$language['proxy_check_unknown'] = 'Not checked (proxy lists were not loaded)';
+
 // mainscript.js // regist_withoutcomment,regist_upload_notsupport,js_convert_sakura
 $language['js_convert_sakura']			= 'Big5 sakura Japanese characters detected, please try to convert to standard one.';
 
@@ -611,7 +617,6 @@ $language['banner_preset_ad'] = 'Banner ad';
 $language['banner_preset_board'] = 'Board banner';
 $language['banner_preset_all'] = 'All banners';
 $language['banner_alert_label'] = 'Banners';
-$language['banner_toplink'] = 'Banners';
 $language['banner_alert_title'] = 'Submitted banners awaiting approval';
 
 // staffNav module
@@ -929,6 +934,11 @@ $language['config_option_modules.countryFlags.FLAG_MODE.1'] = 'Shown; posters hi
 $language['config_option_modules.countryFlags.FLAG_MODE.2'] = 'Hidden; posters show theirs with "flag"';
 $language['config_desc_modules.countryFlags.DISPLAYFLAG_TOGGLE'] = 'When flags are hidden by default, let OPs show flags on every post in their thread with "displayflag" in the email field.';
 
+// module/proxyCheck/config.php
+$language['config_desc_modules.proxyCheck.TOR_LIST_URLS'] = 'Tor exit lists, one URL per line: plain address lists or Onionoo details JSON. IPv6 exits count for their whole /64.';
+$language['config_desc_modules.proxyCheck.VPN_LIST_URLS'] = 'Lists of VPN and datacenter addresses or CIDR ranges, one list URL per line.';
+$language['config_desc_modules.proxyCheck.REFRESH_HOURS'] = 'How often the lists are downloaded again. The refresh runs in the background after a post.';
+
 // module/deletedPosts/config.php
 $language['config_desc_modules.deletedPosts.DELETED_POSTS_TEMPLATE'] = 'Template used to render deleted posts.';
 $language['config_desc_modules.deletedPosts.PRUNE_TIME'] = 'How long deleted-post records are retained, in hours.';
@@ -1123,6 +1133,7 @@ $language['config_label_ModuleList.bbCode'] = 'BBCode';
 $language['config_label_ModuleList.emoji'] = 'Emoji';
 $language['config_label_ModuleList.wordFilter'] = 'Word filter';
 $language['config_label_ModuleList.countryFlags'] = 'Country flags';
+$language['config_label_ModuleList.proxyCheck'] = 'Proxy check icons';
 $language['config_label_ModuleList.antiFlood'] = 'Anti-flood';
 $language['config_label_ModuleList.fieldTraps'] = 'Field traps';
 $language['config_label_ModuleList.readOnly'] = 'Read-only';
@@ -1270,6 +1281,11 @@ $language['config_label_modules.blotter.BLOTTER_PREVIEW_AMOUNT'] = 'Blotter prev
 // module/countryFlags/config.php
 $language['config_label_modules.countryFlags.FLAG_MODE'] = 'Country flag mode';
 $language['config_label_modules.countryFlags.DISPLAYFLAG_TOGGLE'] = 'Allow displayflag threads';
+
+// module/proxyCheck/config.php
+$language['config_label_modules.proxyCheck.TOR_LIST_URLS'] = 'Tor exit list URLs';
+$language['config_label_modules.proxyCheck.VPN_LIST_URLS'] = 'VPN/datacenter list URLs';
+$language['config_label_modules.proxyCheck.REFRESH_HOURS'] = 'List refresh interval (hours)';
 
 // module/deletedPosts/config.php
 $language['config_label_modules.deletedPosts.DELETED_POSTS_TEMPLATE'] = 'Deleted posts template';
@@ -1420,7 +1436,7 @@ $language['debugbar_profile_unavailable'] = 'Profiler unavailable';
 $language['debugbar_profile_unavailable_hint'] = 'The excimer PHP extension (1.1 or newer) is not loaded';
 $language['report_widget_view_reports'] = 'View reports';
 $language['widget_submenu_thread'] = 'Thread';
-$language['report_adminbar_link'] = 'Reports';
+$language['report_adminbar_link'] = 'My reports';
 $language['report_form_title'] = 'Report a post';
 $language['report_reason_hint'] = 'Optional. Describe what\'s wrong with it.';
 $language['report_submit'] = 'Send report';

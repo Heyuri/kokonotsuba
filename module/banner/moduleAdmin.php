@@ -189,9 +189,23 @@ class moduleAdmin extends abstractModuleAdmin {
 		$entriesPerPage = (int) $this->getConfig('ADMIN_PAGE_DEF', 100);
 		$paginationData = $this->bannerService->getAllBannersPage($preset?->key, getPageFromRequest($request), $entriesPerPage);
 
+		// The preset column only tells rows apart in the "all" view; the link column only shows
+		// when a preset on the page takes destination links.
+		$showPresetColumn = $showingAll;
+		$showLinkColumn = $showingAll
+			? array_filter($this->presets->all(), fn (bannerPreset $p): bool => $p->usesLink) !== []
+			: $preset->usesLink;
+
 		// Rows come from several presets in the "all" view, so each one is measured against its own.
 		$rows = array_map(
-			fn ($b) => $b->toAdminTemplateRow($this->serveImageUrl, $this->presets->resolve($b->preset), $this->moduleContext->postDateFormatter),
+			function ($b) use ($showPresetColumn, $showLinkColumn): array {
+				$bannerPreset = $this->presets->resolve($b->preset);
+				return $b->toAdminTemplateRow($this->serveImageUrl, $bannerPreset, $this->moduleContext->postDateFormatter) + [
+					'{$SHOW_PRESET_COLUMN}' => $showPresetColumn ? '1' : '',
+					'{$LINK_CELL}' => $showLinkColumn && $bannerPreset->usesLink ? '1' : '',
+					'{$DASH_CELL}' => $showLinkColumn && !$bannerPreset->usesLink ? '1' : '',
+				];
+			},
 			$paginationData['items']
 		);
 
@@ -214,6 +228,9 @@ class moduleAdmin extends abstractModuleAdmin {
 			'{$STATUS_MESSAGE}' => '',
 			'{$ROWS}' => $rows,
 			'{$EMPTY}' => empty($rows) ? '1' : '',
+			'{$SHOW_PRESET_COLUMN}' => $showPresetColumn ? '1' : '',
+			'{$SHOW_LINK_COLUMN}' => $showLinkColumn ? '1' : '',
+			'{$COLUMN_COUNT}' => (string) (6 + (int) $showPresetColumn + (int) $showLinkColumn),
 			'{$CSRF_TOKEN}' => getCsrfHiddenInput(),
 		];
 
