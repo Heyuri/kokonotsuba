@@ -14,7 +14,7 @@
 	var WIDTH_MAX = 600;
 
 	if (typeof kkSetting !== 'undefined') kkSetting.add({ key: 'sidenav', label: 'Side navigation',
-		onChange: function (v) { document.body.classList.toggle('sideNavHidden', !v); } }, 'Layout');
+		onChange: function (v) { document.body.classList.toggle('sideNavHidden', !v); } }, 'Navigation');
 
 	var nav = document.querySelector('.sideNav');
 	if (!nav) return;

@@ -77,8 +77,9 @@ final class threadPageRenderer {
 	 * @param array<int, IBoard>  $boards    The threads' boards by UID; a thread whose board is
 	 *                                       missing is dropped rather than drawn against another's.
 	 * @param string              $variant   The fragment variant this page stores under.
+	 * @param ?Closure            $decorateBlock fn(Thread, string): string, wraps each drawn block after the cache.
 	 */
-	public function renderThreads(array $threads, array $boards, int $previewCount, string $variant, array $templateValues): string {
+	public function renderThreads(array $threads, array $boards, int $previewCount, string $variant, array $templateValues, ?Closure $decorateBlock = null): string {
 		$threads = array_values($threads);
 
 		// threads drawn with stubs count their deleted posts, which the stamp below has to see
@@ -150,7 +151,8 @@ final class threadPageRenderer {
 			}
 
 			// what depends on the thread's place on this page is added around the block
-			$html .= str_replace(threadFragmentCache::NAV_SENTINEL, buildThreadNavButtons($threadsInPage, $i), $block)
+			$block = str_replace(threadFragmentCache::NAV_SENTINEL, buildThreadNavButtons($threadsInPage, $i), $block);
+			$html .= ($decorateBlock !== null ? $decorateBlock($thread, $block) : $block)
 				. $pageRenderer->renderThreadSeparator($i);
 		}
 

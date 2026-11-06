@@ -6,25 +6,44 @@ namespace Kokonotsuba\Modules\antiFlood;
 require_once __DIR__ . '/submissionRepository.php';
 require_once __DIR__ . '/submissionService.php';
 require_once __DIR__ . '/submissionLib.php';
+require_once __DIR__ . '/floodRepository.php';
+require_once __DIR__ . '/../lockDown/lockDownFlag.php';
 
+use Kokonotsuba\ban\banCheckpoint;
+use Kokonotsuba\database\databaseConnection;
 use Kokonotsuba\error\BoardException;
 use DateTime;
 use DateTimeZone;
+use Kokonotsuba\ip\ipAnonymizer;
 use Kokonotsuba\module_classes\abstractModuleMain;
+use Kokonotsuba\module_classes\traits\BanCheckpointTrait;
 use Kokonotsuba\module_classes\traits\listeners\RegistBeforeCommitListenerTrait;
+use Kokonotsuba\module_classes\traits\listeners\RegistBeginListenerTrait;
 use Kokonotsuba\Modules\antiFlood\submissionService;
+use Kokonotsuba\Modules\lockDown\lockDownFlag;
 
 use function Kokonotsuba\libraries\getBoardsByUIDs;
 use function Kokonotsuba\libraries\rebuildBoardsByArray;
 use function Puchiko\json\sendAjaxAndDetach;
 use function Puchiko\request\redirect;
 use function Kokonotsuba\Modules\antiFlood\getSubmissionService;
+use function Kokonotsuba\libraries\_T;
+
+use const Kokonotsuba\GLOBAL_BOARD_UID;
 
 class moduleMain extends abstractModuleMain {
+	use BanCheckpointTrait;
+	use RegistBeginListenerTrait;
 	use RegistBeforeCommitListenerTrait;
 
-	private readonly int $RENZOKU3; // Seconds before a new thread can be made
+	/** Window the board's post rate is measured over, in seconds. */
+	private const SURGE_WINDOW = 60;
+
 	private submissionService $submissionService;
+	private floodRepository $floodRepository;
+
+	/** Set by RegistBegin, which runs first and is the only hook handed the poster's role. */
+	private bool $posterIsStaff = false;
 
 	public function getName(): string {
 		return 'Anti-flood module';
@@ -35,12 +54,153 @@ class moduleMain extends abstractModuleMain {
 	}
 
 	public function initialize(): void {
-		$this->RENZOKU3 = $this->getModuleConfig('RENZOKU3', 0);
-		
 		// Initialize submission service for thread flood tracking
 		$this->submissionService = getSubmissionService();
 
+		$this->floodRepository = new floodRepository(
+			databaseConnection::getInstance(),
+			$this->moduleContext->getTableName('POST_TABLE'),
+			$this->moduleContext->getTableName('FILE_TABLE')
+		);
+
+		$this->listenRegistBegin('onRegistBegin');
 		$this->listenRegistBeforeCommit('onBeforeCommit');
+	}
+
+	/** Per-address cooldowns and burst cap, tightened while the board is surging. Staff are exempt. */
+	public function onRegistBegin(array &$registInfo): void {
+		$this->posterIsStaff = $registInfo['roleLevel']->isStaff();
+		if ($this->posterIsStaff) {
+			return;
+		}
+
+		$boardUid = $this->moduleContext->board->getBoardUID();
+		$now = $this->moduleContext->request->getRequestTime();
+		$factor = $this->surgeFactor($boardUid, $now);
+
+		$isThread = (bool) $registInfo['isThreadSubmit'];
+		$hasFile = !empty($registInfo['files']);
+
+		// [seconds, withFile, opOnly]; a check that does not apply to this post is 0
+		$cooldowns = [
+			[$this->limit('POST_COOLDOWN') * $factor, false, false],
+			[$hasFile ? $this->limit('FILE_POST_COOLDOWN') * $factor : 0, true, false],
+			[$isThread ? $this->limit('THREAD_COOLDOWN') * $factor : 0, false, true],
+		];
+
+		$burstPosts = $this->limit('BURST_POSTS');
+		if ($burstPosts > 0) {
+			$burstPosts = max(1, intdiv($burstPosts, $factor));
+		}
+		$burstWindow = $this->limit('BURST_WINDOW');
+
+		$anyCooldown = max(array_column($cooldowns, 0)) > 0;
+		$anyBurst = $burstPosts > 0 && $burstWindow > 0;
+
+		if (!$anyCooldown && !$anyBurst) {
+			return;
+		}
+
+		$ip = (string) $registInfo['ip'];
+		$hostForms = ipAnonymizer::fromSettings()->storedForms($ip);
+
+		$this->lockAddress($boardUid, $ip);
+
+		foreach ($cooldowns as [$seconds, $withFile, $opOnly]) {
+			if ($seconds > 0 && $this->floodRepository->postedSince($boardUid, $hostForms, $this->utcAgo($now, $seconds), $withFile, $opOnly)) {
+				throw new BoardException(_T('antiflood_too_fast'), 429);
+			}
+		}
+
+		if ($anyBurst && $this->floodRepository->countPostsFrom($boardUid, $hostForms, $this->utcAgo($now, $burstWindow)) >= $burstPosts) {
+			$this->muteForBurst($ip, $now);
+			throw new BoardException(_T('antiflood_too_fast'), 429);
+		}
+	}
+
+	/**
+	 * One post per address in flight at a time, so parallel requests cannot all pass the checks
+	 * before any of them commits. Held until the request ends, after the commit.
+	 */
+	private function lockAddress(int $boardUid, string $ip): void {
+		$name = 'koko_flood:' . $boardUid . ':' . sha1($ip);
+
+		if (!$this->floodRepository->tryLock($name)) {
+			throw new BoardException(_T('antiflood_too_fast'), 429);
+		}
+
+		$repository = $this->floodRepository;
+		register_shutdown_function(static fn() => $repository->releaseLock($name));
+	}
+
+	/** Filed once the rejected post rolls back, or the mute would be rolled back with it. */
+	private function muteForBurst(string $ip, int $now): void {
+		$seconds = $this->limit('BURST_MUTE_SECONDS');
+		if ($seconds <= 0) {
+			return;
+		}
+
+		$banService = $this->getBanService();
+
+		$this->moduleContext->transactionManager->afterRollback(static function () use ($banService, $ip, $now, $seconds) {
+			$banService->fileBan(
+				$ip,
+				GLOBAL_BOARD_UID,
+				[banCheckpoint::POST->value],
+				$now + $seconds,
+				_T('antiflood_burst_mute_reason'),
+				null,
+				isMute: true
+			);
+			$banService->pruneExpiredMutes();
+		});
+	}
+
+	/**
+	 * How many times stricter the limits are right now: SURGE_FACTOR past the surge threshold,
+	 * otherwise 1. Past the lock threshold the board also locks down to returning posters.
+	 */
+	private function surgeFactor(int $boardUid, int $now): int {
+		$surgeRate = $this->limit('SURGE_POSTS_PER_MINUTE');
+		$lockRate = $this->limit('SURGE_LOCK_PER_MINUTE');
+
+		if ($surgeRate <= 0 && $lockRate <= 0) {
+			return 1;
+		}
+
+		$rate = $this->floodRepository->countBoardPosts($boardUid, $this->utcAgo($now, self::SURGE_WINDOW));
+
+		if ($lockRate > 0 && $rate >= $lockRate) {
+			$this->startSurgeLockDown($now);
+		}
+
+		return ($surgeRate > 0 && $rate >= $surgeRate) ? max(1, $this->limit('SURGE_FACTOR')) : 1;
+	}
+
+	/** Back-dated to before the surge window, so whoever is flooding is not a returning poster. */
+	private function startSurgeLockDown(int $now): void {
+		if (!$this->getConfig('ModuleList.lockDown', false)) {
+			return;
+		}
+
+		$minutes = $this->limit('SURGE_LOCK_MINUTES');
+		if ($minutes <= 0) {
+			return;
+		}
+
+		(new lockDownFlag($this->moduleContext->board->getBoardStoragePath()))->start(
+			_T('antiflood_surge_lock_by'),
+			$now + $minutes * 60,
+			$now - self::SURGE_WINDOW
+		);
+	}
+
+	private function limit(string $key): int {
+		return max(0, (int) $this->getModuleConfig($key, 0));
+	}
+
+	private function utcAgo(int $now, int $seconds): string {
+		return gmdate('Y-m-d H:i:s', $now - $seconds);
 	}
 	
 	private function onBeforeCommit(&$name, &$email, &$emailForInsertion, &$sub, &$com, &$category, &$age, $files, $isReply, $status, $thread): void{
@@ -55,7 +215,10 @@ class moduleMain extends abstractModuleMain {
 		// prevent flooding for thread submissions
 		else {
 			$this->preventFloodThreadComment($com);
-			$this->preventFloodThread();
+
+			if (!$this->posterIsStaff) {
+				$this->preventFloodThread();
+			}
 		}
 		return;
 	}
@@ -136,12 +299,16 @@ class moduleMain extends abstractModuleMain {
 	}
 
 	private function preventFloodThread(): void {	
-		// get time difference from latest thread from board				
+		$boardCooldown = $this->limit('BOARD_THREAD_COOLDOWN');
+		if ($boardCooldown <= 0) {
+			return;
+		}
+
+		// get time difference from latest thread from board
 		$timeDifference = $this->calculateTimeDifference();
 
-		// if the time difference is a valid number and the difference is below the minimum time window then prevent the thread creation 
-		if (is_numeric($timeDifference) &&  $this->RENZOKU3 && $timeDifference < $this->RENZOKU3) {
-			throw new BoardException('ERROR: Please wait a few seconds before creating a new thread.');
+		if (is_numeric($timeDifference) && $timeDifference < $boardCooldown) {
+			throw new BoardException(_T('antiflood_thread_too_fast'), 429);
 		}
 		// otherwise, record the submission so the next thread can check against it
 		 else {

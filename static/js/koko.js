@@ -726,12 +726,13 @@ const _kkSetting = function (key) {
 /*
  * kkSetting — registry for the General tab of the Settings window.
  *
- * Register a setting under a named section header; the section grows a small
- * header the first time a setting references it, and settings render grouped
- * under their section in registration order.
+ * Register a setting under a named section header. kkSetting.order decides where it
+ * renders: sections and items most noticeable first, inner arrays are soft groups
+ * (checkboxes for one feature kept together). A key missing from the table renders
+ * at the end of the section it was registered under.
  *
  *   kkSetting.add({ key: "centerthreads", label: "Center threads",
- *                   bodyClass: "centerthreads" }, "Layout");
+ *                   bodyClass: "centerthreads" }, "Interface");
  *
  * def fields:
  *   key       storage key (required)
@@ -815,17 +816,65 @@ const kkSetting = {
 		}
 		return label;
 	},
-	render: function (container) {
+	/** Display order: [section, [key | [key, ...] soft group, ...]], most impactful first. */
+	order: [
+		["Navigation", [["sidenav"], ["neomenu", "persistnav"], "persistpager"]],
+		["Media", [["imgexpand", "imghover"], "galmode"]],
+		["Quotes & Replies", [["quotetooltip", "quoteinline"], "addbacklinks", "markopqu"]],
+		["Posting", [["useqr", "alwaysqr"], "tripkeys"]],
+		["Browsing", ["update", "segregatorContent"]],
+		["Interface", ["centerthreads", "enablesoudane"]],
+		["Thread Watcher", [
+			["threadWatcherAutoWatch", "threadWatcherAutoWatchOwnThreads"],
+			["threadWatcherNotifs", "threadWatcherQuotePush", "threadWatcherNewThreads", "threadWatcherSound"]
+		]],
+		["Moderation", [["staffNav", "staffAlerts"], "reportNotifs", "showuserip"]]
+	],
+	/** Registered settings laid out by kkSetting.order: [{header, groups: [[def, ...], ...]}]. */
+	_layout: function () {
+		var byKey = {}, placed = {}, layout = [], at = {};
 		for (var i=0; i<this._sections.length; i++) {
-			var section = this._sections[i];
+			var items = this._sections[i].items;
+			for (var j=0; j<items.length; j++) byKey[items[j].key] = items[j];
+		}
+		var section = function (header) {
+			if (!at[header]) { at[header] = { header: header, groups: [] }; layout.push(at[header]); }
+			return at[header];
+		};
+		for (var i=0; i<this.order.length; i++) {
+			var sec = section(this.order[i][0]);
+			var entries = this.order[i][1];
+			for (var j=0; j<entries.length; j++) {
+				var keys = Array.isArray(entries[j]) ? entries[j] : [entries[j]], group = [];
+				for (var k=0; k<keys.length; k++) {
+					if (byKey[keys[k]]) { group.push(byKey[keys[k]]); placed[keys[k]] = true; }
+				}
+				if (group.length) sec.groups.push(group);
+			}
+		}
+		for (var i=0; i<this._sections.length; i++) {
+			var items = this._sections[i].items;
+			for (var j=0; j<items.length; j++) {
+				if (!placed[items[j].key]) section(this._sections[i].header).groups.push([items[j]]);
+			}
+		}
+		return layout.filter(function (s) { return s.groups.length; });
+	},
+	render: function (container) {
+		var layout = this._layout();
+		for (var i=0; i<layout.length; i++) {
 			var secEl = document.createElement("div");
 			secEl.className = "settsection";
 			var head = document.createElement("h4");
 			head.className = "settsectionheader";
-			head.textContent = section.header;
+			head.textContent = layout[i].header;
 			secEl.appendChild(head);
-			for (var j=0; j<section.items.length; j++) {
-				secEl.appendChild(this._buildItem(section.items[j]));
+			for (var j=0; j<layout[i].groups.length; j++) {
+				var group = layout[i].groups[j];
+				var groupEl = document.createElement("div");
+				groupEl.className = "settgroup";
+				for (var k=0; k<group.length; k++) groupEl.appendChild(this._buildItem(group[k]));
+				secEl.appendChild(groupEl);
 			}
 			container.appendChild(secEl);
 		}
@@ -834,10 +883,10 @@ const kkSetting = {
 
 // General-tab settings, grouped into sections.
 kkSetting.add({ key: "neomenu", label: "Use neomenu", bodyClass: "neomenuEnabled",
-	onChange: function (v) { kkjs.toggleNeomenu(v); } }, "Interface");
-kkSetting.add({ key: "persistnav", label: "Persistent navigation", bodyClass: "persistnav" }, "Layout");
-kkSetting.add({ key: "persistpager", label: "Persistent pager", bodyClass: "persistpager" }, "Layout");
-kkSetting.add({ key: "centerthreads", label: "Center threads", bodyClass: "centerthreads" }, "Layout");
+	onChange: function (v) { kkjs.toggleNeomenu(v); } }, "Navigation");
+kkSetting.add({ key: "persistnav", label: "Persistent navigation", bodyClass: "persistnav" }, "Navigation");
+kkSetting.add({ key: "persistpager", label: "Persistent pager", bodyClass: "persistpager" }, "Navigation");
+kkSetting.add({ key: "centerthreads", label: "Center threads", bodyClass: "centerthreads" }, "Interface");
 kkSetting.add({ key: "tripkeys", label: "Futallaby style tripkeys" }, "Posting");
 
 const kkjs = {

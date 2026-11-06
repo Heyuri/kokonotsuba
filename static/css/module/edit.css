@@ -67,3 +67,11 @@
 	margin-top: 0.5em;
 	opacity: 0.7;
 }
+
+/* The history link reads as part of the notice, like the deleted posts "View". */
+.postEditedNotice a:link,
+.postEditedNotice a:visited,
+.postEditedNotice a:hover {
+	color: inherit;
+	text-decoration: underline;
+}

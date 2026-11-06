@@ -676,6 +676,17 @@ a.linkjs {
 	min-width: 0;
 }
 
+/* Checkboxes for one feature sit flush; a small gap separates them from the next group. */
+
+.settgroup {
+	display: flex;
+	flex-direction: column;
+}
+
+.settgroup + .settgroup {
+	margin-top: 0.4em;
+}
+
 .settsection label {
 	display: flex;
 	flex-direction: row;

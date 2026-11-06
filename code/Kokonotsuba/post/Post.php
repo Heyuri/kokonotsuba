@@ -170,6 +170,17 @@ class Post implements JsonSerializable {
 		$this->data['com'] = $comment;
 	}
 
+	/**
+	 * A copy of this post holding other text, e.g. an older revision to draw.
+	 *
+	 * @param array<string, string> $values Any of name, email, sub, com, tag.
+	 */
+	public function withText(array $values): static {
+		$copy = clone $this;
+		$copy->data = array_intersect_key($values, array_flip(['name', 'email', 'sub', 'com', 'tag'])) + $copy->data;
+		return $copy;
+	}
+
 	/** Protected accessor for subclasses to read from the private data array. */
 	protected function get(string $key, mixed $default = null): mixed {
 		return $this->data[$key] ?? $default;

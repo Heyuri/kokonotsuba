@@ -63,6 +63,9 @@ class moduleMain extends abstractModuleMain {
 	/** GET pageName that answers with the post's editable fields as JSON. */
 	private const FIELDS_PAGE = 'fields';
 
+	/** GET pageName that draws a post's edit history for readers. */
+	private const HISTORY_PAGE = 'history';
+
 	/** The post menu action the edit entry carries; postEdit.js opens the window on it. */
 	private const WIDGET_ACTION = 'editPost';
 
@@ -71,6 +74,9 @@ class moduleMain extends abstractModuleMain {
 
 	/** @var array<int, ?array> Each drawn post's newest edit by uid, null when never edited. */
 	private array $latestEdits = [];
+
+	/** Set while the history page draws its versions, so they carry no edited notice of their own. */
+	private bool $drawingHistory = false;
 
 	public function getName(): string {
 		return 'Post editing';
@@ -137,6 +143,10 @@ class moduleMain extends abstractModuleMain {
 
 	/** "Post was edited on ... by user/staff" under the comment, from the post's newest edit. */
 	private function onRenderEditedNotice(string &$belowComment, Post $post, array $threadPosts, bool $adminMode): void {
+		if ($this->drawingHistory) {
+			return;
+		}
+
 		$uid = $post->getUid();
 
 		// drawn without a prefetch (a single post, the edit window's response)
@@ -152,7 +162,12 @@ class moduleMain extends abstractModuleMain {
 		$date = $this->moduleContext->postDateFormatter->formatPlainFromDateString($edit['edited_at']);
 		$key = $edit['edited_by'] === null ? 'post_edited_by_poster' : 'post_edited_by_staff';
 
-		$belowComment .= '<div class="postEditedNotice"><small>' . sanitizeStr(_T($key, $date)) . '</small></div>';
+		// a staff edit may have removed something, so only poster edits link their history
+		$historyLink = $edit['edited_by'] === null
+			? ' <a class="postEditedHistory" href="' . $this->getModulePageURL(['postUid' => $uid, 'pageName' => self::HISTORY_PAGE]) . '">' . sanitizeStr(_T('post_edited_view')) . '</a>'
+			: '';
+
+		$belowComment .= '<div class="postEditedNotice"><small>' . sanitizeStr(_T($key, $date)) . $historyLink . '</small></div>';
 	}
 
 
@@ -210,15 +225,20 @@ class moduleMain extends abstractModuleMain {
 
 	public function ModulePage(): void {
 		$isStaff = $this->isStaffEditor();
-
-		if (!$isStaff && !$this->userEditingEnabled()) {
-			throw new BoardException(_T('edit_own_disabled'), 403);
-		}
-
 		$request = $this->moduleContext->request;
 		$postUid = $request->getParameter('postUid');
 
 		validatePostInput($postUid);
+
+		// past edits stay readable after reader editing is switched off
+		if (!$request->isPost() && (string)$request->getParameter('pageName', 'GET', '') === self::HISTORY_PAGE) {
+			$this->drawHistoryPage((int)$postUid);
+			return;
+		}
+
+		if (!$isStaff && !$this->userEditingEnabled()) {
+			throw new BoardException(_T('edit_own_disabled'), 403);
+		}
 
 		if ($request->isPost()) {
 			requirePostWithCsrf($request);
@@ -277,6 +297,72 @@ class moduleMain extends abstractModuleMain {
 			$this->withinAttachmentWindow($post) && $this->attachments->enabledFor($post),
 			$this->attachments->renderList($post)
 		));
+
+		echo $this->moduleContext->adminPageRenderer->ParsePage('GLOBAL_ADMIN_PAGE_CONTENT', [
+			'{$PAGE_CONTENT}' => $contentHtml,
+			'{$PAGER}' => '',
+		], false);
+	}
+
+	/**
+	 * A post's edit history for readers, each version drawn as the post it was, newest first.
+	 *
+	 * A staff edit may have removed something, so nothing before the newest one is shown, and a
+	 * post whose newest edit is by staff has no reader history at all.
+	 */
+	private function drawHistoryPage(int $postUid): void {
+		$post = $this->getEditablePost($postUid);
+
+		// oldest first, so each revision's edit is what made the next version
+		$revisions = array_reverse($this->revisions->getRevisionsForPost($postUid));
+
+		$firstShown = 0;
+		foreach ($revisions as $index => $revision) {
+			if ($revision['edited_by'] !== null) {
+				$firstShown = $index + 1;
+			}
+		}
+
+		if ($firstShown === count($revisions) && $firstShown > 0) {
+			throw new BoardException(_T('post_history_unavailable'), 403);
+		}
+
+		$versions = [...$revisions, $this->revisions->snapshot($post)];
+		$renderer = new editedPostRenderer($this->moduleContext);
+		$entries = [];
+
+		$this->drawingHistory = true;
+
+		for ($index = $firstShown; $index < count($versions); $index++) {
+			// made by the edit before it, or by the poster when it is the first
+			$madeBy = $revisions[$index - 1] ?? null;
+
+			if ($madeBy === null) {
+				$by = _T('post_revision_posted_by', _T('post_revision_by_poster'));
+				$madeAt = $post->getRoot();
+			} else {
+				$by = _T('post_revision_by', $madeBy['edited_by'] === null ? _T('post_revision_by_poster') : _T('post_revision_by_staff'));
+				$madeAt = (string)$madeBy['edited_at'];
+			}
+
+			$entries[] = $this->moduleContext->adminPageRenderer->ParseBlock('POST_HISTORY_ENTRY', [
+				'{$REVISION_HEADING}' => sanitizeStr(_T('post_revision_heading', $index + 1)),
+				'{$IS_CURRENT}' => $index === count($revisions),
+				'{$CURRENT_LABEL}' => sanitizeStr(_T('post_revision_current')),
+				'{$REVISION_TIME}' => sanitizeStr($madeAt === '' ? '' : $this->moduleContext->postDateFormatter->formatPlainFromDateString($madeAt)),
+				'{$REVISION_BY}' => sanitizeStr($by),
+				'{$REVISION_POST}' => $renderer->render($post->withText($this->revisions->valuesOf($versions[$index])), true),
+			]);
+		}
+
+		$this->drawingHistory = false;
+
+		$contentHtml = $this->moduleContext->adminPageRenderer->ParseBlock('POST_HISTORY', [
+			'{$PAGE_TITLE}' => sanitizeStr(_T('post_revisions_title', (string)$post->getNumber())),
+			'{$REVISION_LIST}' => implode('', array_reverse($entries)),
+			'{$NEVER_EDITED}' => $revisions === [],
+			'{$NO_REVISIONS_TEXT}' => sanitizeStr(_T('post_revisions_none')),
+		]);
 
 		echo $this->moduleContext->adminPageRenderer->ParsePage('GLOBAL_ADMIN_PAGE_CONTENT', [
 			'{$PAGE_CONTENT}' => $contentHtml,

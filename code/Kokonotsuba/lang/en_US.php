@@ -349,8 +349,10 @@ $language['post_revision_restored'] = 'Restored post No.%s from its edit history
 $language['post_revision_not_found'] = 'No such revision.';
 $language['post_revision_no_permission'] = 'You do not have permission to restore a revision.';
 $language['post_revision_unchanged'] = '(unchanged)';
-$language['post_edited_by_poster'] = 'Edited on %s by user';
-$language['post_edited_by_staff'] = 'Edited on %s by staff';
+$language['post_edited_by_poster'] = 'Edited on %s by user.';
+$language['post_edited_by_staff'] = 'Edited on %s by staff.';
+$language['post_edited_view'] = 'View';
+$language['post_history_unavailable'] = 'This post\'s edit history is not public.';
 $language['post_revision_empty'] = '(empty)';
 $language['self_serve_banner_suggest'] = 'Want your banner here? Click here to submit yours!';
 $language['self_serve_board_banner_suggest'] = 'Submit board banners here.';
@@ -454,11 +456,16 @@ $language['lockdown_heading'] = 'Board lock-down';
 $language['lockdown_description'] = 'While on, only people who posted on this board before the lock-down began can post. They are recognised by their browser token, or by IP address when that finds nothing. Staff are never blocked.';
 $language['lockdown_status_off'] = 'Lock-down is off.';
 $language['lockdown_status_on'] = 'Lock-down is on since %1$s (started by %2$s).';
+$language['lockdown_status_timed'] = 'Lock-down is on since %1$s (started by %2$s) and ends by itself at %3$s.';
 $language['lockdown_unknown_staff'] = 'unknown';
 $language['lockdown_start'] = 'Start lock-down';
 $language['lockdown_end'] = 'End lock-down';
 $language['lockdown_blocked'] = 'Posting is not available for you right now';
 $language['lockdown_write_failed'] = 'Could not write the lock-down marker to the board\'s storage directory.';
+$language['antiflood_too_fast'] = 'You are posting too fast. Please wait a moment and try again.';
+$language['antiflood_thread_too_fast'] = 'A thread was started here moments ago. Please wait a moment before starting another.';
+$language['antiflood_burst_mute_reason'] = 'Automatic mute: too many posts in a short time.';
+$language['antiflood_surge_lock_by'] = 'automatic surge protection';
 $language['admin_nav_deleted_posts_title'] = 'View deleted posts';
 $language['admin_nav_deleted_posts'] = 'Deleted posts';
 $language['admin_nav_recent_posts_title'] = 'The newest posts from every board, as posts';
@@ -812,9 +819,6 @@ $language['config_desc_MINIFY_HTML'] = 'Remove unnecessary whitespace from gener
 $language['config_desc_AUTO_LINK'] = 'Turn URLs in comments into links.';
 $language['config_desc_CUSTOM_HEAD'] = 'HTML added to every page <head> on this board, e.g. <script> or <link> tags.';
 
-// configs/flooding.php
-$language['config_desc_RENZOKU'] = 'Minimum seconds between posts (0 = off).';
-$language['config_desc_RENZOKU2'] = 'Minimum seconds between image posts (0 = off).';
 
 // configs/misc.php
 $language['config_desc_TIME_ZONE'] = 'Offset from UTC, e.g. "-4" for New York or "9" for Japan.';
@@ -917,7 +921,17 @@ $language['config_desc_modules.animatedGif.MAX_SIZE_FOR_ANIMATED_GIF'] = 'Larges
 $language['config_desc_modules.animatedGif.AUTO_ANIMATE'] = 'Play every animated upload under the size limit in place of its thumbnail, without the poster ticking the checkbox.';
 
 // module/antiFlood/config.php
-$language['config_desc_modules.antiFlood.RENZOKU3'] = 'Minimum wait before a poster can start another thread.';
+$language['config_desc_modules.antiFlood.POST_COOLDOWN'] = 'Seconds an address must wait between any two posts on this board (0 = off).';
+$language['config_desc_modules.antiFlood.FILE_POST_COOLDOWN'] = 'Seconds an address must wait after a post with a file before posting another file (0 = off).';
+$language['config_desc_modules.antiFlood.THREAD_COOLDOWN'] = 'Seconds an address must wait between starting two threads (0 = off).';
+$language['config_desc_modules.antiFlood.BOARD_THREAD_COOLDOWN'] = 'Seconds after any new thread before anyone can start another one on this board (0 = off).';
+$language['config_desc_modules.antiFlood.BURST_POSTS'] = 'Posts an address may make within the burst window; the next one is refused and the address muted (0 = off).';
+$language['config_desc_modules.antiFlood.BURST_WINDOW'] = 'Length of the burst window, in seconds.';
+$language['config_desc_modules.antiFlood.BURST_MUTE_SECONDS'] = 'How long a burst mute lasts, in seconds. It blocks posting on every board.';
+$language['config_desc_modules.antiFlood.SURGE_POSTS_PER_MINUTE'] = 'Board-wide posts per minute at which every cooldown is multiplied and the burst cap divided by the surge factor (0 = off).';
+$language['config_desc_modules.antiFlood.SURGE_FACTOR'] = 'How much stricter the limits get during a surge.';
+$language['config_desc_modules.antiFlood.SURGE_LOCK_PER_MINUTE'] = 'Board-wide posts per minute at which the board locks down to returning posters by itself. Needs the lock-down module (0 = off).';
+$language['config_desc_modules.antiFlood.SURGE_LOCK_MINUTES'] = 'How long an automatic lock-down lasts; posts past the threshold keep extending it.';
 $language['config_desc_modules.antiFlood.SAME_COMMENT_TIME_WINDOW'] = 'Seconds between posts that can share the same comment.';
 $language['config_desc_modules.antiFlood.SAME_THREAD_COMMENT_TIME_WINDOW'] = 'Seconds between OP posts that can share the same comment (0 = off).';
 $language['config_desc_modules.antiFlood.ALLOWED_COMMENT_REPETITIONS'] = 'How many identical comments are allowed in the window before older ones are pruned.';
@@ -1076,9 +1090,6 @@ $language['config_label_MINIFY_HTML'] = 'Minify HTML';
 $language['config_label_AUTO_LINK'] = 'Auto-link URLs';
 $language['config_label_CUSTOM_HEAD'] = 'Custom head HTML';
 
-// configs/flooding.php
-$language['config_label_RENZOKU'] = 'Post interval (s)';
-$language['config_label_RENZOKU2'] = 'Image post interval (s)';
 
 // configs/misc.php
 $language['config_label_TIME_ZONE'] = 'Time zone';
@@ -1239,7 +1250,17 @@ $language['config_label_modules.animatedGif.AUTO_ANIMATE'] = 'Animate uploads au
 $language['config_label_modules.animatedGif.AttachmentMenu.animateGif'] = 'File menu: Animated GIF';
 
 // module/antiFlood/config.php
-$language['config_label_modules.antiFlood.RENZOKU3'] = 'Seconds between new threads';
+$language['config_label_modules.antiFlood.POST_COOLDOWN'] = 'Post cooldown (s)';
+$language['config_label_modules.antiFlood.FILE_POST_COOLDOWN'] = 'File post cooldown (s)';
+$language['config_label_modules.antiFlood.THREAD_COOLDOWN'] = 'Thread cooldown per address (s)';
+$language['config_label_modules.antiFlood.BOARD_THREAD_COOLDOWN'] = 'Thread cooldown for the board (s)';
+$language['config_label_modules.antiFlood.BURST_POSTS'] = 'Burst cap (posts)';
+$language['config_label_modules.antiFlood.BURST_WINDOW'] = 'Burst window (s)';
+$language['config_label_modules.antiFlood.BURST_MUTE_SECONDS'] = 'Burst mute length (s)';
+$language['config_label_modules.antiFlood.SURGE_POSTS_PER_MINUTE'] = 'Surge threshold (posts/min)';
+$language['config_label_modules.antiFlood.SURGE_FACTOR'] = 'Surge factor';
+$language['config_label_modules.antiFlood.SURGE_LOCK_PER_MINUTE'] = 'Auto lock-down threshold (posts/min)';
+$language['config_label_modules.antiFlood.SURGE_LOCK_MINUTES'] = 'Auto lock-down length (min)';
 $language['config_label_modules.antiFlood.SAME_COMMENT_TIME_WINDOW'] = 'Same-comment window (s)';
 $language['config_label_modules.antiFlood.SAME_THREAD_COMMENT_TIME_WINDOW'] = 'Same OP-comment window (s)';
 $language['config_label_modules.antiFlood.ALLOWED_COMMENT_REPETITIONS'] = 'Allowed comment repetitions';

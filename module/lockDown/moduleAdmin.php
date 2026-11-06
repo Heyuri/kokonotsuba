@@ -56,11 +56,20 @@ class moduleAdmin extends abstractModuleAdmin {
 
 		$lockDown = $flag->read();
 
-		$status = $lockDown === null
-			? sanitizeStr(_T('lockdown_status_off'))
-			: _T('lockdown_status_on',
-				$this->moduleContext->postDateFormatter->formatFromTimestamp((int) strtotime($lockDown['started_at'] . ' UTC')),
+		$dateFormatter = $this->moduleContext->postDateFormatter;
+
+		if ($lockDown === null) {
+			$status = sanitizeStr(_T('lockdown_status_off'));
+		} elseif ($lockDown['expires_at'] !== null) {
+			$status = _T('lockdown_status_timed',
+				$dateFormatter->formatFromTimestamp((int) strtotime($lockDown['started_at'] . ' UTC')),
+				sanitizeStr($lockDown['started_by'] ?? _T('lockdown_unknown_staff')),
+				$dateFormatter->formatFromTimestamp($lockDown['expires_at']));
+		} else {
+			$status = _T('lockdown_status_on',
+				$dateFormatter->formatFromTimestamp((int) strtotime($lockDown['started_at'] . ' UTC')),
 				sanitizeStr($lockDown['started_by'] ?? _T('lockdown_unknown_staff')));
+		}
 
 		$pageHtml = $this->moduleContext->adminPageRenderer->ParseBlock('LOCKDOWN_PAGE', [
 			'{$MODULE_URL}' => sanitizeStr($this->modulePageUrl),

@@ -107,6 +107,55 @@ class postSearchRepository extends baseRepository {
 	}
 
 	/**
+	 * Thread UIDs whose opening post matches the search, in thread order.
+	 *
+	 * @param array   $fields         Compiled search fields; 'general' is not supported here.
+	 * @param string  $threadOrder    Thread column to sort by, newest first.
+	 * @param ?string $excludeThread  Thread left out of the results.
+	 * @return string[]
+	 */
+	public function fetchMatchingThreadUids(array $fields, array $boardUids, string $threadOrder, int $limit, int $offset, ?string $excludeThread = null): array {
+		// only whitelisted columns reach the ORDER BY
+		$allowedOrders = ['last_bump_time', 'last_reply_time', 'thread_created_time'];
+		$threadOrder = in_array($threadOrder, $allowedOrders, true) ? $threadOrder : 'last_bump_time';
+
+		$params = $this->buildParamters($fields, $boardUids);
+		$query = $this->buildThreadMatchQuery('SELECT t.thread_uid', $fields, $boardUids, $excludeThread, $params);
+		$query .= " ORDER BY t.{$threadOrder} DESC, t.thread_uid DESC";
+		$this->paginate($query, $params, $limit, $offset);
+
+		return $this->queryFlatColumn($query, $params);
+	}
+
+	/** Count of the threads fetchMatchingThreadUids() pages through. */
+	public function countMatchingThreads(array $fields, array $boardUids, ?string $excludeThread = null): int {
+		$params = $this->buildParamters($fields, $boardUids);
+		$query = $this->buildThreadMatchQuery('SELECT COUNT(*)', $fields, $boardUids, $excludeThread, $params);
+
+		return (int) ($this->queryColumn($query, $params) ?? 0);
+	}
+
+	/** Opening posts matching the fields, joined to their live thread row. */
+	private function buildThreadMatchQuery(string $select, array $fields, array $boardUids, ?string $excludeThread, array &$params): string {
+		$query = "{$select} FROM {$this->table} p"
+			. " INNER JOIN {$this->threadTable} t ON t.thread_uid = p.thread_uid"
+			. " WHERE NOT " . openDeletionExistsCondition($this->deletedPostsTable, 'p.post_uid');
+
+		// opening posts only, so each thread appears once
+		$searchClause = $this->buildSearchClause($fields, $boardUids, true);
+		if ($searchClause !== '') {
+			$query .= " AND {$searchClause}";
+		}
+
+		if ($excludeThread !== null) {
+			$query .= " AND t.thread_uid <> :exclude_thread";
+			$params[':exclude_thread'] = $excludeThread;
+		}
+
+		return $query;
+	}
+
+	/**
 	 * Fetch general search results by running two independent FULLTEXT queries
 	 * (post columns + file name) via UNION in SQL with pagination.
 	 */
