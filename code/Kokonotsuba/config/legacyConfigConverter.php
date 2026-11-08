@@ -13,8 +13,9 @@ namespace Kokonotsuba\config;
  * dealing with the three ways the old files differ from today's schema:
  *
  *   1. Module settings were a single flat bag, $config['ModuleSettings']['RENZOKU3'], with no
- *      mention of the owning module. The schema now namespaces them (modules.antiFlood.RENZOKU3),
+ *      mention of the owning module. The schema now namespaces them (modules.countryFlags.FLAG_MODE),
  *      so a legacy key is matched by its bare name (unambiguous: no two modules share one).
+ *      A setting renamed since is matched through RENAMED_MODULE_KEYS.
  *   2. Some settings changed shape - template names lost their '.tpl' suffix, VIDEO_EXT became a
  *      list rather than a pipe-separated string, ad slot sizes became "WIDTHxHEIGHT" strings.
  *   3. Old files carry keys the schema no longer knows (removed features, and immutable globals
@@ -26,6 +27,9 @@ namespace Kokonotsuba\config;
 class legacyConfigConverter {
 	/** Legacy flat bag of module settings. */
 	private const LEGACY_MODULE_BAG = 'ModuleSettings';
+
+	/** Legacy bare module keys whose setting has a new name: old => current. */
+	private const RENAMED_MODULE_KEYS = ['RENZOKU3' => 'POST_COOLDOWN'];
 
 	/**
 	 * Sub-namespaces a module can declare that never existed in the legacy bag.
@@ -43,7 +47,7 @@ class legacyConfigConverter {
 	 * Map a bare legacy ModuleSettings key to its namespaced schema dot-path.
 	 *
 	 * @param string $bareKey e.g. 'RENZOKU3'.
-	 * @return string|null e.g. 'modules.antiFlood.RENZOKU3', or null if no module declares it.
+	 * @return string|null e.g. 'modules.antiFlood.POST_COOLDOWN', or null if no module declares it.
 	 */
 	public static function moduleDotpathFor(string $bareKey): ?string {
 		if (self::$moduleKeyMap === null) {
@@ -59,7 +63,9 @@ class legacyConfigConverter {
 			}
 		}
 
-		return self::$moduleKeyMap[$bareKey] ?? null;
+		// a renamed setting answers to its current name
+		$currentKey = self::RENAMED_MODULE_KEYS[$bareKey] ?? $bareKey;
+		return self::$moduleKeyMap[$currentKey] ?? null;
 	}
 
 	/**
@@ -123,7 +129,7 @@ class legacyConfigConverter {
 			$segments = explode('.', $dotpath);
 			$bareKey = end($segments);
 
-			return $legacyConfig[self::LEGACY_MODULE_BAG][$bareKey] ?? null;
+			return self::legacyModuleValue($legacyConfig, $bareKey);
 		}
 
 		$cursor = $legacyConfig;
@@ -135,6 +141,17 @@ class legacyConfigConverter {
 		}
 
 		return $cursor;
+	}
+
+	/** A bare module key's value in the legacy bag, under its current name or a former one. */
+	private static function legacyModuleValue(array $legacyConfig, string $bareKey): mixed {
+		// the old bag, if the file had one
+		$bag = $legacyConfig[self::LEGACY_MODULE_BAG] ?? [];
+
+		// the name it had in old files, when it has changed
+		$formerKey = array_search($bareKey, self::RENAMED_MODULE_KEYS, true);
+
+		return $bag[$bareKey] ?? ($formerKey === false ? null : ($bag[$formerKey] ?? null));
 	}
 
 	/**

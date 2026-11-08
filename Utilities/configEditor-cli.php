@@ -456,7 +456,7 @@ Usage:
   php {$scriptName} reset <scope> [--yes] [--rebuild]
 
   <scope>  'global' (site-wide, inherited by every board) or a board UID.
-  <key>    A setting's dot-path, e.g. PAGE_DEF or modules.antiFlood.RENZOKU3.
+  <key>    A setting's dot-path, e.g. PAGE_DEF or modules.antiFlood.POST_COOLDOWN.
   <value>  Bools: 1/0/true/false. Arrays: a JSON value, e.g. '["webm","mp4"]'.
 
   --all       list: show every setting, not just overridden ones.

@@ -46,8 +46,8 @@ class LegacyConfigConverterTest extends TestCase {
 				'countryFlags' => true,
 			],
 
-			// The old flat bag: no module name anywhere. RENZOKU3 and FLAG_MODE differ from today's
-			// defaults (30 and 1), so they are real overrides; ENABLE_YEAH matches its default and
+			// The old flat bag: no module name anywhere. RENZOKU3 (now POST_COOLDOWN) and FLAG_MODE differ
+			// from today's defaults (5 and 1), so they are real overrides; ENABLE_YEAH matches its default and
 			// so must not be migrated.
 			'ModuleSettings' => [
 				'RENZOKU3'       => 45,
@@ -62,7 +62,7 @@ class LegacyConfigConverterTest extends TestCase {
 	// ---- key mapping --------------------------------------------------------
 
 	public function testLegacyModuleKeysMapToTheirNamespacedDotPath(): void {
-		$this->assertSame('modules.antiFlood.RENZOKU3', legacyConfigConverter::moduleDotpathFor('RENZOKU3'));
+		$this->assertSame('modules.antiFlood.POST_COOLDOWN', legacyConfigConverter::moduleDotpathFor('RENZOKU3'));
 		$this->assertSame('modules.countryFlags.FLAG_MODE', legacyConfigConverter::moduleDotpathFor('FLAG_MODE'));
 		$this->assertSame('modules.soudane.ENABLE_YEAH', legacyConfigConverter::moduleDotpathFor('ENABLE_YEAH'));
 	}
@@ -120,13 +120,13 @@ class LegacyConfigConverterTest extends TestCase {
 	public function testModuleValuesAreFoundInTheLegacyFlatBag(): void {
 		$legacy = $this->legacyGlobal();
 
-		$this->assertSame(45, legacyConfigConverter::legacyValueFor($legacy, 'modules.antiFlood.RENZOKU3'));
+		$this->assertSame(45, legacyConfigConverter::legacyValueFor($legacy, 'modules.antiFlood.POST_COOLDOWN'));
 		$this->assertSame(2, legacyConfigConverter::legacyValueFor($legacy, 'modules.countryFlags.FLAG_MODE'));
 	}
 
 	public function testAnAbsentValueIsNull(): void {
 		$this->assertNull(legacyConfigConverter::legacyValueFor([], 'PAGE_DEF'));
-		$this->assertNull(legacyConfigConverter::legacyValueFor([], 'modules.antiFlood.RENZOKU3'));
+		$this->assertNull(legacyConfigConverter::legacyValueFor([], 'modules.antiFlood.POST_COOLDOWN'));
 		$this->assertNull(legacyConfigConverter::legacyValueFor(['ModuleList' => []], 'ModuleList.catalog'));
 	}
 
@@ -232,7 +232,7 @@ class LegacyConfigConverterTest extends TestCase {
 
 		// These genuinely differ from the defaults, and land under their module's namespace.
 		$this->assertSame(2, $overrides['modules.countryFlags.FLAG_MODE'] ?? null);
-		$this->assertSame(45, $overrides['modules.antiFlood.RENZOKU3'] ?? null);
+		$this->assertSame(45, $overrides['modules.antiFlood.POST_COOLDOWN'] ?? null);
 	}
 
 	public function testDroppedSettingsAreNotMigrated(): void {
