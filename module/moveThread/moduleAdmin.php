@@ -154,7 +154,7 @@ class moduleAdmin extends abstractModuleAdmin {
 	}
 
 	private function generateMoveThreadJsTemplate(): string {
-		$boardRadioHTML = $this->generateAllBoardsRadioHTML(GLOBAL_BOARD_ARRAY);
+		$boardRadioHTML = $this->generateAllBoardsRadioHTML($this->moduleContext->boardRegistry->all());
 
 		$templateValues = [
 			'{$FORM_ACTION}' => $this->modulePageUrl,
@@ -849,7 +849,7 @@ class moduleAdmin extends abstractModuleAdmin {
 		$threadNumber = $this->moduleContext->threadRepository->resolveThreadNumberFromUID($thread_uid);
 		$threadParentBoard = searchBoardArrayForBoard($thread->getBoardUID());
 
-		$boardRadioHTML = generateBoardListRadioHTML($threadParentBoard, GLOBAL_BOARD_ARRAY);
+		$boardRadioHTML = generateBoardListRadioHTML($threadParentBoard, $this->moduleContext->boardRegistry->all());
 
 		return [
 			'{$FORM_ACTION}' => $this->modulePageUrl,

@@ -14,7 +14,7 @@ use Kokonotsuba\request\request;
  * The container a background task renders boards from: built the way a request builds it, with
  * no HTTP session, so everything it draws is what an anonymous reader gets.
  *
- * Defines GLOBAL_BOARD_ARRAY, so it is booted once per process.
+ * Sets boardRegistry::current(), so it is booted once per process.
  */
 final class backgroundBoardContext {
 	public static function boot(): appContainer {

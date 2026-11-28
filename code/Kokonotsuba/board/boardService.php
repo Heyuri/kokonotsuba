@@ -458,10 +458,16 @@ class boardService {
 	 * @return board|null Fully assembled board object, or null on failure.
 	 */
 	private function assembleBoard(boardData $boardData): ?board {
-		// Resolve the fully-merged effective config (globals + schema defaults + DB overrides).
-		$effectiveConfig = $this->container->get('configService')->getEffectiveConfig($boardData->getBoardUID());
+		// The board's own config (site config + its overrides) is resolved on first use; until then
+		// keys no board can override are read from the shared site config.
+		$configService = $this->container->get('configService');
+		// the board uid
+		$boardUid = $boardData->getBoardUID();
+		// a lazy config resolver for this board
+		$resolveConfig = static fn(): array => $configService->getEffectiveConfig($boardUid);
 
-		$board = new board($this->container->get('boardPostNumbers'), $boardData, $this->container->get('boardPathService'), $effectiveConfig);
+		// the assembled board
+		$board = new board($this->container->get('boardPostNumbers'), $boardData, $this->container->get('boardPathService'), $resolveConfig, $configService->getSiteConfig());
 
 		// initialize dependencies for setter inject
 		// Engines instantiate every enabled module, so they are built on first use rather than for

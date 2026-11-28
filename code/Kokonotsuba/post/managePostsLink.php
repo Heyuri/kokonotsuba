@@ -2,6 +2,8 @@
 
 namespace Kokonotsuba\post;
 
+use Kokonotsuba\board\boardRegistry;
+
 /**
  * Links into the manage-posts table, filtered to one person across every board.
  *
@@ -45,7 +47,8 @@ final class managePostsLink {
 	private static function allBoardUids(): string {
 		$boardUids = [];
 
-		foreach (GLOBAL_BOARD_ARRAY as $board) {
+		$boards = boardRegistry::current()->all();
+		foreach ($boards as $board) {
 			$boardUids[] = $board->getBoardUID();
 		}
 

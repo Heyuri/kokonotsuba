@@ -1064,7 +1064,8 @@ class moduleAdmin extends abstractModuleAdmin {
 	private function renderBoardFilterBoxes(array $filters): string {
 		$boards = [['board_uid' => GLOBAL_BOARD_UID, 'board_title' => _T('ban_scope_global')]];
 
-		foreach (GLOBAL_BOARD_ARRAY as $board) {
+		$registeredBoards = $this->moduleContext->boardRegistry->all();
+		foreach ($registeredBoards as $board) {
 			$boards[] = ['board_uid' => $board->getBoardUID(), 'board_title' => sanitizeStr($board->getBoardTitle())];
 		}
 
@@ -1313,7 +1314,7 @@ class moduleAdmin extends abstractModuleAdmin {
 		$selected = array_values(array_unique($this->readIntList('board')));
 
 		// the global scope is a box of its own, so it counts towards "everything"
-		return count($selected) >= count(GLOBAL_BOARD_ARRAY) + 1 ? [] : $selected;
+		return count($selected) >= $this->moduleContext->boardRegistry->count() + 1 ? [] : $selected;
 	}
 
 	/** One text field off the query string; an array where a string belongs reads as blank. */

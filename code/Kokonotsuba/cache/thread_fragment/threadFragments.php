@@ -3,6 +3,7 @@
 namespace Kokonotsuba\cache\thread_fragment;
 
 use Kokonotsuba\board\board;
+use Kokonotsuba\board\boardRegistry;
 use Kokonotsuba\post\Post;
 
 use function Kokonotsuba\libraries\searchBoardArrayForBoard;
@@ -18,7 +19,8 @@ use function Kokonotsuba\libraries\searchBoardArrayForBoard;
  */
 final class threadFragments {
 	public static function forgetThread(string $threadUid, int $boardUid): void {
-		if ($threadUid === '' || !defined('GLOBAL_BOARD_ARRAY')) {
+		// no thread or no booted registry
+		if ($threadUid === '' || !boardRegistry::isBooted()) {
 			return;
 		}
 		$board = searchBoardArrayForBoard($boardUid);

@@ -62,7 +62,8 @@ class moduleMain extends abstractModuleMain {
 		// fetch boards
 		// for staff it shows all boards
 		// for non-staff it only shows listed boards
-		$boards = $adminMode ? GLOBAL_BOARD_ARRAY : $this->moduleContext->boardService->getAllListedBoards();
+		$boards = $adminMode ? $this->moduleContext->boardRegistry->all()
+			 : $this->moduleContext->boardService->getAllListedBoards();
 
 		// build board checkbox HTML
 		$isSubmission = $this->moduleContext->request->hasParameter('filterSubmissionFlag', 'GET');

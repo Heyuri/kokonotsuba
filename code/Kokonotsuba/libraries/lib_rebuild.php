@@ -5,6 +5,7 @@
 
 namespace Kokonotsuba\libraries;
 
+use Kokonotsuba\board\boardRegistry;
 use Kokonotsuba\cache\thread_fragment\threadFragments;
 
 use Kokonotsuba\post\postRepository;
@@ -12,7 +13,8 @@ use Kokonotsuba\post\postService;
 
 // rebuild all boards' html pages
 function rebuildAllBoards(): void {
-    $allBoards = GLOBAL_BOARD_ARRAY;
+    // every board
+    $allBoards = boardRegistry::current()->all();
 
     // rebuild boards
     foreach($allBoards as $board) {
@@ -34,7 +36,8 @@ function rebuildBoardsByArray(array $boardsToRebuild, bool $logRebuild = false):
  * Rebuild boards that contain the given post UIDs
  *
  * @param array $postUids Array of post UIDs that were affected by an action
- * @param postRepository $postRepository Repository to fetch post data and associated board UIDs
+ * @param postService $postService Service to fetch post data and associated board UIDs
+ * @param bool $logRebuild Whether to log the rebuilds
  *
  * @return void
  */

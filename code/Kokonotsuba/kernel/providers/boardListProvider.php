@@ -2,7 +2,7 @@
 
 namespace Kokonotsuba\kernel\providers;
 
-use Kokonotsuba\board\board;
+use Kokonotsuba\board\boardRegistry;
 use Kokonotsuba\board\boardPostNumbers;
 use Kokonotsuba\board\boardRepository;
 use Kokonotsuba\board\boardService;
@@ -43,16 +43,20 @@ final class boardListProvider {
 		// the front page caches the board list in its side nav
 		$boardService->onChange(static fn() => frontPageCache::forSite()->forgetAll());
 
-		$boardList = $boardService->getAllRegularBoards();
-		$visibleBoards = array_values(array_filter($boardList, static fn (board $board): bool => (bool)$board->getBoardListed()));
+		// every regular board, looked up by uid or identifier
+		$boardRegistry = new boardRegistry($boardService->getAllRegularBoards() ?? []);
+		// share the registry
+		$container->set('boardRegistry', $boardRegistry);
 
-		// Globally accessible board array, it exists to avoid managing complicated dependencies and circular dependencies
-		// Defines and globals are to be avoided, but this is an exception
-		if (!defined('GLOBAL_BOARD_ARRAY')) {
-			define('GLOBAL_BOARD_ARRAY', $boardList);
+		// The lib_post lookups have no container, so they read the first registry a process
+		// boots (a background process boots once).
+		if (!boardRegistry::isBooted()) {
+			boardRegistry::setCurrent($boardRegistry);
 		}
 
-		$container->set('boardList', $boardList);
-		$container->set('visibleBoards', $visibleBoards);
+		// every board
+		$container->set('boardList', $boardRegistry->all());
+		// only listed boards
+		$container->set('visibleBoards', $boardRegistry->listed());
 	}
 }
