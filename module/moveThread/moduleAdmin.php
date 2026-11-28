@@ -10,7 +10,6 @@ use Kokonotsuba\error\BoardException;
 use Exception;
 use Kokonotsuba\post\FlagHelper;
 use Kokonotsuba\interfaces\IBoard;
-use InvalidArgumentException;
 use Kokonotsuba\ip\IPAddress;
 use Kokonotsuba\module_classes\abstractModuleAdmin;
 use Kokonotsuba\module_classes\traits\listeners\IncludeScriptTrait;
@@ -646,7 +645,7 @@ class moduleAdmin extends abstractModuleAdmin {
 		$thread_uid = $this->moduleContext->request->getParameter('thread_uid', 'GET', '');
 
 		if (!$thread_uid) {
-			throw new InvalidArgumentException("No thread uid selected");
+			throw new BoardException("No thread uid selected");
 		}
 
 		$thread = $this->moduleContext->threadService->getThreadData($thread_uid, true);
@@ -844,7 +843,7 @@ class moduleAdmin extends abstractModuleAdmin {
 		$thread_uid = $this->moduleContext->request->getParameter('thread_uid', 'GET', '');
 
 		if (!$thread_uid) {
-			throw new InvalidArgumentException("No thread uid selected");
+			throw new BoardException("No thread uid selected");
 		}
 		$thread = $this->moduleContext->threadService->getThreadData($thread_uid, true);
 		$threadNumber = $this->moduleContext->threadRepository->resolveThreadNumberFromUID($thread_uid);

@@ -30,7 +30,7 @@ class accountRoute implements route {
 
 	public function handle(): void {
 		$authRoleLevel = $this->staffSession->getRoleLevel();
-		$authUsername = sanitizeStr($this->staffSession->getUsername());
+		$authUsername = $this->staffSession->getUsername();
 
 		$this->softErrorHandler->handleAuthError(userRole::LEV_USER);
 
