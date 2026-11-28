@@ -187,7 +187,7 @@ const kkstyle = {
 	},
 	_usercssPending: null,
 	_usercssTimer: null,
-	set_stylesheet: function(styletitle, _scroll = true) {
+	set_stylesheet: function(styletitle, _scroll = true, _save = true) {
 		var active = null;
 		if (styletitle) {
 			var find = false;
@@ -217,7 +217,8 @@ const kkstyle = {
 			} else {
 				active = kkstyle.get_active_stylesheet();
 				kkDropBootStyle(active);
-				kkStyleSave(active);
+				// a fallback must not replace a pick this board just does not have
+				if (_save) kkStyleSave(active);
 			}
 		} else {
 			active = kkstyle.get_active_stylesheet();
@@ -243,7 +244,7 @@ const kkstyle = {
 		return "";
 	},
 	set_preferred_stylesheet: function() {
-		kkstyle.set_stylesheet(kkstyle.get_preferred_stylesheet(), false);
+		kkstyle.set_stylesheet(kkstyle.get_preferred_stylesheet(), false, false);
 	},
 };
 
