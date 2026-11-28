@@ -158,7 +158,8 @@ class moduleAdmin extends abstractModuleAdmin {
 	}
 
 	private function handleBanAndDelete(): void {
-		$postUid = $this->moduleContext->request->param ?? null;
+		// the post rides in the widget URL's query string
+		$postUid = $this->moduleContext->request->getParameter('post_uid', 'GET');
 		$post = $this->fetchValidatedPost($postUid);
 
 		$fileId = (int) ($this->moduleContext->request->getParameter('fileId', 'GET', 0));
