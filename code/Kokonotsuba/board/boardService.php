@@ -6,11 +6,13 @@ use Exception;
 use Kokonotsuba\cache\path_cache\boardPathService;
 use Kokonotsuba\containers\appContainer;
 use Kokonotsuba\containers\moduleEngineContext;
+use Kokonotsuba\database\transactionManager;
 use Kokonotsuba\error\BoardException;
 use Kokonotsuba\module_classes\moduleEngine;
 use Kokonotsuba\post\helper\postDateFormatter;
 use Kokonotsuba\template\templateEngine;
 use Kokonotsuba\userRole;
+use Throwable;
 
 use function Puchiko\createDirectory;
 use function Puchiko\createFileAndWriteText;
@@ -52,7 +54,7 @@ class boardService {
 	 */
 	public function editBoard(board $board, array $inputFields): void {
 		if (empty($inputFields)) {
-			throw new Exception("Fields left empty.");
+			throw new BoardException("Fields left empty.");
 		}
 
 		$fields = [];
@@ -79,7 +81,7 @@ class boardService {
 		}
 
 		if (empty($fields)) {
-			throw new Exception("No valid fields provided to update.");
+			throw new BoardException("No valid fields provided to update.");
 		}
 
 		$this->boardRepository->updateBoardByUID($board->getBoardUID(), $fields);
@@ -113,92 +115,173 @@ class boardService {
 	}
 
 	/**
-	 * Create a new board: validate input, provision directories, generate config, insert the record.
-	 * Rolls back created paths on failure.
+	 * Create a new board: validate input, insert the row, then provision its directories and files
+	 * inside one transaction. The row is rolled back and created paths removed on failure.
 	 *
 	 * @param array    $inputFields          User-submitted board creation fields.
 	 * @param array    $templateBoardConfig  Config template array with path and file constants.
 	 * @param string   $backendDirectory     Absolute path to the backend directory.
 	 * @param userRole $requiredRoleLevel    Minimum role level required to create a board.
 	 * @param userRole $userRoleLevel        Actual role level of the requesting user.
-	 * @return board|null The newly created board object.
-	 * @throws Exception If required fields are missing, the user is unauthorized, or creation fails.
+	 * @return board The newly created board object.
+	 * @throws BoardException If the input is invalid, the user is unauthorized, or the board exists.
+	 * @throws Throwable If creating the row or its files fails.
 	 */
-    public function createBoard(array $inputFields, array $templateBoardConfig, string $backendDirectory, userRole $requiredRoleLevel, userRole $userRoleLevel): ?board {
-        // Check for missing required fields
-        if (empty($inputFields['boardIdentifier']) || empty($inputFields['boardTitle'])) {
-            throw new Exception("Required fields missing.");
-        }
+	public function createBoard(array $inputFields, array $templateBoardConfig, string $backendDirectory, userRole $requiredRoleLevel, userRole $userRoleLevel): board {
+		// identifier and title are required
+		if (empty($inputFields['boardIdentifier']) || empty($inputFields['boardTitle'])) {
+			throw new BoardException("Required fields missing.");
+		}
 
-        // Authenticate user role
-        if($userRoleLevel->isLessThan($requiredRoleLevel)) {
-            throw new Exception("User not authorized for board creation.");
-        }
+		// role gate
+		if ($userRoleLevel->isLessThan($requiredRoleLevel)) {
+			throw new BoardException("User not authorized for board creation.", 403);
+		}
 
-        // Sanitize input fields
-        $boardIdentifier = $this->sanitizeBoardIdentifier($inputFields['boardIdentifier']);
-        $boardPath = $this->sanitizeBoardPath($inputFields['boardPath']);
-        $boardTitle = $this->sanitizeTextField($inputFields['boardTitle']);
-        $boardSubTitle = isset($inputFields['boardSubTitle']) ? $this->sanitizeTextField($inputFields['boardSubTitle']) : '';
-        $boardListed = isset($inputFields['boardListed']) ? (int) $inputFields['boardListed'] : 0;
-        $boardSubdomain = $this->sanitizeSubdomain((string) ($inputFields['boardSubdomain'] ?? ''));
+		// validated and normalized fields
+		$fields = $this->validateNewBoardFields($inputFields);
 
-        // Ensure valid `boardListed` (0 or 1)
-        if (!in_array($boardListed, [0, 1], true)) {
-            throw new Exception("Invalid value for 'boardListed'. Expected 0 or 1.");
-        }
+		// paths to remove if anything below fails
+		$createdPaths = [];
 
-        // Get next board UID
-        $nextBoardUid = $this->boardRepository->getNextBoardUID();
-        
-		 // Define directory paths
-        $boardCdnDir = $templateBoardConfig['CDN_DIR']  .  '/'  .  $nextBoardUid . '/';
-        $fullBoardPath = $boardPath  .  '/'  .  $boardIdentifier  . '/';
-        
-        $createdPaths = [];
+		try {
+			// row first, so every directory is named after the id the insert returns
+			$newBoardUID = $this->transactionManager()->run(
+				function () use (&$createdPaths, $fields, $templateBoardConfig, $backendDirectory): int {
+					// the row and the board's files
+					return $this->insertBoardAndProvision($fields, $templateBoardConfig, $backendDirectory, $createdPaths);
+				}
+			);
+		} catch (Throwable $e) {
+			// run() rolled the row back, remove the directories
+			rollbackCreatedPaths($createdPaths);
+			throw $e;
+		}
 
-        try {
-            // Create necessary directories
-            $createdPaths[] = createDirectory($fullBoardPath);
-            $imgDir = $templateBoardConfig['USE_CDN'] ? $boardCdnDir . $templateBoardConfig['IMG_DIR'] : $fullBoardPath . $templateBoardConfig['IMG_DIR'];
-            $thumbDir = $templateBoardConfig['USE_CDN'] ? $boardCdnDir . $templateBoardConfig['THUMB_DIR'] : $fullBoardPath . $templateBoardConfig['THUMB_DIR'];
-            $createdPaths[] = createDirectory($imgDir);
-            $createdPaths[] = createDirectory($thumbDir);
+		// rebuild the new board from the database
+		$newBoardFromDatabase = $this->getBoard($newBoardUID);
+		$newBoardFromDatabase->rebuildBoard();
 
-            // Create the PHP file
-            $requireString = "\"$backendDirectory{$templateBoardConfig['LIVE_INDEX_FILE']}\"";
-            createFileAndWriteText($fullBoardPath, $templateBoardConfig['LIVE_INDEX_FILE'], "<?php require_once {$requireString}; ?>");
+		// listeners forget what they cached about the board list
+		$this->notifyChange();
 
-            // Create board storage directory
-            $boardStorageDirectoryName = 'storage-' . $nextBoardUid;
-            $dataDir = getBoardStoragesDir() . $boardStorageDirectoryName;
-            $createdPaths[] = createDirectory($dataDir);
+		return $newBoardFromDatabase;
+	}
 
-            // Board config is stored in the board_configs table (created on first edit via the
-            // admin board configuration editor); no per-board PHP config file is generated.
+	/**
+	 * Validate and normalize the submitted fields of a new board.
+	 *
+	 * @param array $inputFields User-submitted board creation fields.
+	 * @return array{identifier: string, title: string, subTitle: string, listed: int, subdomain: string, fullPath: string}
+	 * @throws BoardException If a field is invalid, the identifier is taken or the directory exists.
+	 */
+	private function validateNewBoardFields(array $inputFields): array {
+		// sanitized input
+		$boardIdentifier = $this->sanitizeBoardIdentifier($inputFields['boardIdentifier']);
 
-            // Add board to the database
-            $this->boardRepository->addNewBoard($boardIdentifier, $boardTitle, $boardSubTitle, $boardListed, $boardStorageDirectoryName, $boardSubdomain);
+		$boardPath = $this->sanitizeBoardPath($inputFields['boardPath']);
 
-            // Initialize boardUID.ini
-            $newBoardUID = $this->boardRepository->getLastBoardUID();
-            createFileAndWriteText($fullBoardPath, 'boardUID.ini', "board_uid = $newBoardUID");
+		$boardListed = isset($inputFields['boardListed']) ? (int) $inputFields['boardListed'] : 0;
 
-            // Add the board's physical path to the path cache table
-            $this->boardPathService->addNew($newBoardUID, $fullBoardPath);
+		// listed is a 0/1 flag
+		if (!in_array($boardListed, [0, 1], true)) {
+			throw new BoardException("Invalid value for 'boardListed'. Expected 0 or 1.");
+		}
 
-            // Rebuild the new board from the database
-            $newBoardFromDatabase = $this->getBoard($newBoardUID);
-            $newBoardFromDatabase->rebuildBoard();
+		// a clear error instead of a second board with the same identifier
+		if ($this->boardRepository->isIdentifierTaken($boardIdentifier)) {
+			throw new BoardException("A board with the identifier '{$boardIdentifier}' already exists.");
+		}
 
-            $this->notifyChange();
-            return $newBoardFromDatabase;
-        } catch (Exception $e) {
-            // Handle rollback and cleanup
-            rollbackCreatedPaths($createdPaths);
-            throw $e;
-        }
-    }
+		// never adopt an existing directory
+		$fullBoardPath = $boardPath . '/' . $boardIdentifier . '/';
+
+		if (file_exists($fullBoardPath)) {
+			throw new BoardException("The directory '{$fullBoardPath}' already exists.");
+		}
+
+		// the fields the insert and provisioning need
+		return [
+			'identifier' => $boardIdentifier,
+			'title' => $this->sanitizeTextField($inputFields['boardTitle']),
+			'subTitle' => isset($inputFields['boardSubTitle']) ? $this->sanitizeTextField($inputFields['boardSubTitle']) : '',
+			'listed' => $boardListed,
+			'subdomain' => $this->sanitizeSubdomain((string) ($inputFields['boardSubdomain'] ?? '')),
+			'fullPath' => $fullBoardPath,
+		];
+	}
+
+	/**
+	 * Insert the board row, then create its directories, entry point, UID file and cached path.
+	 *
+	 * @param array  $fields              Fields from validateNewBoardFields().
+	 * @param array  $templateBoardConfig Config template array with path and file constants.
+	 * @param string $backendDirectory    Absolute path to the backend directory.
+	 * @param array  $createdPaths        Collects every created path, for cleanup on failure.
+	 * @return int The new board's UID.
+	 */
+	private function insertBoardAndProvision(array $fields, array $templateBoardConfig, string $backendDirectory, array &$createdPaths): int {
+		// the insert's own id names the storage directory
+		$boardUid = $this->boardRepository->addNewBoard($fields['identifier'], $fields['title'], $fields['subTitle'], $fields['listed'], '', $fields['subdomain']);
+
+		$boardStorageDirectoryName = 'storage-' . $boardUid;
+
+		$this->boardRepository->updateBoardByUID($boardUid, ['storage_directory_name' => $boardStorageDirectoryName]);
+
+		// board, upload and thumbnail directories
+		$this->createBoardDirectories($boardUid, $fields['fullPath'], $templateBoardConfig, $createdPaths);
+
+		// entry point requiring the backend's koko.php
+		$requireString = "\"$backendDirectory{$templateBoardConfig['LIVE_INDEX_FILE']}\"";
+		createFileAndWriteText($fields['fullPath'], $templateBoardConfig['LIVE_INDEX_FILE'], "<?php require_once {$requireString}; ?>");
+
+		// board config lives in board_configs, written on the first config save
+		$createdPaths[] = createDirectory(getBoardStoragesDir() . $boardStorageDirectoryName);
+
+		// UID file the board bootstrap reads, and the cached path
+		createFileAndWriteText($fields['fullPath'], 'boardUID.ini', "board_uid = $boardUid");
+
+		$this->boardPathService->addNew($boardUid, $fields['fullPath']);
+
+		return $boardUid;
+	}
+
+	/**
+	 * Create the board directory, plus the CDN one when uploads live there, and the upload dirs.
+	 *
+	 * @param int    $boardUid            The new board's UID.
+	 * @param string $fullBoardPath       The board's web-root directory.
+	 * @param array  $templateBoardConfig Config template array with path and file constants.
+	 * @param array  $createdPaths        Collects every created path, for cleanup on failure.
+	 * @return void
+	 */
+	private function createBoardDirectories(int $boardUid, string $fullBoardPath, array $templateBoardConfig, array &$createdPaths): void {
+		// the board's own directory
+		$createdPaths[] = createDirectory($fullBoardPath);
+
+		// uploads go under the CDN directory when one is used
+		$uploadRoot = $fullBoardPath;
+
+		if ($templateBoardConfig['USE_CDN']) {
+			$uploadRoot = $templateBoardConfig['CDN_DIR'] . '/' . $boardUid . '/';
+			$createdPaths[] = createDirectory($uploadRoot);
+		}
+
+		// upload and thumbnail directories
+		$createdPaths[] = createDirectory($uploadRoot . $templateBoardConfig['IMG_DIR']);
+
+		$createdPaths[] = createDirectory($uploadRoot . $templateBoardConfig['THUMB_DIR']);
+	}
+
+	/**
+	 * The shared transaction manager.
+	 *
+	 * @return transactionManager
+	 */
+	private function transactionManager(): transactionManager {
+		// registered by coreProvider
+		return $this->container->get('transactionManager');
+	}
 
 
 	/**
@@ -212,7 +295,7 @@ class boardService {
         $input = trim($input);
         // Only allow alphanumeric, underscores, and dashes
         if (!preg_match('/^[a-zA-Z0-9_-]+$/', $input)) {
-            throw new Exception("Invalid board identifier.");
+            throw new BoardException("Invalid board identifier.");
         }
         return $input;
     }
@@ -232,7 +315,7 @@ class boardService {
 		$subdomain = normalizeSubdomain($input);
 
 		if ($subdomain !== '' && !isValidSubdomain($subdomain)) {
-			throw new Exception("Invalid board subdomain. Use dot-separated DNS labels of letters, digits and hyphens (e.g. 'cgi'), or leave it empty.");
+			throw new BoardException("Invalid board subdomain. Use dot-separated DNS labels of letters, digits and hyphens (e.g. 'cgi'), or leave it empty.");
 		}
 
 		return $subdomain;
@@ -248,7 +331,7 @@ class boardService {
     private function sanitizeBoardPath($input) {
         $input = rtrim(trim($input), '/');  // Remove any trailing slashes
         if (!is_dir($input)) {
-            throw new Exception("Invalid board path.");
+            throw new BoardException("Invalid board path.");
         }
         return $input;
     }
