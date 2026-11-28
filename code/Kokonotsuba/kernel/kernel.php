@@ -14,6 +14,7 @@ use Kokonotsuba\kernel\providers\boardProvider;
 use Kokonotsuba\kernel\providers\coreProvider;
 use Kokonotsuba\kernel\providers\frontContentProvider;
 use Kokonotsuba\kernel\providers\frontPageProvider;
+use Kokonotsuba\kernel\providers\policyProvider;
 use Kokonotsuba\kernel\providers\repositoryProvider;
 use Kokonotsuba\kernel\providers\siteProvider;
 use Kokonotsuba\kokoLibrary;
@@ -79,6 +80,15 @@ final class kernel {
 
 	/** Global config, policies, database, repositories, the board list and front page content. No session, no board. */
 	public static function bootServices(request $request, cookieService $cookieService, ?databaseHandles $db = null): appContainer {
+		// everything the session check needs, then everything built from the viewer's role
+		$container = self::bootRepositories($request, $cookieService, $db);
+		self::bootPolicies($container);
+
+		return $container;
+	}
+
+	/** Request, cookies, global config, the database connection, repositories, services and the board list. */
+	private static function bootRepositories(request $request, cookieService $cookieService, ?databaseHandles $db): appContainer {
 		self::loadLibraries();
 
 		$container = new appContainer();
@@ -92,10 +102,16 @@ final class kernel {
 		// every board in the database
 		boardListProvider::register($container);
 
+		return $container;
+	}
+
+	/** The viewer's account and policies, then the layers that read them. */
+	private static function bootPolicies(appContainer $container): void {
+		// the session's account and the policies built from its role
+		policyProvider::register($container);
+
 		// news and pages; the action log on any board needs their types
 		frontContentProvider::register($container);
-
-		return $container;
 	}
 
 	/** Everything a web request shares: bootServices plus the session and the site-scope services. */
@@ -118,8 +134,15 @@ final class kernel {
 			renderBasicBootstrapErrorPage($runtimeException->getMessage());
 		}
 
-		$container = self::bootServices($request, $cookieService, $db);
+		// repositories, then the site-scope services the login session needs
+		$container = self::bootRepositories($request, $cookieService, $db);
 		siteProvider::register($container);
+
+		// end an expired or hijacked login and reload the account's role, before any policy reads it
+		updateAccountSession($container->get('accountRepository'), $container->get('loginSessionHandler'));
+
+		// policies, the board list and front page content, from the refreshed session
+		self::bootPolicies($container);
 
 		return $container;
 	}
@@ -142,9 +165,6 @@ final class kernel {
 		$request = $container->get('request');
 
 		try {
-			// update account session values to whats in the database so account db changes take effect immediately
-			updateAccountSession($container->get('accountRepository'), $container->get('loginSessionHandler'));
-
 			// run the handler with container context
 			$handler($container);
 		} catch (BoardException $boardException) {

@@ -53,9 +53,13 @@ function getIdFromSession(): ?int {
 	return $accountUid;
 }
 
+/**
+ * Check the login (inactivity timeout and user agent binding, which log out on failure), then
+ * reload the account's username and role so database changes take effect at once.
+ */
 function updateAccountSession(accountRepository $accountRepository, loginSessionHandler $loginSessionHandler): void {
-	// don't bother if the user isn't logged in
-	if(!isLoggedIn()) {
+	// no login, or one that just expired or changed user agent
+	if(!$loginSessionHandler->isLoggedIn()) {
 		return;
 	}
 
