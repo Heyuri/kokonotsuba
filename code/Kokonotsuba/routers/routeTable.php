@@ -95,6 +95,7 @@ final class routeTable {
 			'account' => new routeEntry(fn(appContainer $c) => new accountRoute(
 				$c->get('config'),
 				$c->get('staffAccountFromSession'),
+				$c->get('accountPolicy'),
 				$c->get('softErrorHandler'),
 				$c->get('accountRepository'),
 				$c->get('adminTemplateEngine'),
@@ -150,6 +151,7 @@ final class routeTable {
 				$c->get('actionLoggerService'),
 				$c->get('softErrorHandler'),
 				$c->get('staffAccountFromSession'),
+				$c->get('accountPolicy'),
 				$c->get('request')
 			), csrf: csrfRule::ON_POST),
 

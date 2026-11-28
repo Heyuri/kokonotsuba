@@ -2162,3 +2162,9 @@ $language['relative_time_month_one'] = '%s month ago';
 $language['relative_time_month_other'] = '%s months ago';
 $language['relative_time_year_one'] = '%s year ago';
 $language['relative_time_year_other'] = '%s years ago';
+
+// account management refusals
+$language['account_not_found'] = 'That account does not exist.';
+$language['account_action_denied'] = 'You can only act on accounts below your own role, and not on your own.';
+$language['account_role_denied'] = 'You cannot give that role.';
+$language['account_username_taken'] = 'That username is already taken.';

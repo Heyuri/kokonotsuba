@@ -4,6 +4,7 @@ namespace Kokonotsuba\kernel\providers;
 
 use Kokonotsuba\account\staffAccountFromSession;
 use Kokonotsuba\containers\appContainer;
+use Kokonotsuba\policy\accountPolicy;
 use Kokonotsuba\policy\postPolicy;
 use Kokonotsuba\policy\postRenderingPolicy;
 
@@ -20,13 +21,15 @@ final class policyProvider {
 		$currentUserId = $staffAccountFromSession->getUID();
 		$roleLevel = $staffAccountFromSession->getRoleLevel();
 
-		// policies for posts and post rendering
+		// policies for posts, post rendering and accounts
 		$postPolicy = new postPolicy($authLevels, $roleLevel, $currentUserId);
 		$postRenderingPolicy = new postRenderingPolicy($authLevels, $roleLevel, $currentUserId, $container->get('cookieService'));
+		$accountPolicy = new accountPolicy($authLevels, $roleLevel, $currentUserId);
 
 		$container->set('staffAccountFromSession', $staffAccountFromSession);
 		$container->set('currentUserId', $currentUserId);
 		$container->set('postPolicy', $postPolicy);
 		$container->set('postRenderingPolicy', $postRenderingPolicy);
+		$container->set('accountPolicy', $accountPolicy);
 	}
 }
