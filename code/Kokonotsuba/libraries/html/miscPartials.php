@@ -4,6 +4,7 @@ namespace Kokonotsuba\libraries\html;
 
 use Kokonotsuba\front_pages\frontPageLinks;
 use Kokonotsuba\module_classes\moduleEngine;
+use Kokonotsuba\policy\accountPolicy;
 use Kokonotsuba\policy\frontPagePolicy;
 use Kokonotsuba\request\request;
 use Kokonotsuba\userRole;
@@ -133,7 +134,30 @@ function renderStaffNavCoreEntry(array $entry): string {
 		. sanitizeStr($entry['label']) . '</a></li>';
 }
 
-function drawAccountTable(string $liveIndexFile, array $accounts, string $csrfHiddenInput) {
+/**
+ * The select cell of one account row: a delete checkbox only when the viewer may act on it.
+ *
+ * @param object             $account      The staff account of the row.
+ * @param accountPolicy|null $accountPolicy The viewer's account policy, null to offer every row.
+ * @return string The cell's inner HTML.
+ */
+function drawAccountSelectCell(object $account, ?accountPolicy $accountPolicy): string {
+	// accounts the viewer may not delete get an empty cell
+	$mayActOn = $accountPolicy === null || $accountPolicy->canActOn((int)$account->getId(), $account->getRoleLevel());
+
+	return $mayActOn ? '<input type="checkbox" name="del_ids[]" value="' . (int)$account->getId() . '">' : '';
+}
+
+/**
+ * The staff account list with its bulk delete form.
+ *
+ * @param string             $liveIndexFile   The live index file the form posts to.
+ * @param array              $accounts        Every staff account.
+ * @param string             $csrfHiddenInput The form's CSRF input.
+ * @param accountPolicy|null $accountPolicy   The viewer's account policy, null to offer every row.
+ * @return string The table HTML.
+ */
+function drawAccountTable(string $liveIndexFile, array $accounts, string $csrfHiddenInput, ?accountPolicy $accountPolicy = null) {
 	$dat = '';
 	$accountsHTML = '';
 	
@@ -147,7 +171,7 @@ function drawAccountTable(string $liveIndexFile, array $accounts, string $csrfHi
 			$viewHTML = '[<a title="View account" href="' . sanitizeStr($liveIndexFile) . '?mode=viewStaffAccount&amp;id=' . (int)$accountID . '">View</a>]';
 
 			$accountsHTML .= '<tr> 
-					<td class="colSelect"><input type="checkbox" name="del_ids[]" value="' . (int)$accountID . '"></td>
+					<td class="colSelect">' . drawAccountSelectCell($account, $accountPolicy) . '</td>
 					<td class="colAccountID">' . (int)$accountID . '</td>
 					<td class="colUsername">' . sanitizeStr($accountUsername) . ' </td>
 					<td class="colRoleLevel">' . sanitizeStr($accountRoleLevel->displayRoleName()) . '</td>

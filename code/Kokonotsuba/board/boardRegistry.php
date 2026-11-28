@@ -36,8 +36,8 @@ final class boardRegistry {
 
 	/** The registry the running request booted; an empty one before boot (CLI tools, tests). */
 	public static function current(): self {
-		// the current registry, created empty if unset
-		return self::$current ??= new self([]);
+		// the booted registry, or a throwaway empty one so a later boot can still install itself
+		return self::$current ?? new self([]);
 	}
 
 	/** Whether a request has booted a registry yet. */

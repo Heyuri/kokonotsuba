@@ -14,6 +14,7 @@ use Kokonotsuba\template\templateEngine;
 use Kokonotsuba\userRole;
 use Throwable;
 
+use function Kokonotsuba\libraries\logError;
 use function Puchiko\createDirectory;
 use function Puchiko\createFileAndWriteText;
 use function Puchiko\rollbackCreatedPaths;
@@ -158,14 +159,33 @@ class boardService {
 			throw $e;
 		}
 
-		// rebuild the new board from the database
+		// the committed board, as the database now holds it
 		$newBoardFromDatabase = $this->getBoard($newBoardUID);
-		$newBoardFromDatabase->rebuildBoard();
+
+		// its first static pages; a failure here leaves a board the Rebuild page can finish
+		$this->rebuildNewBoard($newBoardFromDatabase);
 
 		// listeners forget what they cached about the board list
 		$this->notifyChange();
 
 		return $newBoardFromDatabase;
+	}
+
+	/**
+	 * Build a just-created board's static pages. The board is already committed, so an error is
+	 * logged instead of thrown: throwing would report a failed creation for a board that exists.
+	 *
+	 * @param board $board The newly created board.
+	 * @return void
+	 */
+	private function rebuildNewBoard(board $board): void {
+		try {
+			// draw its index pages
+			$board->rebuildBoard();
+		} catch (Throwable $e) {
+			// keep the board, record why its pages are missing
+			logError('[createBoard] first rebuild of board ' . $board->getBoardUID() . ' failed: ' . $e->getMessage());
+		}
 	}
 
 	/**

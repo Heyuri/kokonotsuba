@@ -44,7 +44,7 @@ class accountRoute implements route {
 
 		// the account list, for account managers only
 		$accountTableList = $canManageAccounts 
-			? drawAccountTable($this->config['LIVE_INDEX_FILE'], $accounts, $csrfHiddenInput) 
+			? drawAccountTable($this->config['LIVE_INDEX_FILE'], $accounts, $csrfHiddenInput, $this->accountPolicy) 
 			: '';
 
 		$currentAccount = $this->accountRepository->getAccountByID($this->staffSession->getUID());
