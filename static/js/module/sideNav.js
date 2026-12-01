@@ -44,12 +44,8 @@
 	if (styleSelect && typeof kkstyle !== 'undefined') {
 		styleSelect.addEventListener('change', function () { kkstyle.set_stylesheet(this.value, false); });
 
-		// Follow changes made from the footer or the Settings window.
-		var setStylesheet = kkstyle.set_stylesheet;
-		kkstyle.set_stylesheet = function () {
-			setStylesheet.apply(kkstyle, arguments);
-			styleSelect.value = kkstyle.get_active_stylesheet();
-		};
+		// Follow changes made from the footer or the Settings window, once each switch lands.
+		kkstyle.track_select(styleSelect);
 	} else if (styleSelect) {
 		styleSelect.parentNode.parentNode.remove();
 	}

@@ -177,7 +177,7 @@ class Post implements JsonSerializable {
 	 */
 	public function withText(array $values): static {
 		$copy = clone $this;
-		$copy->data = array_intersect_key($values, array_flip(['name', 'email', 'sub', 'com', 'tag'])) + $copy->data;
+		$copy->data = array_intersect_key($values, array_flip(['name', 'tripcode', 'secure_tripcode', 'email', 'sub', 'com', 'tag'])) + $copy->data;
 		return $copy;
 	}
 

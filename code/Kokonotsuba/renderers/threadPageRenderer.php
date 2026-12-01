@@ -26,6 +26,9 @@ use function Kokonotsuba\libraries\searchBoardArrayForBoard;
  * already built.
  */
 final class threadPageRenderer {
+	/** Replies a sticky thread previews, in place of the board's RE_DEF. */
+	private const STICKY_PREVIEW_COUNT = 1;
+
 	/** @var array<int, ?threadFragmentCache> */
 	private array $fragmentCaches = [];
 
@@ -104,13 +107,13 @@ final class threadPageRenderer {
 			}
 		}
 
-		// a stubbed thread's previews take its deleted posts too, the others keep the viewer's own visibility
+		// previews are fetched one group at a time, each sharing a reply count and deleted-post visibility
+		$previewGroups = $this->groupThreadsForPreviews($threadsToDraw, $stubbedThreads, $previewCount);
+
+		// every group's previews, keyed by the thread's place on the page
 		$previewByIndex = [];
-		foreach ([true, false] as $stubbed) {
-			$group = array_filter($threadsToDraw, fn(int $i) => isset($stubbedThreads[$i]) === $stubbed, ARRAY_FILTER_USE_KEY);
-			if ($group !== []) {
-				$previewByIndex += array_combine(array_keys($group), $this->threadService->buildThreadPreviews(array_values($group), $previewCount, $stubbed || $this->includeDeleted));
-			}
+		foreach ($previewGroups as $previewGroup) {
+			$previewByIndex += $this->fetchPreviewGroup($previewGroup);
 		}
 		ksort($previewByIndex);
 		$previews = array_values($previewByIndex);
@@ -157,6 +160,63 @@ final class threadPageRenderer {
 		}
 
 		return $html;
+	}
+
+	/**
+	 * Sort the threads to draw into groups that can share one preview query.
+	 *
+	 * @param array<int, Thread> $threadsToDraw  The threads to draw, keyed by their place on the page.
+	 * @param array<int, Thread> $stubbedThreads The threads drawn with stubs, keyed the same way.
+	 * @param int                $previewCount   The page's usual reply preview count.
+	 * @return array<string, array{previewCount: int, stubbed: bool, threads: array<int, Thread>}>
+	 */
+	private function groupThreadsForPreviews(array $threadsToDraw, array $stubbedThreads, int $previewCount): array {
+		$groups = [];
+
+		// each thread joins the group for its own reply count and stub mode
+		foreach ($threadsToDraw as $i => $thread) {
+			// how many replies this thread previews
+			$threadPreviewCount = $this->previewCountFor($thread, $previewCount);
+
+			// whether its deleted posts are drawn as stubs
+			$stubbed = isset($stubbedThreads[$i]);
+
+			// the group key and the thread's place in it
+			$key = $threadPreviewCount . ':' . (int)$stubbed;
+			$groups[$key] ??= ['previewCount' => $threadPreviewCount, 'stubbed' => $stubbed, 'threads' => []];
+			$groups[$key]['threads'][$i] = $thread;
+		}
+
+		return $groups;
+	}
+
+	/**
+	 * How many replies a thread previews: a sticky thread shows only its last one.
+	 *
+	 * @param Thread $thread       The thread being previewed.
+	 * @param int    $previewCount The page's usual reply preview count.
+	 * @return int
+	 */
+	private function previewCountFor(Thread $thread, int $previewCount): int {
+		// sticky threads stay short so they don't push the rest of the page down
+		return $thread->isSticky() ? min(self::STICKY_PREVIEW_COUNT, $previewCount) : $previewCount;
+	}
+
+	/**
+	 * Fetch the previews of one group of threads.
+	 *
+	 * @param array{previewCount: int, stubbed: bool, threads: array<int, Thread>} $previewGroup
+	 * @return array<int, ThreadData> The previews, keyed by the thread's place on the page.
+	 */
+	private function fetchPreviewGroup(array $previewGroup): array {
+		// a stubbed thread's previews take its deleted posts too, the others keep the viewer's own visibility
+		$includeDeleted = $previewGroup['stubbed'] || $this->includeDeleted;
+
+		// one query for the whole group
+		$previews = $this->threadService->buildThreadPreviews(array_values($previewGroup['threads']), $previewGroup['previewCount'], $includeDeleted);
+
+		// put each preview back at its thread's place
+		return array_combine(array_keys($previewGroup['threads']), $previews);
 	}
 
 	private function stubsFor(?IBoard $board): bool {

@@ -20,6 +20,9 @@ final class postRevisionService {
 	/** The post columns a revision holds. */
 	public const VERSIONED_FIELDS = ['name', 'email', 'sub', 'com', 'tag'];
 
+	/** Trip columns a revision holds; NULL in a revision recorded before trips were kept. */
+	public const VERSIONED_TRIP_FIELDS = ['tripcode', 'secure_tripcode'];
+
 	public function __construct(private readonly postRevisionRepository $repository) {}
 
 	/**
@@ -45,6 +48,8 @@ final class postRevisionService {
 	public function snapshot(Post $post): array {
 		return [
 			'name' => $post->getName(),
+			'tripcode' => $post->getTripcode(),
+			'secure_tripcode' => $post->getSecureTripcode(),
 			'email' => $post->getEmail(),
 			'sub' => $post->getSubject(),
 			'com' => $post->getComment(),
@@ -64,7 +69,20 @@ final class postRevisionService {
 			$values[$field] = $revision[$field] ?? '';
 		}
 
-		return $values;
+		return $values + $this->tripValuesOf($revision);
+	}
+
+	/**
+	 * A revision's trips, left out when it predates them so a restore keeps the current trip.
+	 *
+	 * @param array $revision The revision row.
+	 * @return array<string, string>
+	 */
+	private function tripValuesOf(array $revision): array {
+		// only the trip columns the revision holds a value for
+		$tripFields = array_flip(self::VERSIONED_TRIP_FIELDS);
+
+		return array_filter(array_intersect_key($revision, $tripFields), 'is_string');
 	}
 
 	/** @return array[] Every revision of a post, newest first. */

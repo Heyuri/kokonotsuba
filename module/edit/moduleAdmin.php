@@ -208,6 +208,9 @@ class moduleAdmin extends abstractModuleAdmin {
 
 		$html = '';
 
+		// the name row carries the trips the revision held
+		$revision['name'] = $this->nameWithTrips($revision);
+
 		foreach ($labels as $field => $labelKey) {
 			$value = (string)($revision[$field] ?? '');
 
@@ -220,6 +223,25 @@ class moduleAdmin extends abstractModuleAdmin {
 		}
 
 		return $html;
+	}
+
+	/**
+	 * A revision's name followed by its trips, marked the way a post shows them.
+	 *
+	 * @param array $revision The revision row or post snapshot.
+	 * @return string
+	 */
+	private function nameWithTrips(array $revision): string {
+		// the name as stored
+		$name = (string)($revision['name'] ?? '');
+
+		// ◆ for a tripcode, ★ for a secure one
+		$trips = array_filter([
+			($revision['tripcode'] ?? '') !== '' ? '◆' . $revision['tripcode'] : '',
+			($revision['secure_tripcode'] ?? '') !== '' ? '★' . $revision['secure_tripcode'] : '',
+		]);
+
+		return trim($name . ' ' . implode(' ', $trips));
 	}
 
 	/**

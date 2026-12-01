@@ -5,6 +5,7 @@ namespace Kokonotsuba\Modules\tripcode;
 use Kokonotsuba\module_classes\abstractModuleMain;
 use Kokonotsuba\module_classes\traits\listeners\RenderTripcodeListenerTrait;
 use Kokonotsuba\module_classes\traits\listeners\RegistBeginListenerTrait;
+use Kokonotsuba\module_classes\traits\listeners\PostEditNameListenerTrait;
 
 require __DIR__ . '/tripcode_src/tripcodeProcessor.php';
 require __DIR__ . '/tripcode_src/tripcodeRenderer.php';
@@ -13,6 +14,7 @@ require_once __DIR__ . '/capcodeActionType.php';
 class moduleMain extends abstractModuleMain {
 	use RenderTripcodeListenerTrait;
 	use RegistBeginListenerTrait;
+	use PostEditNameListenerTrait;
 
 	// handles rendering of tripcode/capcodes
 	private tripcodeRenderer $tripcodeRenderer;
@@ -53,6 +55,9 @@ class moduleMain extends abstractModuleMain {
 
 		// add hookpoint for tripcode generatoring 
 		$this->listenRegistBegin('onGenerateTripcode');
+
+		// the same for a name changed by an edit
+		$this->listenPostEditName('onGenerateTripcode');
 	}
 
 	private function onRenderTripcode(

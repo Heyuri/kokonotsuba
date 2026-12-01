@@ -33,6 +33,7 @@ use function Kokonotsuba\libraries\getOrCreateCsrfToken;
 use function Kokonotsuba\libraries\getRoleLevelFromSession;
 use function Kokonotsuba\libraries\html\buildTagSelectOptions;
 use function Kokonotsuba\libraries\html\getPageForPostPosition;
+use function Kokonotsuba\libraries\parseNameField;
 use function Kokonotsuba\libraries\rebuildBoardsFromPosts;
 use function Kokonotsuba\libraries\requirePostWithCsrf;
 use function Kokonotsuba\libraries\searchBoardArrayForBoard;
@@ -425,17 +426,17 @@ class moduleMain extends abstractModuleMain {
 
 		$this->assertLeavesSomethingToRead($comment, $attachmentPlan['remaining']);
 
-		$name = $this->resolveName($name);
+		// the name split into name and trip, with the board's default for a blank name
+		$nameFields = $this->buildNameFields($name, $post, true);
 
 		// the post as it stands after the edit, used for the response and the redirect
 		$editedPost = null;
 
-		$this->moduleContext->transactionManager->run(function() use ($post, $postUid, $name, $email, $subject, $comment, $tag, $attachmentPlan, &$editedPost) {
+		$this->moduleContext->transactionManager->run(function() use ($post, $postUid, $nameFields, $email, $subject, $comment, $tag, $attachmentPlan, &$editedPost) {
 			// what the post said before this edit, filed against nobody: the poster made it
 			$this->revisions->record($post, null);
 
-			$this->moduleContext->postRepository->updatePost($postUid, [
-				'name' => $name,
+			$this->moduleContext->postRepository->updatePost($postUid, $nameFields + [
 				'email' => $email,
 				'sub' => $subject,
 				'com' => editPostFields::editableTextToComment($comment, $post->getTextFormat(), $post->getComment()),
@@ -479,6 +480,11 @@ class moduleMain extends abstractModuleMain {
 
 			if (isset($fields['com'])) {
 				$fields['com'] = editPostFields::editableTextToComment((string)$fields['com'], $post->getTextFormat(), $post->getComment());
+			}
+
+			// a sent name is split into name and trip, as the post form splits it
+			if (isset($fields['name'])) {
+				$fields = $this->buildNameFields((string)$fields['name'], $post, false) + $fields;
 			}
 
 			$this->revisions->record($post, $accountId);
@@ -632,6 +638,70 @@ class moduleMain extends abstractModuleMain {
 		$postTime = strtotime($post->getRoot());
 
 		return $postTime === false || time() - $postTime <= $hours * 3600;
+	}
+
+	/**
+	 * The post columns an edited name field writes, read the way the post form reads it.
+	 *
+	 * "name#trip", "name##secure" and "name ## Capcode" go through the tripcode module as at post
+	 * time. A name typed without any '#' leaves the post's trip and capcode as they are, since the
+	 * form cannot show a trip's password back; "name#" alone removes the trip.
+	 *
+	 * @param string $rawName The name field as typed.
+	 * @param Post $post The post being edited.
+	 * @param bool $applyDefaultName Whether a blank name takes the board's default (reader edits).
+	 * @return array<string, string> name, plus tripcode, secure_tripcode and capcode when a trip was typed.
+	 */
+	private function buildNameFields(string $rawName, Post $post, bool $applyDefaultName): array {
+		// name, trip and capcode as typed
+		$nameField = parseNameField($rawName);
+
+		// a blank name takes the board's default on a reader's edit
+		$name = $applyDefaultName ? $this->resolveName($nameField['name']) : $nameField['name'];
+
+		// hash the trip and apply the fraud check, through the tripcode module
+		$nameInfo = $this->generateNameTrip($name, $nameField, $post);
+
+		// without a '#' the trip and capcode stay as they are
+		if (!$nameField['has_trip']) {
+			return ['name' => $nameInfo['name']];
+		}
+
+		return [
+			'name' => $nameInfo['name'],
+			'tripcode' => (string)$nameInfo['tripcode'],
+			'secure_tripcode' => (string)$nameInfo['secure_tripcode'],
+			'capcode' => (string)$nameInfo['capcode'],
+		];
+	}
+
+	/**
+	 * Hand a parsed name to the PostEditName listeners (the tripcode module), which set the hashed
+	 * tripcode and secure_tripcode. With no listener both stay empty, so a trip's password is never
+	 * stored as typed.
+	 *
+	 * @param string $name The name part.
+	 * @param array $nameField parseNameField()'s result.
+	 * @param Post $post The post being edited; its capcode is kept.
+	 * @return array The name info after the listeners ran.
+	 */
+	private function generateNameTrip(string $name, array $nameField, Post $post): array {
+		// the same keys RegistBegin hands the tripcode module
+		$nameInfo = [
+			'name' => $name,
+			'tripcode_input' => $nameField['tripcode_input'],
+			'secure_tripcode_input' => $nameField['secure_tripcode_input'],
+			'capcode_input' => $nameField['capcode_input'],
+			'capcode' => $post->getCapcode(),
+			'roleLevel' => getRoleLevelFromSession(),
+			'tripcode' => '',
+			'secure_tripcode' => '',
+		];
+
+		// the tripcode module hashes the trip
+		$this->moduleContext->moduleEngine->dispatch('PostEditName', [&$nameInfo]);
+
+		return $nameInfo;
 	}
 
 	/** A blank name takes the board's default, exactly as it would at post time. */
