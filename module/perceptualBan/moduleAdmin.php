@@ -90,7 +90,7 @@ class moduleAdmin extends abstractModuleAdmin {
 	}
 
 	public function ModulePage(): void {
-		$action = $_REQUEST['action'] ?? '';
+		$action = $this->moduleContext->request->getParameter('action', null, '');
 
 		if ($action === 'banAndDelete') {
 			requirePostWithCsrf($this->moduleContext->request);
@@ -112,7 +112,7 @@ class moduleAdmin extends abstractModuleAdmin {
 	}
 
 	private function handleRequests(): void {
-		$action = $_POST['action'] ?? '';
+		$action = $this->moduleContext->request->getParameter('action', 'POST', '');
 
 		if ($action === 'addBan') {
 			$this->handleAddBan();
@@ -124,10 +124,10 @@ class moduleAdmin extends abstractModuleAdmin {
 	}
 
 	private function handleBanAndDelete(): void {
-		$postUid = $_GET['post_uid'] ?? null;
+		$postUid = $this->moduleContext->request->getParameter('post_uid', 'GET', null);
 		$post = $this->fetchValidatedPost($postUid);
 
-		$fileId = (int) ($_GET['fileId'] ?? 0);
+		$fileId = (int) ($this->moduleContext->request->getParameter('fileId', 'GET', 0));
 		if (empty($fileId)) {
 			throw new BoardException(_T('perceptual_ban_no_file'));
 		}
@@ -163,10 +163,10 @@ class moduleAdmin extends abstractModuleAdmin {
 	}
 
 	private function handleBanOnly(): void {
-		$postUid = $_GET['post_uid'] ?? null;
+		$postUid = $this->moduleContext->request->getParameter('post_uid', 'GET', null);
 		$post = $this->fetchValidatedPost($postUid);
 
-		$fileId = (int) ($_GET['fileId'] ?? 0);
+		$fileId = (int) ($this->moduleContext->request->getParameter('fileId', 'GET', 0));
 		if (empty($fileId)) {
 			throw new BoardException(_T('perceptual_ban_no_file'));
 		}
@@ -223,7 +223,7 @@ class moduleAdmin extends abstractModuleAdmin {
 	}
 
 	private function handleAddBan(): void {
-		$hashHex = trim($_POST['phash'] ?? '');
+		$hashHex = trim($this->moduleContext->request->getParameter('phash', 'POST', ''));
 
 		if ($hashHex === '' || !preg_match('/^[a-fA-F0-9]{16}$/', $hashHex)) {
 			throw new BoardException(_T('perceptual_ban_invalid_hash'));
@@ -244,7 +244,7 @@ class moduleAdmin extends abstractModuleAdmin {
 	}
 
 	private function handleDeletions(): void {
-		$entryIDs = $_POST['entryIDs'] ?? null;
+		$entryIDs = $this->moduleContext->request->getParameter('entryIDs', 'POST', null);
 
 		if (empty($entryIDs)) {
 			redirect($this->moduleUrl);
@@ -263,10 +263,10 @@ class moduleAdmin extends abstractModuleAdmin {
 
 	private function drawIndex(): void {
 		$entriesPerPage = $this->getConfig('ACTIONLOG_MAX_PER_PAGE', 50);
-		$page = (int) ($_GET['page'] ?? 0);
+		$page = (int) ($this->moduleContext->request->getParameter('page', 'GET', 0));
 		$threshold = $this->getModuleConfig('HAMMING_THRESHOLD', 10);
 
-		$entryId = isset($_GET['id']) ? (int) $_GET['id'] : null;
+		$entryId = $this->moduleContext->request->hasParameter('id', 'GET') ? (int) $this->moduleContext->request->getParameter('id', 'GET') : null;
 
 		$entries = $this->perceptualBanService->getEntries($entriesPerPage, $page, $entryId);
 		$totalEntries = $this->perceptualBanService->getTotalEntries($entryId);

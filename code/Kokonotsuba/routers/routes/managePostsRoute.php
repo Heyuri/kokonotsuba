@@ -118,7 +118,7 @@ class managePostsRoute implements route {
 
 	private function buildBoardMap(): array {
 		$boardMap = [];
-		foreach (GLOBAL_BOARD_ARRAY as $board) {
+		foreach ($this->allRegularBoards as $board) {
 			$boardMap[$board->getBoardUID()] = $board;
 		}
 		return $boardMap;

@@ -300,7 +300,7 @@ testCase('is refused before anything is written', function () use ($runInstaller
 	$before = filemtime($scratch . '/databaseSettings.php');
 
 	$result = $runInstaller(['admin_username' => 'intruder']);
-	assertFailedAt($result, 'Existing install');
+	assertFailedAt($result, 'Database validation');
 
 	assertSameValue(1, $countRows($tableNames['ACCOUNT_TABLE']), 'no second account');
 	assertSameValue($before, filemtime($scratch . '/databaseSettings.php'), 'databaseSettings.php should be untouched');

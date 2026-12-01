@@ -32,6 +32,7 @@ $root = dirname(__DIR__, 2);
 require_once $root . '/autoload.php';
 require_once $root . '/code/Kokonotsuba/constants.php';
 require_once $root . '/code/Kokonotsuba/libraries/lib_database.php';
+require_once $root . '/code/Puchiko/strings.php';
 require_once $root . '/code/Kokonotsuba/libraries/lib_query.php';
 require_once $root . '/tests/framework/InMemoryTextQuoteRepository.php';
 

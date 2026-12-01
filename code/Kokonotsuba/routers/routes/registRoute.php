@@ -46,6 +46,7 @@ use function Kokonotsuba\libraries\getThumbnailFromFile;
 use function Kokonotsuba\libraries\scaleThumbnail;
 use function Puchiko\strings\strlenUnicode;
 use function Kokonotsuba\libraries\_T;
+use function Kokonotsuba\libraries\parseNameField;
 use function Kokonotsuba\libraries\getPageOfThread;
 use function Kokonotsuba\libraries\isActiveStaffSession;
 use function Kokonotsuba\libraries\searchBoardArrayForBoardByReference;
@@ -309,33 +310,13 @@ class registRoute implements route {
 		$up_incomplete = 0;
 		$is_admin = $roleLevel === userRole::LEV_ADMIN;
 
-		$tripcode = '';
-		$secure_tripcode = '';
-		$staffCapcodeInput = '';
-
-		// Store the original raw name (with tripcode and capcode) for cookie storage
-		// This must happen before capcode extraction modifies $rawName
+		// The raw name (with tripcode and capcode) is kept for the name cookie
 		$nameCookie = $rawName;
 
-		// Extract staff capcode first ( ## Capcode at the end, with leading space)
-		// This must be done before tripcode parsing so "name#trip ## Mod" works
-		if (preg_match('/\s##\s+(.+)$/', $rawName, $capcodeMatch)) {
-			$staffCapcodeInput = trim($capcodeMatch[1]);
-			$rawName = substr($rawName, 0, -strlen($capcodeMatch[0]));
-		}
+		// name, tripcode, secure tripcode and capcode, split as the edit form splits them too
+		$nameField = parseNameField((string)$rawName);
 
-		// Parse tripcode from remaining name
-		[$nameOnly, $tripcode, $secure_tripcode] = array_map('trim', explode('#', $rawName . '##'));
-
-		// If a staff capcode was extracted, pass it via secure_tripcode_input
-		// (only when secure_tripcode isn't already set from a ##securetrip)
-		if ($staffCapcodeInput !== '' && $secure_tripcode === '') {
-			$secure_tripcode = $staffCapcodeInput;
-		}
-		
-		$name = $nameOnly;
-
-		return [ 'nameCookie' => $nameCookie, 'name' => $name, 'textFormat' => textFormat::PLAIN_TEXT, 'tripcode_input' => $tripcode, 'secure_tripcode_input' => $secure_tripcode, 'capcode_input' => $staffCapcodeInput,
+		return [ 'nameCookie' => $nameCookie, 'name' => $nameField['name'], 'textFormat' => textFormat::PLAIN_TEXT, 'tripcode_input' => $nameField['tripcode_input'], 'secure_tripcode_input' => $nameField['secure_tripcode_input'], 'capcode_input' => $nameField['capcode_input'],
 			 'tripcode' => '', 'secure_tripcode' => '', 'capcode' => '', 'email' => $email, 'sub' => $sub, 'comment' => $comment, 'pwd' => $pwd,
 			 'category' => $category, 'tag' => $tag, 'resno' => $resno, 'pwdc' => $pwdc, 'ip' => $ip,
 			 'thread_uid' => $thread_uid, 'isReply' => $isReply, 'roleLevel' => $roleLevel, 'time' => $time,

@@ -17,7 +17,7 @@
 	</thead>
 	<tbody>
 		<!--&FOREACH($ROWS,'BANNER_INDEX_ROW')-->
-		<!--&IF($EMPTY,'<tr><td colspan="3">No approved banners yet.</td></tr>','')-->
+		<!--&IF($EMPTY,'<tr><td colspan="{$COLUMN_COUNT}">No approved banners yet.</td></tr>','')-->
 	</tbody>
 </table>
 </div>

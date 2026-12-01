@@ -1,0 +1,198 @@
+<?php
+
+/**
+ * Integration tests for postSearchService::searchThreads, the merge page's FULLTEXT thread filter.
+ *
+ * Usage - point this at a throwaway database; it drops every table in it on each run:
+ *
+ *   KOKO_TEST_DSN='mysql:host=127.0.0.1;dbname=koko_test;charset=utf8mb4' \
+ *   KOKO_TEST_USER=claude KOKO_TEST_PASS=claude_local_dev \
+ *   php tests/integration/threadSearch.php
+ *
+ * Exit code is 0 when everything passes, 1 on failure, 2 when no database is reachable.
+ */
+
+if (PHP_SAPI !== 'cli') {
+	http_response_code(403);
+	exit("This script must be run from the command line.\n");
+}
+
+$root = dirname(__DIR__, 2);
+
+require_once $root . '/autoload.php';
+require_once $root . '/code/Kokonotsuba/constants.php';
+require_once $root . '/code/Kokonotsuba/libraries/lib_database.php';
+require_once $root . '/code/Kokonotsuba/libraries/lib_query.php';
+
+use Kokonotsuba\database\databaseConnection;
+use Kokonotsuba\migrations\migrationLedger;
+use Kokonotsuba\migrations\migrationRunner;
+use Kokonotsuba\migrations\schemaInspector;
+use Kokonotsuba\post\postSearchRepository;
+use Kokonotsuba\post\postSearchService;
+
+$passed = 0;
+$failed = [];
+
+function testCase(string $name, callable $fn): void {
+	global $passed, $failed;
+
+	try {
+		$fn();
+		$passed++;
+		echo "  \033[32m✓\033[0m {$name}\n";
+	} catch (Throwable $e) {
+		$failed[] = $name;
+		echo "  \033[31m✗\033[0m {$name}\n      {$e->getMessage()}\n";
+	}
+}
+
+function assertSameValue(mixed $expected, mixed $actual, string $message): void {
+	if ($expected !== $actual) {
+		throw new RuntimeException($message . "\n      expected: " . json_encode($expected) . "\n      actual:   " . json_encode($actual));
+	}
+}
+
+$dsn  = getenv('KOKO_TEST_DSN') ?: '';
+$user = getenv('KOKO_TEST_USER') ?: '';
+$pass = getenv('KOKO_TEST_PASS') ?: '';
+
+if ($dsn === '' || !preg_match('/host=([^;]+)/', $dsn, $hostMatch) || !preg_match('/dbname=([^;]+)/', $dsn, $nameMatch)) {
+	fwrite(STDERR, "KOKO_TEST_DSN must be set and contain host= and dbname=.\n");
+	exit(2);
+}
+
+preg_match('/charset=([^;]+)/', $dsn, $charsetMatch);
+
+try {
+	$pdo = new PDO($dsn, $user, $pass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+} catch (PDOException $e) {
+	fwrite(STDERR, "No database reachable: {$e->getMessage()}\n");
+	exit(2);
+}
+
+databaseConnection::createInstance([
+	'DATABASE_DRIVER' => 'mysql',
+	'DATABASE_HOST' => $hostMatch[1],
+	'DATABASE_NAME' => $nameMatch[1],
+	'DATABASE_CHARSET' => $charsetMatch[1] ?? 'utf8mb4',
+	'DATABASE_USERNAME' => $user,
+	'DATABASE_PASSWORD' => $pass,
+]);
+
+$databaseConnection = databaseConnection::getInstance();
+$tableNames = require $root . '/tables.php';
+
+$pdo->exec('SET FOREIGN_KEY_CHECKS = 0');
+foreach ($pdo->query('SHOW TABLES')->fetchAll(PDO::FETCH_COLUMN) as $table) {
+	$pdo->exec("DROP TABLE IF EXISTS `{$table}`");
+}
+$pdo->exec('SET FOREIGN_KEY_CHECKS = 1');
+
+(new migrationRunner(
+	$databaseConnection,
+	new migrationLedger($databaseConnection, $tableNames['SCHEMA_MIGRATION_TABLE']),
+	new schemaInspector($databaseConnection, $nameMatch[1]),
+	$tableNames,
+	$root,
+	Kokonotsuba\KOKO_VERSION,
+	static function (string $message, string $level): void {}
+))->up();
+
+// ---------------------------------------------------------------------------
+// Fixture: three threads, bumped and created in different orders
+// ---------------------------------------------------------------------------
+
+$pdo->exec(
+	"INSERT INTO `{$tableNames['BOARD_TABLE']}` (board_uid, board_identifier, board_title, storage_directory_name, listed)
+	 VALUES (1, 'a', 'Board A', 'a', 1)"
+);
+
+$insertThread = $pdo->prepare(
+	"INSERT INTO `{$tableNames['THREAD_TABLE']}` (thread_uid, post_op_number, post_op_post_uid, boardUID, last_bump_time, thread_created_time)
+	 VALUES (:thread, :no, :uid, 1, :bumped, :created)"
+);
+$insertPost = $pdo->prepare(
+	"INSERT INTO `{$tableNames['POST_TABLE']}`
+	 (post_uid, no, boardUID, thread_uid, post_position, is_op, root, pwd, now, name, email, sub, com, host, status)
+	 VALUES (:uid, :no, 1, :thread, :pos, :is_op, :root, '', '', 'Anonymous', '', :sub, :com, '10.0.0.1', '')"
+);
+
+// t-a: bumped second, created last
+$insertThread->execute([':thread' => 't-a', ':no' => 100, ':uid' => 1, ':bumped' => '2026-02-01 00:00:00', ':created' => '2026-01-03 00:00:00']);
+$insertPost->execute([':uid' => 1, ':no' => 100, ':thread' => 't-a', ':pos' => 0, ':is_op' => 1, ':root' => '2026-01-03 00:00:00', ':sub' => 'pets', ':com' => 'cats living here']);
+
+// t-b: bumped last, created second
+$insertThread->execute([':thread' => 't-b', ':no' => 200, ':uid' => 2, ':bumped' => '2026-03-01 00:00:00', ':created' => '2026-01-02 00:00:00']);
+$insertPost->execute([':uid' => 2, ':no' => 200, ':thread' => 't-b', ':pos' => 0, ':is_op' => 1, ':root' => '2026-01-02 00:00:00', ':sub' => '', ':com' => 'cats and dogs']);
+
+// t-c: its OP does not match, only a reply does, so it must never be listed for "cats"
+$insertThread->execute([':thread' => 't-c', ':no' => 300, ':uid' => 3, ':bumped' => '2026-01-05 00:00:00', ':created' => '2026-01-01 00:00:00']);
+$insertPost->execute([':uid' => 3, ':no' => 300, ':thread' => 't-c', ':pos' => 0, ':is_op' => 1, ':root' => '2026-01-01 00:00:00', ':sub' => '', ':com' => 'birds only']);
+$insertPost->execute([':uid' => 4, ':no' => 301, ':thread' => 't-c', ':pos' => 1, ':is_op' => 0, ':root' => '2026-01-05 00:00:00', ':sub' => '', ':com' => 'cats in reply']);
+
+$search = new postSearchService(new postSearchRepository(
+	$databaseConnection,
+	$tableNames['POST_TABLE'],
+	$tableNames['THREAD_TABLE'],
+	$tableNames['DELETED_POSTS_TABLE'],
+	$tableNames['FILE_TABLE'],
+	$tableNames['SOUDANE_TABLE'],
+	$tableNames['NOTE_TABLE'],
+	$tableNames['ACCOUNT_TABLE'],
+));
+
+echo "\nthread search\n";
+
+testCase('a comment match lists threads by bump, OPs only', function () use ($search) {
+	$result = $search->searchThreads([], ['com' => 'cats'], [1], 'last_bump_time', 1, 10);
+	assertSameValue(['t-b', 't-a'], $result['thread_uids'], 'thread order');
+	assertSameValue(2, $result['total'], 'total');
+});
+
+testCase('creation order sorts the same hits differently', function () use ($search) {
+	$result = $search->searchThreads([], ['com' => 'cats'], [1], 'thread_created_time', 1, 10);
+	assertSameValue(['t-a', 't-b'], $result['thread_uids'], 'thread order');
+});
+
+testCase('an unknown order column falls back to bump', function () use ($search) {
+	$result = $search->searchThreads([], ['com' => 'cats'], [1], 'post_uid; DROP TABLE x', 1, 10);
+	assertSameValue(['t-b', 't-a'], $result['thread_uids'], 'thread order');
+});
+
+testCase('the excluded thread is left out of page and count', function () use ($search) {
+	$result = $search->searchThreads([], ['com' => 'cats'], [1], 'last_bump_time', 1, 10, 't-b');
+	assertSameValue(['t-a'], $result['thread_uids'], 'thread uids');
+	assertSameValue(1, $result['total'], 'total');
+});
+
+testCase('paging splits the hits', function () use ($search) {
+	$result = $search->searchThreads([], ['com' => 'cats'], [1], 'last_bump_time', 2, 1);
+	assertSameValue(['t-a'], $result['thread_uids'], 'second page');
+	assertSameValue(2, $result['total'], 'total');
+});
+
+testCase('an OP number finds its thread', function () use ($search) {
+	$result = $search->searchThreads([], ['no' => '300'], [1], 'last_bump_time', 1, 10);
+	assertSameValue(['t-c'], $result['thread_uids'], 'thread uids');
+});
+
+testCase('a reply number finds nothing', function () use ($search) {
+	$result = $search->searchThreads([], ['no' => '301'], [1], 'last_bump_time', 1, 10);
+	assertSameValue([], $result['thread_uids'], 'thread uids');
+});
+
+testCase('a subject match is searched', function () use ($search) {
+	$result = $search->searchThreads([], ['sub' => 'pets'], [1], 'last_bump_time', 1, 10);
+	assertSameValue(['t-a'], $result['thread_uids'], 'thread uids');
+});
+
+echo "\n";
+
+if ($failed) {
+	echo "\033[31m" . count($failed) . " failed\033[0m, {$passed} passed\n";
+	exit(1);
+}
+
+echo "\033[32mAll {$passed} tests passed.\033[0m\n";
+exit(0);

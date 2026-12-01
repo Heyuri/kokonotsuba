@@ -100,17 +100,16 @@ class moduleAdmin extends abstractModuleAdmin {
 
 	/** @return board[] */
 	private function boardsInScope(string $scope): array {
+		// every board, or the one whose uid the scope names
 		if ($scope === 'all') {
-			return GLOBAL_BOARD_ARRAY;
+			return $this->moduleContext->boardRegistry->all();
 		}
 
-		foreach (GLOBAL_BOARD_ARRAY as $board) {
-			if ((string)$board->getBoardUID() === $scope) {
-				return [$board];
-			}
-		}
+		// the board for the scope
+		$board = ctype_digit($scope) ? $this->moduleContext->boardRegistry->get((int)$scope) : null;
 
-		return [];
+		// the board in a list, else none
+		return $board ? [$board] : [];
 	}
 
 	public function ModulePage(): void {
@@ -133,7 +132,8 @@ class moduleAdmin extends abstractModuleAdmin {
 		$hitRepository = getThreadCacheHitRepository($this->moduleContext);
 
 		$diskStats = [];
-		foreach (GLOBAL_BOARD_ARRAY as $board) {
+		$registeredBoards = $this->moduleContext->boardRegistry->all();
+		foreach ($registeredBoards as $board) {
 			$diskStats[$board->getBoardUID()] = threadCacheDiskStats::forBoard($board);
 		}
 
@@ -180,7 +180,8 @@ class moduleAdmin extends abstractModuleAdmin {
 
 	private function renderScopeOptions(): string {
 		$html = '<option value="all">' . sanitizeStr(_T('thread_cache_scope_all')) . '</option>';
-		foreach (GLOBAL_BOARD_ARRAY as $board) {
+		$registeredBoards = $this->moduleContext->boardRegistry->all();
+		foreach ($registeredBoards as $board) {
 			$html .= '<option value="' . $board->getBoardUID() . '">' . $this->boardLabel($board) . '</option>';
 		}
 
@@ -202,7 +203,8 @@ class moduleAdmin extends abstractModuleAdmin {
 		$html .= '</tr></thead><tbody>';
 
 		$allHits = [];
-		foreach (GLOBAL_BOARD_ARRAY as $board) {
+		$registeredBoards = $this->moduleContext->boardRegistry->all();
+		foreach ($registeredBoards as $board) {
 			$uid = $board->getBoardUID();
 			$rows = $hitTotals[$uid] ?? [];
 			$allHits = array_merge($allHits, $rows);
@@ -267,7 +269,8 @@ class moduleAdmin extends abstractModuleAdmin {
 		}
 
 		$boards = [];
-		foreach (GLOBAL_BOARD_ARRAY as $board) {
+		$registeredBoards = $this->moduleContext->boardRegistry->all();
+		foreach ($registeredBoards as $board) {
 			$boards[$board->getBoardUID()] = $board;
 		}
 

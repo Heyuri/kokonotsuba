@@ -158,6 +158,23 @@ class postSearchService {
 		// Normalize the combine mode; anything other than 'or' falls back to 'and'.
 		$searchMode = strtolower($searchMode) === 'or' ? 'or' : 'and';
 
+		$fields = $this->compileFields($stopWords, $fields, $matchWholeWords, $searchMode);
+
+		// The date range is compared against the timestamp column rather than tokenized,
+		// so it is added after the full-text pass. It arrives as its own arguments (not
+		// through $fields) so a caller cannot smuggle a raw value into the comparison.
+		$fields += $this->buildDateRangeFields($dateAfter, $dateBefore);
+
+		// calculate pagination parameters
+		$offset = ($page - 1) * $postsPerPage;
+
+		return $this->searchByFullText($fields, $boardUids, $openingPostOnly, $postsPerPage, $offset);
+	}
+
+	/**
+	 * Sanitize the fields and compile each into its boolean FULLTEXT token.
+	 */
+	private function compileFields(array $stopWords, array $fields, bool $matchWholeWords, string $searchMode): array {
 		// sanitize fields
 		$fields = $this->sanitizeFields($fields);
 
@@ -186,15 +203,24 @@ class postSearchService {
 			$fields['name_tripcode'] = $tripcodeCandidate;
 		}
 
-		// The date range is compared against the timestamp column rather than tokenized,
-		// so it is added after the full-text pass. It arrives as its own arguments (not
-		// through $fields) so a caller cannot smuggle a raw value into the comparison.
-		$fields += $this->buildDateRangeFields($dateAfter, $dateBefore);
+		return $fields;
+	}
 
-		// calculate pagination parameters
-		$offset = ($page - 1) * $postsPerPage;
+	/**
+	 * A page of thread UIDs whose opening post matches the fields, sorted by a thread column.
+	 *
+	 * @return array{thread_uids: string[], total: int}
+	 */
+	public function searchThreads(array $stopWords, array $fields, array $boardUids, string $threadOrder, int $page, int $perPage, ?string $excludeThread = null): array {
+		// general spans replies and file names, which a thread search has no use for
+		unset($fields['general']);
+		$fields = $this->compileFields($stopWords, $fields, false, 'and');
 
-		return $this->searchByFullText($fields, $boardUids, $openingPostOnly, $postsPerPage, $offset);
+		$offset = (max(1, $page) - 1) * $perPage;
+		return [
+			'thread_uids' => $this->postSearchRepository->fetchMatchingThreadUids($fields, $boardUids, $threadOrder, $perPage, $offset, $excludeThread),
+			'total' => $this->postSearchRepository->countMatchingThreads($fields, $boardUids, $excludeThread),
+		];
 	}
 
 	/**

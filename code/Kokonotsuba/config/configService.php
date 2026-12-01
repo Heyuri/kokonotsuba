@@ -27,11 +27,11 @@ class configService {
 	/** @var array<int, array<string, mixed>> Overrides already read this request, by scope. */
 	private array $overridesCache = [];
 
-	/** True once every scope's row has been read, so a scope with no row needs no query. */
-	private bool $allOverridesLoaded = false;
+	/** Globals + schema defaults; the same for the whole process. */
+	private static ?array $defaultsCache = null;
 
-	/** @var array<int, true> Scopes written since the bulk read, which are re-read on their own. */
-	private array $staleOverrides = [];
+	/** Defaults with the global overrides on top, until the global scope is written. */
+	private ?array $siteConfigCache = null;
 
 	public function __construct(
 		private readonly configRepository $configRepository
@@ -48,26 +48,7 @@ class configService {
 			return $this->overridesCache[$boardUid];
 		}
 
-		// Every board is assembled at bootstrap, each against its own scope and the global one,
-		// so the first miss reads every row at once rather than one row per board.
-		if (!$this->allOverridesLoaded) {
-			foreach ($this->configRepository->getAllOverrides() as $uid => $stored) {
-				$this->overridesCache[$uid] = self::knownFields($stored, $uid);
-			}
-			$this->allOverridesLoaded = true;
-			$this->staleOverrides = [];
-
-			if (isset($this->overridesCache[$boardUid])) {
-				return $this->overridesCache[$boardUid];
-			}
-		}
-
-		// A scope missing from the bulk read has no row, unless it was written since.
-		if (!isset($this->staleOverrides[$boardUid])) {
-			return $this->overridesCache[$boardUid] = [];
-		}
-		unset($this->staleOverrides[$boardUid]);
-
+		// Boards resolve their config on first use, so a request reads only the scopes it touches.
 		return $this->overridesCache[$boardUid] = self::knownFields($this->configRepository->getOverridesByBoardUid($boardUid), $boardUid);
 	}
 
@@ -87,7 +68,11 @@ class configService {
 	/** Drop what is cached for a scope after a write, so the next read comes from the table. */
 	private function forgetOverrides(int $boardUid): void {
 		unset($this->overridesCache[$boardUid]);
-		$this->staleOverrides[$boardUid] = true;
+
+		// every board inherits the global scope
+		if ($boardUid === GLOBAL_BOARD_UID) {
+			$this->siteConfigCache = null;
+		}
 	}
 
 	/**
@@ -98,6 +83,11 @@ class configService {
 	 * @return array The default $config array, backward-compatible with the legacy cascade.
 	 */
 	public static function resolveDefaults(): array {
+		// neither layer changes during a process
+		if (self::$defaultsCache !== null) {
+			return self::$defaultsCache;
+		}
+
 		// Layer 1: immutable globals + computed board defaults.
 		$config = getGlobalConfig();
 		if (!is_array($config)) {
@@ -109,7 +99,32 @@ class configService {
 			self::setNested($config, (string)$dotpath, $default);
 		}
 
-		return $config;
+		// cache and hand back the defaults
+		return self::$defaultsCache = $config;
+	}
+
+	/**
+	 * The site config: defaults with the global overrides on top, which every board starts from
+	 * and which answers any key a board cannot override (configSchema::isBoardScoped()).
+	 *
+	 * @return array The global scope's effective config.
+	 */
+	public function getSiteConfig(): array {
+		// built once, dropped when the global scope is written
+		if ($this->siteConfigCache !== null) {
+			return $this->siteConfigCache;
+		}
+
+		// Layers 1 & 2: globals + schema defaults.
+		$config = self::resolveDefaults();
+
+		// Layer 3: the global config, applied to every board.
+		foreach ($this->getOverrides(GLOBAL_BOARD_UID) as $dotpath => $value) {
+			self::setNested($config, (string)$dotpath, $value);
+		}
+
+		// cache and hand back the site config
+		return $this->siteConfigCache = $config;
 	}
 
 	/**
@@ -120,13 +135,8 @@ class configService {
 	 * @return array The complete $config array, backward-compatible with the legacy cascade.
 	 */
 	public function getEffectiveConfig(int $boardUid): array {
-		// Layers 1 & 2: globals + schema defaults.
-		$config = self::resolveDefaults();
-
-		// Layer 3: the global config, applied to every board.
-		foreach ($this->getOverrides(GLOBAL_BOARD_UID) as $dotpath => $value) {
-			self::setNested($config, (string)$dotpath, $value);
-		}
+		// Layers 1 to 3: the shared site config.
+		$config = $this->getSiteConfig();
 
 		// Layer 4: this board's own overrides.
 		if ($boardUid !== GLOBAL_BOARD_UID) {

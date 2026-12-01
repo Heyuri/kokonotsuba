@@ -41,7 +41,7 @@ class moduleMain extends abstractModuleMain {
         $currentBoard = $this->moduleContext->board;
 
         // you can also fetch all board objects from the global constant
-        $allBoards = GLOBAL_BOARD_ARRAY;
+        $allBoards = $this->moduleContext->boardRegistry->all();
     }
 
     /*

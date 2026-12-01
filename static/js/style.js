@@ -52,14 +52,19 @@ function kkDropBootStyle(title) {
 	if (boot && boot.getAttribute("data-title") !== title) boot.remove();
 }
 
+/** Whether this set has a style titled `title`. */
+function kkStyleExists(title) {
+	var link = document.getElementsByClassName("linkstyle");
+	for (var i = 0; i < link.length; i++) {
+		if (link[i].title === title) return true;
+	}
+	return false;
+}
+
 /** Enable the link titled `title`; false when this set has no such style. */
 function kkApplyStyle(title) {
 	var link = document.getElementsByClassName("linkstyle");
-	var found = false;
-	for (var i = 0; i < link.length; i++) {
-		if (link[i].title === title) found = true;
-	}
-	if (!found) return false;
+	if (!kkStyleExists(title)) return false;
 	kkDropBootStyle(title);
 	for (var i = 0; i < link.length; i++) {
 		link[i].disabled = link[i].title !== title;
@@ -126,8 +131,8 @@ const kkstyle = {
 	/** Re-apply the stored style and user CSS without writing them back. */
 	sync_from_store: function() {
 		var saved = kkStore.get(KKSTYLE_KEY);
-		if (saved && saved !== kkstyle.get_active_stylesheet() && kkApplyStyle(saved)) {
-			// Through set_stylesheet so wrappers (sideNav) update their selects
+		if (saved && saved !== kkstyle.get_active_stylesheet() && kkStyleExists(saved)) {
+			// through set_stylesheet so the old style stays on until the new one loads
 			kkstyle.set_stylesheet(saved, false);
 		} else if (saved && kkStyleCookieGet() !== saved) {
 			kkStyleCookieSet(saved);
@@ -164,9 +169,9 @@ const kkstyle = {
 		var stylesel = kkstyle.stylessel.cloneNode(true);
 		stylesel.onchange = function(event) {
 			kkstyle.set_stylesheet(this.value, false);
-			stylesel.value = kkstyle.get_active_stylesheet();
 		};
 		stylesel.value = kkstyle.get_active_stylesheet();
+		kkstyle.track_select(stylesel);
 		div.appendChild(stylesel);
 	},
 	update_usercss: function(value) {
@@ -187,44 +192,79 @@ const kkstyle = {
 	},
 	_usercssPending: null,
 	_usercssTimer: null,
-	set_stylesheet: function(styletitle, _scroll = true) {
-		var active = null;
-		if (styletitle) {
-			var find = false;
-			var link = document.getElementsByClassName("linkstyle");
-
-			for (var i = 0; i < link.length; i++) {
-				link[i].disabled = true;
-			}
-
-			if (styletitle !== "Random") {
-				for (var i = 0; i < link.length; i++) {
-					if (link[i].title == styletitle) {
-						find = true;
-						link[i].disabled = false;
-					}
-				}
-			} else {
-				find = true;
-				var rnd_i = Math.floor(Math.random() * link.length);
-				link[rnd_i].disabled = false;
-			}
-
-			if (!find) {
-				console.error("ERROR: Invalid style.");
-				kkstyle.set_preferred_stylesheet();
-				return;
-			} else {
-				active = kkstyle.get_active_stylesheet();
-				kkDropBootStyle(active);
-				kkStyleSave(active);
-			}
-		} else {
-			active = kkstyle.get_active_stylesheet();
+	set_stylesheet: function(styletitle, _scroll = true, _save = true) {
+		// no title only syncs the picker to the style that is on
+		if (!styletitle) {
+			kkstyle.show_active(_scroll);
+			return;
 		}
 
+		// the links the pick names, one at random for "Random"
+		var targets = kkstyle.find_style_links(styletitle);
+		if (targets.length === 0) {
+			console.error("ERROR: Invalid style.");
+			kkstyle.set_preferred_stylesheet();
+			return;
+		}
+
+		// the old style stays on until the new one has loaded, so the page never paints unstyled
+		var request = ++kkstyle._switchRequest;
+		kkWhenStylesLoaded(targets, function() {
+			// a newer pick made while this one loaded wins
+			if (request !== kkstyle._switchRequest) return;
+
+			// only the picked style stays on
+			kkstyle.enable_only(targets);
+
+			// the boot copy of a different style goes
+			var active = kkstyle.get_active_stylesheet();
+			kkDropBootStyle(active);
+
+			// a fallback must not replace a pick this board just does not have
+			if (_save) kkStyleSave(active);
+
+			kkstyle.show_active(_scroll);
+		});
+	},
+	_switchRequest: 0,
+	/** The style links titled `styletitle`, or one random link for "Random". */
+	find_style_links: function(styletitle) {
+		var link = Array.prototype.slice.call(document.getElementsByClassName("linkstyle"));
+
+		// a random pick is any one link
+		if (styletitle === "Random") {
+			return link.length ? [link[Math.floor(Math.random() * link.length)]] : [];
+		}
+
+		return link.filter(function(l) { return l.title == styletitle; });
+	},
+	/** Turn on the given links and every other style link off. */
+	enable_only: function(targets) {
+		var link = document.getElementsByClassName("linkstyle");
+		for (var i = 0; i < link.length; i++) {
+			// the picked links on, through the flag an alternate needs
+			if (targets.indexOf(link[i]) === -1) {
+				link[i].disabled = true;
+			} else if (link[i].disabled) {
+				kkEnableStyleLink(link[i]);
+			}
+		}
+	},
+	/** Show the active style in the footer picker and every tracked one. */
+	show_active: function(_scroll) {
+		var active = kkstyle.get_active_stylesheet();
+
+		// pickers no longer on the page are dropped
+		kkstyle._selects = kkstyle._selects.filter(function(sel) { return sel.isConnected; });
+
 		kkstyle.stylessel.value = active;
+		kkstyle._selects.forEach(function(sel) { sel.value = active; });
 		if (_scroll) kkstyle.stylessel.scrollIntoView({ behavior: "smooth", block: "center" });
+	},
+	_selects: [],
+	/** Keep another style picker in step with the active style once each switch lands. */
+	track_select: function(sel) {
+		if (kkstyle._selects.indexOf(sel) === -1) kkstyle._selects.push(sel);
 	},
 	get_active_stylesheet: function() {
 		var link = document.getElementsByClassName("linkstyle");
@@ -243,25 +283,93 @@ const kkstyle = {
 		return "";
 	},
 	set_preferred_stylesheet: function() {
-		kkstyle.set_stylesheet(kkstyle.get_preferred_stylesheet(), false);
+		kkstyle.set_stylesheet(kkstyle.get_preferred_stylesheet(), false, false);
 	},
 };
 
-/** Prefetch the inactive styles once idle, so a switch does not wait on the network. */
-window.addEventListener('load', function() {
-	var idle = window.requestIdleCallback || function(cb) { setTimeout(cb, 200); };
-	idle(function() {
-		var link = document.getElementsByClassName("linkstyle");
-		for (var i = 0; i < link.length; i++) {
-			if (!link[i].disabled) continue;
-			var p = document.createElement('link');
-			p.rel = 'prefetch';
-			p.as = 'style';
-			p.href = link[i].href;
-			document.head.appendChild(p);
-		}
+/**
+ * Load and parse every inactive style up front as a sheet that never applies (media "not all"),
+ * so switching to one is served from the browser's cache instead of the network.
+ */
+function kkWarmStyles() {
+	var link = document.getElementsByClassName("linkstyle");
+	var boot = document.getElementById("kkstyleboot");
+	var seen = {};
+
+	// the boot sheet and the default one are already loaded, unless script turned the default off
+	if (boot) seen[boot.href] = true;
+	for (var i = 0; i < link.length; i++) {
+		if (!kkStyleIsInactive(link[i])) seen[link[i].href] = true;
+	}
+
+	// one warm copy per inactive file
+	for (var i = 0; i < link.length; i++) {
+		if (seen[link[i].href]) continue;
+		seen[link[i].href] = true;
+
+		var warm = document.createElement('link');
+		warm.rel = 'stylesheet';
+		warm.media = 'not all';
+		warm.className = 'kkstylewarm';
+		warm.href = link[i].href;
+		document.head.appendChild(warm);
+	}
+}
+
+/**
+ * Switch a style link on. An alternate sheet only draws once its disabled flag is cleared, so it
+ * is set first: assigning false to a link that never had it does nothing.
+ */
+function kkEnableStyleLink(l) {
+	l.disabled = true;
+	l.disabled = false;
+}
+
+/** Whether a style link is not drawing at load: switched off from script, or an alternate. */
+function kkStyleIsInactive(l) {
+	return l.disabled || l.rel.indexOf("alternate") !== -1;
+}
+
+/**
+ * Turn the links on next to the current style and call `done` once each has loaded; a link the
+ * browser had already loaded counts at once. A stalled file swaps after 3 seconds anyway.
+ */
+function kkWhenStylesLoaded(targets, done) {
+	var pending = 0;
+	var finished = false;
+
+	// runs `done` once, whichever comes first
+	var finish = function() {
+		if (finished) return;
+		finished = true;
+		done();
+	};
+
+	// each sheet that still has to load is waited on
+	targets.forEach(function(l) {
+		var loaded = !!l.sheet;
+		kkEnableStyleLink(l);
+		if (loaded || l.sheet) return;
+
+		pending++;
+		var settle = function() { if (--pending === 0) finish(); };
+		l.addEventListener('load', settle, { once: true });
+		l.addEventListener('error', settle, { once: true });
 	});
-});
+
+	if (pending === 0) {
+		finish();
+		return;
+	}
+	setTimeout(finish, 3000);
+}
+
+// the other styles warm up once the page itself has what it needs
+if (document.readyState === 'loading') {
+	document.addEventListener('DOMContentLoaded', kkWarmStyles);
+} else {
+	kkWarmStyles();
+}
 
 // Leaving the page mid-pause still saves the last edit
 window.addEventListener('pagehide', function() { kkstyle.flush_usercss(); });

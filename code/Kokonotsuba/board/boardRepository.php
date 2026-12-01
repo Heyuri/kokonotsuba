@@ -183,9 +183,9 @@ class boardRepository extends baseRepository {
 	 * @param int    $listed                  Whether the board appears in board listings (0 or 1).
 	 * @param string $storage_directory_name  Directory name for board storage.
 	 * @param string $subdomain               Subdomain the board is served from ('' for none).
-	 * @return void
+	 * @return int The new board's UID.
 	 */
-	public function addNewBoard($board_identifier, $board_title, $board_sub_title, $listed, $storage_directory_name, $subdomain = '') {
+	public function addNewBoard($board_identifier, $board_title, $board_sub_title, $listed, $storage_directory_name, $subdomain = ''): int {
 		$this->insert([
 			'board_identifier' => $board_identifier,
 			'board_title' => $board_title,
@@ -194,7 +194,10 @@ class boardRepository extends baseRepository {
 			'storage_directory_name' => $storage_directory_name,
 			'subdomain' => $subdomain,
 		]);
+		// the insert's own id, never a MAX() read
+		$boardUid = (int) $this->lastInsertId();
 		$this->invalidateBoardCache();
+		return $boardUid;
 	}
 
 	/**
@@ -215,24 +218,18 @@ class boardRepository extends baseRepository {
 
 
 	/**
-	 * Return the next AUTO_INCREMENT value for the boards table (result cached per request).
+	 * Whether another board already uses this identifier, compared in the column's collation
+	 * like the unique index does.
 	 *
-	 * @return int Next available board UID.
+	 * @param string $identifier Board identifier.
+	 * @param int    $exceptUid  Board UID to ignore (the board being renamed), 0 for none.
+	 * @return bool True when another board has it.
 	 */
-	public function getNextBoardUID() {
-		return $this->cacheMethodResult(__METHOD__, function () {
-			return $this->getNextAutoIncrement();
-		});
+	public function isIdentifierTaken(string $identifier, int $exceptUid = 0): bool {
+		// any other row with this identifier
+		return (bool) $this->queryColumn(
+			"SELECT 1 FROM {$this->table} WHERE board_identifier = :identifier AND board_uid <> :except LIMIT 1",
+			[':identifier' => $identifier, ':except' => $exceptUid]
+		);
 	}
-
-	/**
-	 * Return the highest board UID currently in the table (result cached per request).
-	 *
-	 * @return int|null Maximum board UID, or null if the table is empty.
-	 */
-	public function getLastBoardUID() {
-		return $this->cacheMethodResult(__METHOD__, function () {
-			return $this->queryColumn("SELECT MAX(board_uid) FROM {$this->table}");
-		});
-	}  
 }

@@ -93,7 +93,7 @@ class moduleAdmin extends abstractModuleAdmin {
 		$successMessage = $dispatched === '1' ? 'Rebuild job started.' : '';
 
 		$templateValues = [
-			'{$REBUILD_CHECK_LIST}' => generateRebuildListCheckboxHTML(GLOBAL_BOARD_ARRAY),
+			'{$REBUILD_CHECK_LIST}' => generateRebuildListCheckboxHTML($this->moduleContext->boardRegistry->all()),
 			'{$MODULE_URL}'         => sanitizeStr($this->modulePageUrl),
 			'{$CSRF_TOKEN}'         => getCsrfHiddenInput(),
 			'{$SUCCESS_MESSAGE}'    => sanitizeStr($successMessage),

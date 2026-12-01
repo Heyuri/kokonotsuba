@@ -6,16 +6,10 @@ namespace Kokonotsuba\routers\routes;
 
 use Kokonotsuba\routers\route;
 use Exception;
-use Kokonotsuba\database\databaseConnection;
 use Kokonotsuba\error\softErrorHandler;
 use Kokonotsuba\error\BoardException;
 use Kokonotsuba\board\boardService;
-use Kokonotsuba\cache\path_cache\boardPathService;
-use Kokonotsuba\database\transactionManager;
-use Kokonotsuba\post\postRepository;
-use Kokonotsuba\thread\threadRepository;
-use Kokonotsuba\post\attachment\fileService;
-use Kokonotsuba\quote_link\quoteLinkRepository;
+use Kokonotsuba\board\boardRegistry;
 use Kokonotsuba\userRole;
 use Kokonotsuba\board\boardCreator;
 use Kokonotsuba\config\configArrayMove;
@@ -33,18 +27,12 @@ use const Kokonotsuba\GLOBAL_BOARD_UID;
 
 class handleBoardRequestsRoute implements route {
 	public function __construct(
-		private databaseConnection $databaseConnection,
 		private array $config,
 		private softErrorHandler $softErrorHandler,
 		private boardService $boardService,
-		private boardPathService $boardPathService,
-		private transactionManager $transactionManager,
-		private postRepository $postRepository,
-		private threadRepository $threadRepository,
-		private fileService $fileService,
-		private quoteLinkRepository $quoteLinkRepository,
 		private request $request,
-		private configService $configService
+		private configService $configService,
+		private boardRegistry $boardRegistry
 	) {}
 
 
@@ -122,7 +110,7 @@ class handleBoardRequestsRoute implements route {
 			// The title line and links are drawn into the static pages and cached threads.
 			$this->queueBoardRebuild(
 				$addressChanged
-					? array_map(fn($board) => $board->getBoardUID(), GLOBAL_BOARD_ARRAY)
+					? $this->boardRegistry->uids()
 					: $modifiedBoard->getBoardUID()
 			);
 		} catch (Exception $e) {

@@ -634,7 +634,7 @@ class moduleAdmin extends abstractModuleAdmin {
 		}
 
 		foreach ($numbersByBoard as $boardUid => $numbers) {
-			$this->logAction('Deleted file for post ' . implode(', ', $numbers), (int)$boardUid);
+			$this->logAction('Deleted file for post ' . implode(', ', $numbers), (int)$boardUid, actionType::POST_FILE_DELETE);
 		}
 	}
 

@@ -10,6 +10,7 @@ use Kokonotsuba\account\accountService;
 use Kokonotsuba\action_log\actionLoggerService;
 use Kokonotsuba\error\softErrorHandler;
 use Kokonotsuba\account\staffAccountFromSession;
+use Kokonotsuba\policy\accountPolicy;
 use Kokonotsuba\request\request;
 use Kokonotsuba\userRole;
 use function Puchiko\request\redirect;
@@ -22,20 +23,19 @@ class handleAccountActionRoute implements route {
 		private readonly actionLoggerService $actionLoggerService,
 		private readonly softErrorHandler $softErrorHandler,
 		private readonly staffAccountFromSession $staffAccountFromSession,
+		private readonly accountPolicy $accountPolicy,
 		private readonly request $request
 	) {}
 
 	public function handle(): void {
 		$this->softErrorHandler->handleAuthError(userRole::LEV_USER);
 
-		if ($this->staffAccountFromSession->getRoleLevel() === userRole::LEV_ADMIN) {
-			// Bulk delete from checkboxes
+		if ($this->accountPolicy->canManageAccounts()) {
+			// Bulk delete from checkboxes, all or none
 			$bulkDelete = $this->request->getParameter('bulk_delete', 'POST');
 			$delIds = $this->request->getParameter('del_ids', 'POST');
 			if ($bulkDelete !== null && is_array($delIds)) {
-				foreach ($delIds as $id) {
-					$this->accountService->handleAccountDelete((int)$id);
-				}
+				$this->accountService->handleAccountBulkDelete($delIds, $this->accountPolicy);
 			}
 
 			// Single account actions from the view page
@@ -47,19 +47,19 @@ class handleAccountActionRoute implements route {
 
 				switch ($action) {
 					case 'delete':
-						$this->accountService->handleAccountDelete($targetAccountId);
+						$this->accountService->handleAccountDelete($targetAccountId, $this->accountPolicy);
 						redirect($this->config['LIVE_INDEX_FILE'] . '?mode=account');
 						return;
 					case 'demote':
-						$this->accountService->handleAccountDemote($targetAccountId);
+						$this->accountService->handleAccountDemote($targetAccountId, $this->accountPolicy);
 						break;
 					case 'promote':
-						$this->accountService->handleAccountPromote($targetAccountId);
+						$this->accountService->handleAccountPromote($targetAccountId, $this->accountPolicy);
 						break;
 					case 'reset_password':
 						$adminResetPassword = $this->request->getParameter('admin_reset_password', 'POST');
 						if (!empty($adminResetPassword)) {
-							$this->accountService->handleAdminPasswordReset($targetAccountId, $adminResetPassword);
+							$this->accountService->handleAdminPasswordReset($targetAccountId, $adminResetPassword, $this->accountPolicy);
 						}
 						break;
 				}
@@ -75,7 +75,7 @@ class handleAccountActionRoute implements route {
 			$newAccountRole = $this->request->getParameter('role', 'POST');
 
 			if (!empty($newAccountUsername) && !empty($newAccountPassword)) {
-				$this->accountService->handleAccountCreation($newAccountIsAlreadyHashed, $newAccountPassword, $newAccountUsername, $newAccountRole);
+				$this->accountService->handleAccountCreation($newAccountIsAlreadyHashed, $newAccountPassword, $newAccountUsername, (int)$newAccountRole, $this->accountPolicy);
 			}
 		}
 

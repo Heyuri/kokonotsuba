@@ -12,9 +12,9 @@
 			<tr>
 				<th>Select</th>
 				<th>Date Submitted</th>
-				<th>Preset</th>
+				<!--&IF($SHOW_PRESET_COLUMN,'<th>Preset</th>','')-->
 				<th>File Name</th>
-				<th>Destination Link</th>
+				<!--&IF($SHOW_LINK_COLUMN,'<th>Destination Link</th>','')-->
 				<th>Approved</th>
 				<th>Enabled</th>
 				<th>Preview</th>
@@ -22,7 +22,7 @@
 		</thead>
 		<tbody>
 			<!--&FOREACH($ROWS,'BANNER_ADMIN_ROW')-->
-			<!--&IF($EMPTY,'<tr><td colspan="8">No banners submitted yet.</td></tr>','')-->
+			<!--&IF($EMPTY,'<tr><td colspan="{$COLUMN_COUNT}">No banners submitted yet.</td></tr>','')-->
 		</tbody>
 	</table>
 	</div>

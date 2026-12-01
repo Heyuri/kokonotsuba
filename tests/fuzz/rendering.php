@@ -31,10 +31,7 @@ require_once KOKO_TEST_ROOT . '/code/Kokonotsuba/libraries/html/postHtmlFunction
 requireModuleFile('emoji/emojiReplacer.php');
 requireModuleFile('emotes/emoteReplacer.php');
 
-// The cross-board quote lookup reads the board list; an empty one resolves nothing.
-if (!defined('GLOBAL_BOARD_ARRAY')) {
-	define('GLOBAL_BOARD_ARRAY', []);
-}
+// The cross-board quote lookup reads boardRegistry::current(); unbooted it is empty and resolves nothing.
 
 $renderFortunes = ['Great luck', 'Bad luck', 'ｷﾀ━━━(ﾟ∀ﾟ)━━━!!', 'a <b> & "c"'];
 $renderConfig = ['AUTO_LINK' => true, 'REF_URL' => '', 'FORTUNES' => $renderFortunes];

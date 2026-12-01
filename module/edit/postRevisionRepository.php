@@ -14,7 +14,7 @@ use Kokonotsuba\database\databaseConnection;
  * boardUID INT NOT NULL,
  * edited_by INT NULL,          -- NULL when the poster edited it themselves
  * edited_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
- * name, email, sub, tag VARCHAR NULL,
+ * name, tripcode, secure_tripcode, email, sub, tag VARCHAR NULL,
  * com TEXT NULL
  */
 class postRevisionRepository extends baseRepository {
@@ -39,6 +39,8 @@ class postRevisionRepository extends baseRepository {
 			'boardUID' => $boardUid,
 			'edited_by' => $editedBy,
 			'name' => $values['name'] ?? null,
+			'tripcode' => $values['tripcode'] ?? null,
+			'secure_tripcode' => $values['secure_tripcode'] ?? null,
 			'email' => $values['email'] ?? null,
 			'sub' => $values['sub'] ?? null,
 			'com' => $values['com'] ?? null,

@@ -5,6 +5,7 @@ namespace Kokonotsuba\libraries;
 
 use RuntimeException;
 use Kokonotsuba\board\board;
+use Kokonotsuba\board\boardRegistry;
 use Kokonotsuba\error\BoardException;
 use Kokonotsuba\file\file;
 use Kokonotsuba\file\fileFromUpload;
@@ -25,80 +26,25 @@ function catchFraudsters(&$name) {
 	if (preg_match('/[◆♦★]/u', $name)) $name .= " (fraudster)";
 }
 
+/** The board with this uid, from the request's board registry. */
 function searchBoardArrayForBoard(int $targetBoardUID): ?board {
-	// Using the global board array
-	$boards = GLOBAL_BOARD_ARRAY;
-
-	foreach ($boards as $board) {
-		if ($board->getBoardUID() === intval($targetBoardUID)) {
-			return $board;
-		}
-	}
-
-	// not found
-	return null;
+	// the board with this uid
+	return boardRegistry::current()->get($targetBoardUID);
 }
 
+/** The first board with this identifier, from the request's board registry. */
 function searchBoardArrayForBoardByIdentifier(string $identifier): ?board {
-	$boards = GLOBAL_BOARD_ARRAY;
-
-	foreach ($boards as $board) {
-		if ($board->getBoardIdentifier() === $identifier) {
-			return $board;
-		}
-	}
-
-	return null;
+	// the board with this identifier
+	return boardRegistry::current()->getByIdentifier($identifier);
 }
 
 /**
- * Resolve a cross-board quote reference to a board: a plain identifier ('b'), or an identifier
- * qualified by the target board's subdomain ('img.b', 'cgi.b') for when boards on different
- * subdomains share an identifier.
- *
- * Board identifiers cannot contain dots, so everything after the reference's last dot is the
- * identifier and everything before it is the subdomain ('a.b.c' → subdomain 'a.b', identifier
- * 'c'). A plain reference matches by identifier alone; if several boards share that identifier,
- * the one without a subdomain wins, so '>>>/b/…' keeps pointing at the main /b/ even after a
- * subdomained sibling /b/ appears.
- *
- * @param string $reference Board reference as written in the quote (without the slashes).
- * @return board|null The referenced board, or null if nothing matches.
+ * Resolve a cross-board quote reference ('b', 'img.b') to a board.
+ * See boardRegistry::getByReference() for the matching rules.
  */
 function searchBoardArrayForBoardByReference(string $reference): ?board {
-	$boards = GLOBAL_BOARD_ARRAY;
-
-	$lastDot = strrpos($reference, '.');
-
-	// Plain identifier: prefer the board with no subdomain, fall back to the first match.
-	if ($lastDot === false) {
-		$fallback = null;
-
-		foreach ($boards as $board) {
-			if ($board->getBoardIdentifier() !== $reference) {
-				continue;
-			}
-			if ($board->getBoardSubdomain() === '') {
-				return $board;
-			}
-			$fallback ??= $board;
-		}
-
-		return $fallback;
-	}
-
-	// Subdomain-qualified: both parts must match. Subdomains are stored lowercased, so compare
-	// the reference's subdomain case-insensitively; identifiers stay case-sensitive as elsewhere.
-	$subdomain = strtolower(substr($reference, 0, $lastDot));
-	$identifier = substr($reference, $lastDot + 1);
-
-	foreach ($boards as $board) {
-		if ($board->getBoardIdentifier() === $identifier && $board->getBoardSubdomain() === $subdomain) {
-			return $board;
-		}
-	}
-
-	return null;
+	// the board for this reference
+	return boardRegistry::current()->getByReference($reference);
 }
 
 function createAssocArrayFromBoardArray(array $boards): array {
@@ -119,19 +65,8 @@ function createAssocArrayFromBoardArray(array $boards): array {
 }
 
 function getBoardsByUIDs(array $targetBoardUIDs): array {
-    $boards = GLOBAL_BOARD_ARRAY;
-    $matchedBoards = [];
-
-    // Normalize target UIDs to integers for reliable comparison
-    $uidSet = array_map('intval', $targetBoardUIDs);
-
-    foreach ($boards as $board) {
-        if (in_array($board->getBoardUID(), $uidSet, true)) {
-            $matchedBoards[] = $board;
-        }
-    }
-
-    return $matchedBoards;
+	// the boards with these uids
+	return boardRegistry::current()->getMany($targetBoardUIDs);
 }
 
 /**

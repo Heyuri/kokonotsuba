@@ -2,18 +2,15 @@
 
 namespace Kokonotsuba\kernel\providers;
 
-use Kokonotsuba\account\staffAccountFromSession;
 use Kokonotsuba\background\rebuildBoardsTask;
 use Kokonotsuba\containers\appContainer;
 use Kokonotsuba\cookie\cookieService;
 use Kokonotsuba\kernel\databaseHandles;
-use Kokonotsuba\policy\postPolicy;
-use Kokonotsuba\policy\postRenderingPolicy;
 use Kokonotsuba\request\request;
 use Puchiko\background\BackgroundTaskDispatcher;
 use Puchiko\background\BackgroundTaskRegistry;
 
-/** Request, cookies, global config, the session's account and policies, and the database. */
+/** Request, cookies, global config and the database. */
 final class coreProvider {
 	public static function register(appContainer $container, request $request, cookieService $cookieService, databaseHandles $db): void {
 		BackgroundTaskDispatcher::setContext(getBackendDir() . 'bootstrap/background.php');
@@ -25,26 +22,9 @@ final class coreProvider {
 
 		$globalConfig = getGlobalConfig();
 
-		$staffAccountFromSession = new staffAccountFromSession;
-		$currentUserId = $staffAccountFromSession->getUID();
-
-		$postPolicy = new postPolicy(
-			$globalConfig['AuthLevels'],
-			$staffAccountFromSession->getRoleLevel(),
-			$currentUserId);
-
-		$postRenderingPolicy = new postRenderingPolicy(
-			$globalConfig['AuthLevels'],
-			$staffAccountFromSession->getRoleLevel(),
-			$currentUserId,
-			$cookieService);
-
+		// the session's account and policies come later, from policyProvider
 		$container->set('request', $request);
 		$container->set('cookieService', $cookieService);
-		$container->set('staffAccountFromSession', $staffAccountFromSession);
-		$container->set('currentUserId', $currentUserId);
-		$container->set('postPolicy', $postPolicy);
-		$container->set('postRenderingPolicy', $postRenderingPolicy);
 		$container->set('globalConfig', $globalConfig);
 
 		$container->set('databaseConnection', $db->databaseConnection);

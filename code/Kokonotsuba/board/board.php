@@ -24,6 +24,7 @@ namespace Kokonotsuba\board;
 
 use InvalidArgumentException;
 use Kokonotsuba\cache\path_cache\boardPathService;
+use Kokonotsuba\config\configSchema;
 use Kokonotsuba\interfaces\IBoard;
 use Kokonotsuba\module_classes\moduleEngine;
 use Kokonotsuba\template\templateEngine;
@@ -36,7 +37,18 @@ use function Puchiko\strings\applySubdomainToUrl;
 
 class board implements IBoard {
 	private readonly boardPostNumbers $boardPostNumbers;
-	private array $config = [];
+	/** This board's effective config, null until something board-scoped is read. */
+	private ?array $config = null;
+
+	/** Resolves $config on first use; null once run or when the config was passed whole. */
+	private ?\Closure $configResolver = null;
+
+	/** The shared site config, which answers every key a board cannot override. */
+	private array $siteConfig = [];
+
+	/** WEBSITE_URL with this board's subdomain applied, worked out once. */
+	private ?string $websiteUrl = null;
+
 	private boardData $boardData;
 	private boardPathService $boardPathService;
 	private ?boardRebuilder $boardRebuilder;
@@ -50,16 +62,23 @@ class board implements IBoard {
 	 * @param boardPostNumbers $boardPostNumbers Board post-number helper.
 	 * @param boardData        $boardData        Hydrated board metadata.
 	 * @param boardPathService $boardPathService Board path cache service.
-	 * @param array            $config           Fully-resolved effective config for this board
-	 *                                           (globals + schema defaults + DB overrides), as
-	 *                                           produced by configService::getEffectiveConfig().
+	 * @param array|\Closure   $config           This board's effective config (globals + schema
+	 *                                           defaults + DB overrides), or a closure returning it
+	 *                                           on first use, as configService::getEffectiveConfig().
+	 * @param array            $siteConfig       The shared site config, read for keys no board can
+	 *                                           override while $config is still unresolved.
 	 */
-	public function __construct(boardPostNumbers $boardPostNumbers, boardData $boardData, boardPathService $boardPathService, array $config = []) {
+	public function __construct(boardPostNumbers $boardPostNumbers, boardData $boardData, boardPathService $boardPathService, array|\Closure $config = [], array $siteConfig = []) {
 		$this->boardData = $boardData;
 
-		$this->config = is_array($config) ? $config : [];
-
-		$this->applySubdomainToConfig();
+		// a closure defers the board's own config; an array is used as is
+		if ($config instanceof \Closure) {
+			$this->configResolver = $config;
+			$this->siteConfig = $siteConfig;
+		} else {
+			$this->config = $config;
+			$this->applySubdomainToConfig();
+		}
 
 		$this->boardPostNumbers = $boardPostNumbers;
 		$this->boardPathService = $boardPathService;
@@ -87,14 +106,46 @@ class board implements IBoard {
 	 * @return void
 	 */
 	private function applySubdomainToConfig(): void {
-		$subdomain = $this->boardData->getBoardSubdomain();
-		$websiteUrl = (string)($this->config['WEBSITE_URL'] ?? '');
-
-		if ($subdomain === '' || $websiteUrl === '') {
+		// a config with no WEBSITE_URL stays without one
+		if ($this->getConfigValue('WEBSITE_URL') === null) {
 			return;
 		}
 
-		$this->config['WEBSITE_URL'] = applySubdomainToUrl($websiteUrl, $subdomain);
+		// resolve the website url from the subdomain
+		$this->config['WEBSITE_URL'] = $this->websiteUrl($this->config);
+	}
+
+	/** WEBSITE_URL from the given config, moved onto this board's subdomain when it has one. */
+	private function websiteUrl(array $config): string {
+		// worked out once per board
+		if ($this->websiteUrl !== null) {
+			return $this->websiteUrl;
+		}
+
+		// the board subdomain
+		$subdomain = $this->boardData->getBoardSubdomain();
+		// the configured site url
+		$websiteUrl = (string)($config['WEBSITE_URL'] ?? '');
+
+		// the url with the subdomain applied when both exist
+		return $this->websiteUrl = ($subdomain === '' || $websiteUrl === '')
+			? $websiteUrl
+			: applySubdomainToUrl($websiteUrl, $subdomain);
+	}
+
+	/** This board's effective config, resolved on first call. */
+	private function config(): array {
+		// resolve once, then apply the subdomain the same way an injected config gets it
+		if ($this->config === null) {
+			$resolver = $this->configResolver;
+			$this->configResolver = null;
+			$this->siteConfig = [];
+			$this->config = $resolver ? $resolver() : [];
+			$this->applySubdomainToConfig();
+		}
+
+		// the loaded config
+		return $this->config;
 	}
 
 	// Must be set for rebuilding methods to work
@@ -183,8 +234,15 @@ class board implements IBoard {
 	}
 
 	public function getConfigValue(string $key, $default = null, bool $throwOnMissing = false): mixed {
+		// a key no board overrides reads the site config, so the board's own stays unresolved
+		$value = ($this->config === null && !configSchema::isBoardScoped($key)) ? $this->siteConfig : $this->config();
+
+		// WEBSITE_URL carries this board's subdomain
+		if ($key === 'WEBSITE_URL' && array_key_exists('WEBSITE_URL', $value)) {
+			return $this->websiteUrl($value);
+		}
+
 		$keys = explode('.', $key);
-		$value = $this->config;
 
 		foreach ($keys as $segment) {
 			if (is_array($value) && array_key_exists($segment, $value)) {
@@ -222,34 +280,42 @@ class board implements IBoard {
 	}
 
 	public function getBoardCdnDir(): ?string {
-		if (!isset($this->config['CDN_DIR']) || !$this->boardData->getBoardUID()) {
+		// no CDN directory without a board uid
+		if ($this->getConfigValue('CDN_DIR') === null || !$this->boardData->getBoardUID()) {
 			return null;
 		}
-		return $this->config['CDN_DIR'] . $this->boardData->getBoardUID() . '/';
+		// the board directory on the CDN
+		return $this->getConfigValue('CDN_DIR') . $this->boardData->getBoardUID() . '/';
 	}
 
 	public function getBoardCdnUrl(): ?string {
-		if (!isset($this->config['CDN_URL']) || !$this->boardData->getBoardUID()) {
+		// no CDN url without a board uid
+		if ($this->getConfigValue('CDN_URL') === null || !$this->boardData->getBoardUID()) {
 			return null;
 		}
-		return $this->config['CDN_URL']  .  $this->boardData->getBoardUID().'/';
+		// the board url on the CDN
+		return $this->getConfigValue('CDN_URL') . $this->boardData->getBoardUID().'/';
 	}
 
 	public function getBoardLocalUploadURL(): ?string {
-		if (!isset($this->config['WEBSITE_URL'])) {
+		// no website url configured
+		if ($this->getConfigValue('WEBSITE_URL') === null) {
 			return '';
 		}
-		return $this->config['WEBSITE_URL'] . $this->getBoardIdentifier() . '/';
+		// the board url on the website
+		return $this->getConfigValue('WEBSITE_URL') . $this->getBoardIdentifier() . '/';
 	}
 
 	public function getBoardUploadedFilesDirectory(): ?string {
-		return !empty($this->config['USE_CDN'])
+		// CDN path when enabled
+		return !empty($this->getConfigValue('USE_CDN'))
 			? $this->getBoardCdnDir()
 			: $this->getBoardLocalUploadDir();
 	}
 
 	public function getBoardUploadedFilesURL(): ?string {
-		return !empty($this->config['USE_CDN'])
+		// CDN url when enabled
+		return !empty($this->getConfigValue('USE_CDN'))
 			? $this->getBoardCdnUrl()
 			: $this->getBoardLocalUploadURL();
 	}
@@ -270,7 +336,8 @@ class board implements IBoard {
 	}
 
 	public function getBoardRootURL(): ?string {
-		return $this->config['WEBSITE_URL'] ?? '';
+		// the site url or empty
+		return $this->getConfigValue('WEBSITE_URL') ?? '';
 	}
 
 	/**
@@ -283,7 +350,8 @@ class board implements IBoard {
 	 * @return array The effective config array.
 	 */
 	public function loadBoardConfig(): array {
-		return $this->config;
+		// the loaded config
+		return $this->config();
 	}
 
 	public function drawRecentReplies(int $res, int $amountOfRepliesToRender): void {
@@ -330,7 +398,8 @@ class board implements IBoard {
 		?int $page = null,
 		?string $crossLink = null,
 	): string {
-		$liveIndexFile = $this->config['LIVE_INDEX_FILE'];
+		// the live index file name
+		$liveIndexFile = $this->getConfigValue('LIVE_INDEX_FILE');
 		$replyString = '';
 
 		// Build query parameters
@@ -370,14 +439,16 @@ class board implements IBoard {
 
 	public function getBoardHead(string $pageTitle = '', int $threadNumber = 0, bool $isStaff = false): string {
 		$this->ensureEngines();
-		$headHtml = generateHeadHtml($this->config, $this->templateEngine, $this->moduleEngine, $pageTitle, $threadNumber, $isStaff);
+		// the head markup
+		$headHtml = generateHeadHtml($this->config(), $this->templateEngine, $this->moduleEngine, $pageTitle, $threadNumber, $isStaff);
 
 		return $headHtml;
 	}
 
 	public function getBoardPostForm(int $resno = 0, string $moduleInfoHook = '', string $name = '', string $email = '', string $subject = '', string $comment = '', string $category = '', bool $isStaff = false): string {
 		$this->ensureEngines();
-		$postFormHtml = generatePostFormHTML($resno, $this, $this->config, $this->templateEngine, $this->moduleEngine, $moduleInfoHook, $name, $email, $subject, $comment, $category, $isStaff);
+		// the post form markup
+		$postFormHtml = generatePostFormHTML($resno, $this, $this->config(), $this->templateEngine, $this->moduleEngine, $moduleInfoHook, $name, $email, $subject, $comment, $category, $isStaff);
 	
 		return $postFormHtml;
 	}

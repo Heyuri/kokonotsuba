@@ -27,6 +27,10 @@ class tripcodeProcessor {
 			// replace symbols for good measure
 			$name = $this->replaceFullWithHollow($name);
 
+			// no trip for a fraudster, and never the unhashed password in its place
+			$tripcode = '';
+			$secure_tripcode = '';
+
 			return;
 		}
 

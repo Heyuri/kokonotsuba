@@ -267,7 +267,7 @@ final class installer {
 
 			// Sanitised the same way boardService does it, so a board made here and one made from
 			// the admin panel store their titles identically.
-			$boardRepository->addNewBoard(
+			$boardUid = $boardRepository->addNewBoard(
 				$identifier,
 				sanitizeStr($input->value('board_title')),
 				sanitizeStr($input->value('board_sub_title')),
@@ -276,7 +276,6 @@ final class installer {
 				''
 			);
 
-			$boardUid = (int)$boardRepository->getLastBoardUID();
 			if ($boardUid <= 0) {
 				throw new RuntimeException('The board row was inserted but came back without a UID.');
 			}

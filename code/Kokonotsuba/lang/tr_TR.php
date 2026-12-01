@@ -424,7 +424,6 @@ $language['post_api_thread_list_field_created_time'] = 'Thread\'in oluşturulma 
 $language['post_api_thread_list_field_post_count'] = 'Thread içindeki toplam post sayısı';
 
 // banner module
-$language['banner_toplink'] = 'Bannerlar';
 $language['banner_no_file'] = 'Dosya yüklenmedi.';
 $language['banner_invalid_link'] = 'Geçersiz hedef bağlantı URL\'si.';
 $language['banner_flood'] = 'Lütfen başka bir banner göndermeden önce %1$s saniye bekleyin.';

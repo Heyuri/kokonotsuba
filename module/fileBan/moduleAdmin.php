@@ -124,7 +124,7 @@ class moduleAdmin extends abstractModuleAdmin {
 	}
 
 	public function ModulePage(): void {
-		$action = $_REQUEST['action'] ?? '';
+		$action = $this->moduleContext->request->getParameter('action', null, '');
 
 		if ($action === 'banAndDelete') {
 			requirePostWithCsrf($this->moduleContext->request);
@@ -146,7 +146,7 @@ class moduleAdmin extends abstractModuleAdmin {
 	}
 
 	private function handleRequests(): void {
-		$action = $_POST['action'] ?? '';
+		$action = $this->moduleContext->request->getParameter('action', 'POST', '');
 
 		if ($action === 'addBan') {
 			$this->handleAddBan();
@@ -158,10 +158,11 @@ class moduleAdmin extends abstractModuleAdmin {
 	}
 
 	private function handleBanAndDelete(): void {
-		$postUid = $this->moduleContext->request->param ?? null;
+		// the post rides in the widget URL's query string
+		$postUid = $this->moduleContext->request->getParameter('post_uid', 'GET');
 		$post = $this->fetchValidatedPost($postUid);
 
-		$fileId = (int) ($_GET['fileId'] ?? 0);
+		$fileId = (int) ($this->moduleContext->request->getParameter('fileId', 'GET', 0));
 		if (empty($fileId)) {
 			throw new BoardException(_T('file_ban_invalid_hash'));
 		}
@@ -202,10 +203,10 @@ class moduleAdmin extends abstractModuleAdmin {
 	}
 
 	private function handleBanOnly(): void {
-		$postUid = $_GET['post_uid'] ?? null;
+		$postUid = $this->moduleContext->request->getParameter('post_uid', 'GET', null);
 		$post = $this->fetchValidatedPost($postUid);
 
-		$fileId = (int) ($_GET['fileId'] ?? 0);
+		$fileId = (int) ($this->moduleContext->request->getParameter('fileId', 'GET', 0));
 		if (empty($fileId)) {
 			throw new BoardException(_T('file_ban_invalid_hash'));
 		}
@@ -241,7 +242,7 @@ class moduleAdmin extends abstractModuleAdmin {
 	}
 
 	private function handleAddBan(): void {
-		$md5 = trim($_POST['md5'] ?? '');
+		$md5 = trim($this->moduleContext->request->getParameter('md5', 'POST', ''));
 
 		if ($md5 === '' || !preg_match('/^[a-fA-F0-9]{32}$/', $md5)) {
 			throw new BoardException(_T('file_ban_invalid_hash'));
@@ -262,7 +263,7 @@ class moduleAdmin extends abstractModuleAdmin {
 	}
 
 	private function handleDeletions(): void {
-		$entryIDs = $_POST['entryIDs'] ?? null;
+		$entryIDs = $this->moduleContext->request->getParameter('entryIDs', 'POST', null);
 
 		if (empty($entryIDs)) {
 			redirect($this->moduleUrl);
@@ -281,9 +282,9 @@ class moduleAdmin extends abstractModuleAdmin {
 
 	private function drawIndex(): void {
 		$entriesPerPage = $this->getConfig('ACTIONLOG_MAX_PER_PAGE', 50);
-		$page = (int) ($_GET['page'] ?? 0);
+		$page = (int) ($this->moduleContext->request->getParameter('page', 'GET', 0));
 
-		$entryId = isset($_GET['id']) ? (int) $_GET['id'] : null;
+		$entryId = $this->moduleContext->request->hasParameter('id', 'GET') ? (int) $this->moduleContext->request->getParameter('id', 'GET') : null;
 
 		$entries = $this->fileBanService->getEntries($entriesPerPage, $page, $entryId);
 		$totalEntries = $this->fileBanService->getTotalEntries($entryId);

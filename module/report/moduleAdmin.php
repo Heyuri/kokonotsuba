@@ -268,7 +268,7 @@ class moduleAdmin extends abstractModuleAdmin {
 				'{$DATE_REPORTED}' => '', '{$SHOW_STATUS}' => '',
 				'{$PUBLIC_REASON}' => '', '{$PRIVATE_REASON}' => '',
 				'{$ACTIONED_BY}' => '', '{$ACTIONED_AT}' => '',
-				'{$ACTION_URL}' => '#', '{$VIEW_URL}' => '#',
+				'{$ACTION_URL}' => '#', '{$ACTION_DATA_URL}' => '', '{$VIEW_URL}' => '#',
 			]))
 		);
 	}

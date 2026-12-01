@@ -56,6 +56,7 @@ return [
 	'SOUDANE_TABLE' => 'soudane_votes',
 	'COUNTRY_FLAG_TABLE' => 'country_flags',
 	'DISPLAY_IP_TABLE' => 'display_ip',
+	'PROXY_CHECK_TABLE' => 'proxy_checks',
 	'BANNER_AD_TABLE' => 'banner_ads',
 	'ADS_TABLE' => 'ads',
 	'BLOTTER_TABLE' => 'blotter',

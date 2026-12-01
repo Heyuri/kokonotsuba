@@ -33,6 +33,7 @@ use function Kokonotsuba\libraries\getOrCreateCsrfToken;
 use function Kokonotsuba\libraries\getRoleLevelFromSession;
 use function Kokonotsuba\libraries\html\buildTagSelectOptions;
 use function Kokonotsuba\libraries\html\getPageForPostPosition;
+use function Kokonotsuba\libraries\parseNameField;
 use function Kokonotsuba\libraries\rebuildBoardsFromPosts;
 use function Kokonotsuba\libraries\requirePostWithCsrf;
 use function Kokonotsuba\libraries\searchBoardArrayForBoard;
@@ -63,6 +64,9 @@ class moduleMain extends abstractModuleMain {
 	/** GET pageName that answers with the post's editable fields as JSON. */
 	private const FIELDS_PAGE = 'fields';
 
+	/** GET pageName that draws a post's edit history for readers. */
+	private const HISTORY_PAGE = 'history';
+
 	/** The post menu action the edit entry carries; postEdit.js opens the window on it. */
 	private const WIDGET_ACTION = 'editPost';
 
@@ -71,6 +75,9 @@ class moduleMain extends abstractModuleMain {
 
 	/** @var array<int, ?array> Each drawn post's newest edit by uid, null when never edited. */
 	private array $latestEdits = [];
+
+	/** Set while the history page draws its versions, so they carry no edited notice of their own. */
+	private bool $drawingHistory = false;
 
 	public function getName(): string {
 		return 'Post editing';
@@ -137,6 +144,10 @@ class moduleMain extends abstractModuleMain {
 
 	/** "Post was edited on ... by user/staff" under the comment, from the post's newest edit. */
 	private function onRenderEditedNotice(string &$belowComment, Post $post, array $threadPosts, bool $adminMode): void {
+		if ($this->drawingHistory) {
+			return;
+		}
+
 		$uid = $post->getUid();
 
 		// drawn without a prefetch (a single post, the edit window's response)
@@ -152,7 +163,12 @@ class moduleMain extends abstractModuleMain {
 		$date = $this->moduleContext->postDateFormatter->formatPlainFromDateString($edit['edited_at']);
 		$key = $edit['edited_by'] === null ? 'post_edited_by_poster' : 'post_edited_by_staff';
 
-		$belowComment .= '<div class="postEditedNotice"><small>' . sanitizeStr(_T($key, $date)) . '</small></div>';
+		// a staff edit may have removed something, so only poster edits link their history
+		$historyLink = $edit['edited_by'] === null
+			? ' <a class="postEditedHistory" href="' . $this->getModulePageURL(['postUid' => $uid, 'pageName' => self::HISTORY_PAGE]) . '">' . sanitizeStr(_T('post_edited_view')) . '</a>'
+			: '';
+
+		$belowComment .= '<div class="postEditedNotice"><small>' . sanitizeStr(_T($key, $date)) . $historyLink . '</small></div>';
 	}
 
 
@@ -210,15 +226,20 @@ class moduleMain extends abstractModuleMain {
 
 	public function ModulePage(): void {
 		$isStaff = $this->isStaffEditor();
-
-		if (!$isStaff && !$this->userEditingEnabled()) {
-			throw new BoardException(_T('edit_own_disabled'), 403);
-		}
-
 		$request = $this->moduleContext->request;
 		$postUid = $request->getParameter('postUid');
 
 		validatePostInput($postUid);
+
+		// past edits stay readable after reader editing is switched off
+		if (!$request->isPost() && (string)$request->getParameter('pageName', 'GET', '') === self::HISTORY_PAGE) {
+			$this->drawHistoryPage((int)$postUid);
+			return;
+		}
+
+		if (!$isStaff && !$this->userEditingEnabled()) {
+			throw new BoardException(_T('edit_own_disabled'), 403);
+		}
 
 		if ($request->isPost()) {
 			requirePostWithCsrf($request);
@@ -284,6 +305,72 @@ class moduleMain extends abstractModuleMain {
 		], false);
 	}
 
+	/**
+	 * A post's edit history for readers, each version drawn as the post it was, newest first.
+	 *
+	 * A staff edit may have removed something, so nothing before the newest one is shown, and a
+	 * post whose newest edit is by staff has no reader history at all.
+	 */
+	private function drawHistoryPage(int $postUid): void {
+		$post = $this->getEditablePost($postUid);
+
+		// oldest first, so each revision's edit is what made the next version
+		$revisions = array_reverse($this->revisions->getRevisionsForPost($postUid));
+
+		$firstShown = 0;
+		foreach ($revisions as $index => $revision) {
+			if ($revision['edited_by'] !== null) {
+				$firstShown = $index + 1;
+			}
+		}
+
+		if ($firstShown === count($revisions) && $firstShown > 0) {
+			throw new BoardException(_T('post_history_unavailable'), 403);
+		}
+
+		$versions = [...$revisions, $this->revisions->snapshot($post)];
+		$renderer = new editedPostRenderer($this->moduleContext);
+		$entries = [];
+
+		$this->drawingHistory = true;
+
+		for ($index = $firstShown; $index < count($versions); $index++) {
+			// made by the edit before it, or by the poster when it is the first
+			$madeBy = $revisions[$index - 1] ?? null;
+
+			if ($madeBy === null) {
+				$by = _T('post_revision_posted_by', _T('post_revision_by_poster'));
+				$madeAt = $post->getRoot();
+			} else {
+				$by = _T('post_revision_by', $madeBy['edited_by'] === null ? _T('post_revision_by_poster') : _T('post_revision_by_staff'));
+				$madeAt = (string)$madeBy['edited_at'];
+			}
+
+			$entries[] = $this->moduleContext->adminPageRenderer->ParseBlock('POST_HISTORY_ENTRY', [
+				'{$REVISION_HEADING}' => sanitizeStr(_T('post_revision_heading', $index + 1)),
+				'{$IS_CURRENT}' => $index === count($revisions),
+				'{$CURRENT_LABEL}' => sanitizeStr(_T('post_revision_current')),
+				'{$REVISION_TIME}' => sanitizeStr($madeAt === '' ? '' : $this->moduleContext->postDateFormatter->formatPlainFromDateString($madeAt)),
+				'{$REVISION_BY}' => sanitizeStr($by),
+				'{$REVISION_POST}' => $renderer->render($post->withText($this->revisions->valuesOf($versions[$index])), true),
+			]);
+		}
+
+		$this->drawingHistory = false;
+
+		$contentHtml = $this->moduleContext->adminPageRenderer->ParseBlock('POST_HISTORY', [
+			'{$PAGE_TITLE}' => sanitizeStr(_T('post_revisions_title', (string)$post->getNumber())),
+			'{$REVISION_LIST}' => implode('', array_reverse($entries)),
+			'{$NEVER_EDITED}' => $revisions === [],
+			'{$NO_REVISIONS_TEXT}' => sanitizeStr(_T('post_revisions_none')),
+		]);
+
+		echo $this->moduleContext->adminPageRenderer->ParsePage('GLOBAL_ADMIN_PAGE_CONTENT', [
+			'{$PAGE_CONTENT}' => $contentHtml,
+			'{$PAGER}' => '',
+		], false);
+	}
+
 	/** Staff fields: no attachment window, and the window told to drop the password row. */
 	private function sendStaffFields(int $postUid): void {
 		$post = $this->getStaffPost($postUid);
@@ -339,17 +426,17 @@ class moduleMain extends abstractModuleMain {
 
 		$this->assertLeavesSomethingToRead($comment, $attachmentPlan['remaining']);
 
-		$name = $this->resolveName($name);
+		// the name split into name and trip, with the board's default for a blank name
+		$nameFields = $this->buildNameFields($name, $post, true);
 
 		// the post as it stands after the edit, used for the response and the redirect
 		$editedPost = null;
 
-		$this->moduleContext->transactionManager->run(function() use ($post, $postUid, $name, $email, $subject, $comment, $tag, $attachmentPlan, &$editedPost) {
+		$this->moduleContext->transactionManager->run(function() use ($post, $postUid, $nameFields, $email, $subject, $comment, $tag, $attachmentPlan, &$editedPost) {
 			// what the post said before this edit, filed against nobody: the poster made it
 			$this->revisions->record($post, null);
 
-			$this->moduleContext->postRepository->updatePost($postUid, [
-				'name' => $name,
+			$this->moduleContext->postRepository->updatePost($postUid, $nameFields + [
 				'email' => $email,
 				'sub' => $subject,
 				'com' => editPostFields::editableTextToComment($comment, $post->getTextFormat(), $post->getComment()),
@@ -393,6 +480,11 @@ class moduleMain extends abstractModuleMain {
 
 			if (isset($fields['com'])) {
 				$fields['com'] = editPostFields::editableTextToComment((string)$fields['com'], $post->getTextFormat(), $post->getComment());
+			}
+
+			// a sent name is split into name and trip, as the post form splits it
+			if (isset($fields['name'])) {
+				$fields = $this->buildNameFields((string)$fields['name'], $post, false) + $fields;
 			}
 
 			$this->revisions->record($post, $accountId);
@@ -546,6 +638,70 @@ class moduleMain extends abstractModuleMain {
 		$postTime = strtotime($post->getRoot());
 
 		return $postTime === false || time() - $postTime <= $hours * 3600;
+	}
+
+	/**
+	 * The post columns an edited name field writes, read the way the post form reads it.
+	 *
+	 * "name#trip", "name##secure" and "name ## Capcode" go through the tripcode module as at post
+	 * time. A name typed without any '#' leaves the post's trip and capcode as they are, since the
+	 * form cannot show a trip's password back; "name#" alone removes the trip.
+	 *
+	 * @param string $rawName The name field as typed.
+	 * @param Post $post The post being edited.
+	 * @param bool $applyDefaultName Whether a blank name takes the board's default (reader edits).
+	 * @return array<string, string> name, plus tripcode, secure_tripcode and capcode when a trip was typed.
+	 */
+	private function buildNameFields(string $rawName, Post $post, bool $applyDefaultName): array {
+		// name, trip and capcode as typed
+		$nameField = parseNameField($rawName);
+
+		// a blank name takes the board's default on a reader's edit
+		$name = $applyDefaultName ? $this->resolveName($nameField['name']) : $nameField['name'];
+
+		// hash the trip and apply the fraud check, through the tripcode module
+		$nameInfo = $this->generateNameTrip($name, $nameField, $post);
+
+		// without a '#' the trip and capcode stay as they are
+		if (!$nameField['has_trip']) {
+			return ['name' => $nameInfo['name']];
+		}
+
+		return [
+			'name' => $nameInfo['name'],
+			'tripcode' => (string)$nameInfo['tripcode'],
+			'secure_tripcode' => (string)$nameInfo['secure_tripcode'],
+			'capcode' => (string)$nameInfo['capcode'],
+		];
+	}
+
+	/**
+	 * Hand a parsed name to the PostEditName listeners (the tripcode module), which set the hashed
+	 * tripcode and secure_tripcode. With no listener both stay empty, so a trip's password is never
+	 * stored as typed.
+	 *
+	 * @param string $name The name part.
+	 * @param array $nameField parseNameField()'s result.
+	 * @param Post $post The post being edited; its capcode is kept.
+	 * @return array The name info after the listeners ran.
+	 */
+	private function generateNameTrip(string $name, array $nameField, Post $post): array {
+		// the same keys RegistBegin hands the tripcode module
+		$nameInfo = [
+			'name' => $name,
+			'tripcode_input' => $nameField['tripcode_input'],
+			'secure_tripcode_input' => $nameField['secure_tripcode_input'],
+			'capcode_input' => $nameField['capcode_input'],
+			'capcode' => $post->getCapcode(),
+			'roleLevel' => getRoleLevelFromSession(),
+			'tripcode' => '',
+			'secure_tripcode' => '',
+		];
+
+		// the tripcode module hashes the trip
+		$this->moduleContext->moduleEngine->dispatch('PostEditName', [&$nameInfo]);
+
+		return $nameInfo;
 	}
 
 	/** A blank name takes the board's default, exactly as it would at post time. */

@@ -25,6 +25,7 @@ untracked, copied from `databaseSettings.example.php`).
 
 - Boot and the DI container wiring: `code/Kokonotsuba/kernel/kernel.php` and `kernel/providers/`
 - Mode dispatch and route classes: `code/Kokonotsuba/routers/modeHandler.php`, the mode table `routers/routeTable.php`, `code/Kokonotsuba/routers/routes/`
+- Every board of the install: `code/Kokonotsuba/board/boardRegistry.php`, built by `kernel/providers/boardListProvider.php` and held in the container as `boardRegistry` (`boardRegistry::current()` where there is no container). Boards resolve their own config on first use
 - Config resolution: `code/Kokonotsuba/config/`; schema files in `configs/` and `module/{name}/config.php`
 - Repositories and the PDO wrapper: `code/Kokonotsuba/database/`
 - Module engine, hook dispatcher, listener traits: `code/Kokonotsuba/module_classes/` (`traits/listeners/`)

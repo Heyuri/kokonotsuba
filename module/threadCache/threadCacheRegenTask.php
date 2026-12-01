@@ -161,7 +161,8 @@ class threadCacheRegenTask implements BackgroundTaskInterface {
 	private function overboardViews(): array {
 		if ($this->overboardViews === null) {
 			$this->overboardViews = [];
-			foreach (GLOBAL_BOARD_ARRAY as $board) {
+			$registeredBoards = $this->container->get('boardRegistry')->all();
+			foreach ($registeredBoards as $board) {
 				$config = $board->loadBoardConfig();
 				$this->overboardViews[overboard::templateName($config) . ':' . (int)($config['RE_DEF'] ?? 5)] = true;
 			}

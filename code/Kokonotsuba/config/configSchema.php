@@ -300,6 +300,101 @@ class configSchema {
 		return !empty(self::$fields[$dotpath]['global']);
 	}
 
+	/** @var array<string, true>|null Every board-editable field path and each of its parents. */
+	private static ?array $boardScopedPaths = null;
+
+	/**
+	 * Whether a board's own overrides can change what a config key reads as: the key is a
+	 * board-editable field, one of its parents ('modules'), or sits inside one.
+	 * Anything else reads the same on every board, so it can come from the site config.
+	 *
+	 * @param string $key Config dot-path key, as passed to getConfigValue().
+	 * @return bool True when a board override may touch the key.
+	 */
+	public static function isBoardScoped(string $key): bool {
+		// make sure the schema is loaded
+		self::load();
+
+		// the key itself, or a parent of a field
+		if (isset(self::boardScopedPaths()[$key])) {
+			return true;
+		}
+
+		// or the key sits inside a board-editable field
+		return self::isInsideBoardScopedField($key);
+	}
+
+	/**
+	 * Every non-global field path and all its parents, indexed once.
+	 *
+	 * @return array<string, true>
+	 */
+	private static function boardScopedPaths(): array {
+		// already indexed
+		if (self::$boardScopedPaths !== null) {
+			return self::$boardScopedPaths;
+		}
+
+		// index the fields
+		self::$boardScopedPaths = [];
+		foreach (self::$fields as $dotpath => $meta) {
+			self::indexBoardScopedField((string)$dotpath, $meta);
+		}
+
+		// kept for the rest of the request
+		return self::$boardScopedPaths;
+	}
+
+	/** Index one field path and its parents, unless the field is global. */
+	private static function indexBoardScopedField(string $dotpath, array $meta): void {
+		// a global field is not a board's to set
+		if (!empty($meta['global'])) {
+			return;
+		}
+
+		// the path and each parent of it
+		$prefixes = self::pathPrefixes($dotpath);
+		foreach ($prefixes as $path) {
+			self::$boardScopedPaths[$path] = true;
+		}
+	}
+
+	/** Whether a key is, or lies under, a field boards may edit. */
+	private static function isInsideBoardScopedField(string $key): bool {
+		// shortest path first
+		$prefixes = self::pathPrefixes($key);
+		foreach ($prefixes as $path) {
+			// a field at this depth that is not global
+			if (isset(self::$fields[$path]) && empty(self::$fields[$path]['global'])) {
+				return true;
+			}
+		}
+
+		// not under any such field
+		return false;
+	}
+
+	/**
+	 * Each leading part of a dot-path, shortest first: a, a.b, a.b.c.
+	 *
+	 * @return string[]
+	 */
+	private static function pathPrefixes(string $dotpath): array {
+		// the path's parts
+		$segments = explode('.', $dotpath);
+
+		// grow the path one part at a time
+		$prefixes = [];
+		$path = '';
+		foreach ($segments as $segment) {
+			$path = $path === '' ? $segment : $path . '.' . $segment;
+			$prefixes[] = $path;
+		}
+
+		// shortest first
+		return $prefixes;
+	}
+
 	/**
 	 * Derive the camelCase HTML form input key for a field from its config dot-path.
 	 *

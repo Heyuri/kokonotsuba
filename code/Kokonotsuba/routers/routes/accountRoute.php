@@ -8,6 +8,7 @@ use Kokonotsuba\routers\route;
 use Kokonotsuba\account\accountRepository;
 use Kokonotsuba\account\staffAccountFromSession;
 use Kokonotsuba\error\softErrorHandler;
+use Kokonotsuba\policy\accountPolicy;
 use Kokonotsuba\request\request;
 use Kokonotsuba\template\pageRenderer;
 use Kokonotsuba\template\templateEngine;
@@ -21,6 +22,7 @@ class accountRoute implements route {
 	public function __construct(
 		private readonly array $config,
 		private readonly staffAccountFromSession $staffSession,
+		private readonly accountPolicy $accountPolicy,
 		private readonly softErrorHandler $softErrorHandler,
 		private readonly accountRepository $accountRepository,
 		private readonly templateEngine $adminTemplateEngine,
@@ -30,7 +32,7 @@ class accountRoute implements route {
 
 	public function handle(): void {
 		$authRoleLevel = $this->staffSession->getRoleLevel();
-		$authUsername = sanitizeStr($this->staffSession->getUsername());
+		$authUsername = $this->staffSession->getUsername();
 
 		$this->softErrorHandler->handleAuthError(userRole::LEV_USER);
 
@@ -38,8 +40,11 @@ class accountRoute implements route {
 
 		$csrfHiddenInput = getCsrfHiddenInput();
 
-		$accountTableList = ($authRoleLevel === userRole::LEV_ADMIN) 
-			? drawAccountTable($this->config['LIVE_INDEX_FILE'], $accounts, $csrfHiddenInput) 
+		$canManageAccounts = $this->accountPolicy->canManageAccounts();
+
+		// the account list, for account managers only
+		$accountTableList = $canManageAccounts 
+			? drawAccountTable($this->config['LIVE_INDEX_FILE'], $accounts, $csrfHiddenInput, $this->accountPolicy) 
 			: '';
 
 		$currentAccount = $this->accountRepository->getAccountByID($this->staffSession->getUID());
@@ -54,6 +59,10 @@ class accountRoute implements route {
 
 		$roleOptions = '';
 		foreach (userRole::assignableRoles() as $role) {
+			// only roles the viewer may give
+			if (!$this->accountPolicy->canAssignRole($role)) {
+				continue;
+			}
 			$roleOptions .= '<option value="' . $role->value . '">' . sanitizeStr($role->displayRoleName()) . '</option>';
 		}
 
@@ -64,7 +73,7 @@ class accountRoute implements route {
 
 		$template_values = [
 			'{$ACCOUNT_LIST}' => $accountTableList,
-			'{$CREATE_ACCOUNT}' => ($authRoleLevel === userRole::LEV_ADMIN)
+			'{$CREATE_ACCOUNT}' => $canManageAccounts
 				? $this->adminTemplateEngine->ParseBlock('CREATE_ACCOUNT', $accountTemplateRoles)
 				: '',
 			'{$VIEW_OWN_ACCOUNT}' => $this->adminTemplateEngine->ParseBlock('VIEW_ACCOUNT', $accountTemplateValues),

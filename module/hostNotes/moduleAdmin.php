@@ -559,8 +559,9 @@ class moduleAdmin extends abstractModuleAdmin {
 	private function renderHostInfo(): void {
 		$ipPattern = $this->resolveIpPattern();
 		$postUid = (int) $this->moduleContext->request->getParameter('postUid', default: 0);
-		$post = $postUid > 0 ? $this->moduleContext->postRepository->getPostByUid($postUid) : null;
-		$tokenHash = $post ? $post->getVisitorTokenHash() : '';
+
+		// a deleted post still carries its browser token, so it is looked up too
+		$tokenHash = $this->resolvePostTokenHash($postUid);
 
 		renderJsonPage([
 			'ip_pattern' => $ipPattern,
@@ -613,7 +614,7 @@ class moduleAdmin extends abstractModuleAdmin {
 
 		$post = $this->moduleContext->postRepository->getPostByUid($postUid, true);
 
-		return $post ?$post->getVisitorTokenHash() : '';
+		return $post ? $post->getVisitorTokenHash() : '';
 	}
 
 	public function ModulePage() {
