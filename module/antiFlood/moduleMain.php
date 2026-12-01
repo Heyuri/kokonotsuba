@@ -161,20 +161,32 @@ class moduleMain extends abstractModuleMain {
 	 * otherwise 1. Past the lock threshold the board also locks down to returning posters.
 	 */
 	private function surgeFactor(int $boardUid, int $now): int {
-		$surgeRate = $this->limit('SURGE_POSTS_PER_MINUTE');
-		$lockRate = $this->limit('SURGE_LOCK_PER_MINUTE');
+		// which of the two surge responses this board has switched on
+		$surgeEnabled = (bool) $this->getModuleConfig('SURGE_ENABLED', false);
+		$lockEnabled = (bool) $this->getModuleConfig('SURGE_LOCK_ENABLED', false);
 
-		if ($surgeRate <= 0 && $lockRate <= 0) {
+		if (!$surgeEnabled && !$lockEnabled) {
 			return 1;
 		}
 
+		// board-wide posts in the last minute
 		$rate = $this->floodRepository->countBoardPosts($boardUid, $this->utcAgo($now, self::SURGE_WINDOW));
 
-		if ($lockRate > 0 && $rate >= $lockRate) {
+		if ($lockEnabled && $rate >= $this->threshold('SURGE_LOCK_PER_MINUTE')) {
 			$this->startSurgeLockDown($now);
 		}
 
-		return ($surgeRate > 0 && $rate >= $surgeRate) ? max(1, $this->limit('SURGE_FACTOR')) : 1;
+		return ($surgeEnabled && $rate >= $this->threshold('SURGE_POSTS_PER_MINUTE')) ? max(1, $this->limit('SURGE_FACTOR')) : 1;
+	}
+
+	/**
+	 * A posts-per-minute threshold, never below 1 so a switched-on check cannot fire on every post.
+	 *
+	 * @param string $key The module config key.
+	 * @return int
+	 */
+	private function threshold(string $key): int {
+		return max(1, $this->limit($key));
 	}
 
 	/** Back-dated to before the surge window, so whoever is flooding is not a returning poster. */

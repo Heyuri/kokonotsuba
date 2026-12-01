@@ -928,9 +928,11 @@ $language['config_desc_modules.antiFlood.BOARD_THREAD_COOLDOWN'] = 'Seconds afte
 $language['config_desc_modules.antiFlood.BURST_POSTS'] = 'Posts an address may make within the burst window; the next one is refused and the address muted (0 = off).';
 $language['config_desc_modules.antiFlood.BURST_WINDOW'] = 'Length of the burst window, in seconds.';
 $language['config_desc_modules.antiFlood.BURST_MUTE_SECONDS'] = 'How long a burst mute lasts, in seconds. It blocks posting on every board.';
-$language['config_desc_modules.antiFlood.SURGE_POSTS_PER_MINUTE'] = 'Board-wide posts per minute at which every cooldown is multiplied and the burst cap divided by the surge factor (0 = off).';
+$language['config_desc_modules.antiFlood.SURGE_ENABLED'] = 'Tighten every limit while the whole board is posting faster than the surge threshold.';
+$language['config_desc_modules.antiFlood.SURGE_POSTS_PER_MINUTE'] = 'Board-wide posts per minute at which every cooldown is multiplied and the burst cap divided by the surge factor.';
 $language['config_desc_modules.antiFlood.SURGE_FACTOR'] = 'How much stricter the limits get during a surge.';
-$language['config_desc_modules.antiFlood.SURGE_LOCK_PER_MINUTE'] = 'Board-wide posts per minute at which the board locks down to returning posters by itself. Needs the lock-down module (0 = off).';
+$language['config_desc_modules.antiFlood.SURGE_LOCK_ENABLED'] = 'Lock the board down to returning posters by itself once it passes the auto lock-down threshold. Needs the lock-down module.';
+$language['config_desc_modules.antiFlood.SURGE_LOCK_PER_MINUTE'] = 'Board-wide posts per minute at which the board locks down to returning posters.';
 $language['config_desc_modules.antiFlood.SURGE_LOCK_MINUTES'] = 'How long an automatic lock-down lasts; posts past the threshold keep extending it.';
 $language['config_desc_modules.antiFlood.SAME_COMMENT_TIME_WINDOW'] = 'Seconds between posts that can share the same comment.';
 $language['config_desc_modules.antiFlood.SAME_THREAD_COMMENT_TIME_WINDOW'] = 'Seconds between OP posts that can share the same comment (0 = off).';
@@ -1257,8 +1259,10 @@ $language['config_label_modules.antiFlood.BOARD_THREAD_COOLDOWN'] = 'Thread cool
 $language['config_label_modules.antiFlood.BURST_POSTS'] = 'Burst cap (posts)';
 $language['config_label_modules.antiFlood.BURST_WINDOW'] = 'Burst window (s)';
 $language['config_label_modules.antiFlood.BURST_MUTE_SECONDS'] = 'Burst mute length (s)';
+$language['config_label_modules.antiFlood.SURGE_ENABLED'] = 'Surge limits';
 $language['config_label_modules.antiFlood.SURGE_POSTS_PER_MINUTE'] = 'Surge threshold (posts/min)';
 $language['config_label_modules.antiFlood.SURGE_FACTOR'] = 'Surge factor';
+$language['config_label_modules.antiFlood.SURGE_LOCK_ENABLED'] = 'Auto lock-down';
 $language['config_label_modules.antiFlood.SURGE_LOCK_PER_MINUTE'] = 'Auto lock-down threshold (posts/min)';
 $language['config_label_modules.antiFlood.SURGE_LOCK_MINUTES'] = 'Auto lock-down length (min)';
 $language['config_label_modules.antiFlood.SAME_COMMENT_TIME_WINDOW'] = 'Same-comment window (s)';
