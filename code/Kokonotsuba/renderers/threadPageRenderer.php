@@ -26,7 +26,7 @@ use function Kokonotsuba\libraries\searchBoardArrayForBoard;
  * already built.
  */
 final class threadPageRenderer {
-	/** Replies a sticky thread previews, in place of the board's RE_DEF. */
+	/** Replies a sticky thread previews when its board has no STICKY_RE_DEF. */
 	private const STICKY_PREVIEW_COUNT = 1;
 
 	/** @var array<int, ?threadFragmentCache> */
@@ -108,7 +108,7 @@ final class threadPageRenderer {
 		}
 
 		// previews are fetched one group at a time, each sharing a reply count and deleted-post visibility
-		$previewGroups = $this->groupThreadsForPreviews($threadsToDraw, $stubbedThreads, $previewCount);
+		$previewGroups = $this->groupThreadsForPreviews($threadsToDraw, $stubbedThreads, $boards, $previewCount);
 
 		// every group's previews, keyed by the thread's place on the page
 		$previewByIndex = [];
@@ -167,16 +167,17 @@ final class threadPageRenderer {
 	 *
 	 * @param array<int, Thread> $threadsToDraw  The threads to draw, keyed by their place on the page.
 	 * @param array<int, Thread> $stubbedThreads The threads drawn with stubs, keyed the same way.
+	 * @param array<int, IBoard> $boards         The threads' boards by UID.
 	 * @param int                $previewCount   The page's usual reply preview count.
 	 * @return array<string, array{previewCount: int, stubbed: bool, threads: array<int, Thread>}>
 	 */
-	private function groupThreadsForPreviews(array $threadsToDraw, array $stubbedThreads, int $previewCount): array {
+	private function groupThreadsForPreviews(array $threadsToDraw, array $stubbedThreads, array $boards, int $previewCount): array {
 		$groups = [];
 
 		// each thread joins the group for its own reply count and stub mode
 		foreach ($threadsToDraw as $i => $thread) {
 			// how many replies this thread previews
-			$threadPreviewCount = $this->previewCountFor($thread, $previewCount);
+			$threadPreviewCount = $this->previewCountFor($thread, $boards[(int)$thread->getBoardUID()] ?? null, $previewCount);
 
 			// whether its deleted posts are drawn as stubs
 			$stubbed = isset($stubbedThreads[$i]);
@@ -191,15 +192,25 @@ final class threadPageRenderer {
 	}
 
 	/**
-	 * How many replies a thread previews: a sticky thread shows only its last one.
+	 * How many replies a thread previews: a sticky thread shows its board's STICKY_RE_DEF,
+	 * except on the overboard, where it previews like any other thread.
 	 *
-	 * @param Thread $thread       The thread being previewed.
-	 * @param int    $previewCount The page's usual reply preview count.
+	 * @param Thread  $thread       The thread being previewed.
+	 * @param ?IBoard $board        The thread's board, null when it is missing.
+	 * @param int     $previewCount The page's usual reply preview count.
 	 * @return int
 	 */
-	private function previewCountFor(Thread $thread, int $previewCount): int {
+	private function previewCountFor(Thread $thread, ?IBoard $board, int $previewCount): int {
+		// non-sticky threads, and every thread on the overboard, keep the page's count
+		if (!$thread->isSticky() || $this->crossBoard) {
+			return $previewCount;
+		}
+
+		// the board's sticky count, never more than the page's
+		$stickyCount = (int)($board?->getConfigValue('STICKY_RE_DEF', self::STICKY_PREVIEW_COUNT) ?? self::STICKY_PREVIEW_COUNT);
+
 		// sticky threads stay short so they don't push the rest of the page down
-		return $thread->isSticky() ? min(self::STICKY_PREVIEW_COUNT, $previewCount) : $previewCount;
+		return min(max(0, $stickyCount), $previewCount);
 	}
 
 	/**

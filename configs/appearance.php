@@ -32,6 +32,7 @@ return [
 	'PAGE_DEF'           => intField('config_label_PAGE_DEF', 15, 'config_desc_PAGE_DEF', 1),
 	'ADMIN_PAGE_DEF'     => intField('config_label_ADMIN_PAGE_DEF', 100, 'config_desc_ADMIN_PAGE_DEF', 1),
 	'RE_DEF'             => intField('config_label_RE_DEF', 5, 'config_desc_RE_DEF'),
+	'STICKY_RE_DEF'      => intField('config_label_STICKY_RE_DEF', 1, 'config_desc_STICKY_RE_DEF'),
 	'RE_PAGE_DEF'        => intField('config_label_RE_PAGE_DEF', 1000, 'config_desc_RE_PAGE_DEF'),
 	'MAX_RES'            => intField('config_label_MAX_RES', 1000, 'config_desc_MAX_RES'),
 	'MAX_THREAD_AMOUNT'  => intField('config_label_MAX_THREAD_AMOUNT', 150, 'config_desc_MAX_THREAD_AMOUNT'),
