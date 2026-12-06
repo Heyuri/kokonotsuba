@@ -31,7 +31,8 @@ class threadWatcherRepository extends baseRepository {
 	 *
 	 * @param string[] $threadUids
 	 * @return array Rows with keys: thread_uid, boardUID, thread_created_time, last_reply_time,
-	 *               status, recently_active
+	 *               status, recent_max_no (the newest post number, null unless the thread
+	 *               was replied to within RECENT_ACTIVITY_SECONDS)
 	 */
 	public function batchGetThreadState(array $threadUids): array {
 		// Nothing watched, nothing to look up.
@@ -44,7 +45,9 @@ class threadWatcherRepository extends baseRepository {
 		// Window for treating a thread as still changing.
 		$recentSeconds = self::RECENT_ACTIVITY_SECONDS;
 
-		// Index lookups only: one thread row and one OP row per watched thread.
+		// Index lookups only: one thread row and one OP row per watched thread. The newest post
+		// number is one seek down idx_posts_thread_no, taken only for recently replied threads
+		// (CASE evaluates the subquery for those rows alone).
 		$query = "
 			SELECT
 				t.thread_uid,
@@ -52,7 +55,9 @@ class threadWatcherRepository extends baseRepository {
 				t.thread_created_time,
 				t.last_reply_time,
 				COALESCE(p_op.status, '') AS status,
-				t.last_reply_time >= (NOW() - INTERVAL {$recentSeconds} SECOND) AS recently_active
+				CASE WHEN t.last_reply_time >= (NOW() - INTERVAL {$recentSeconds} SECOND)
+					THEN (SELECT MAX(p_max.no) FROM {$this->postTable} p_max WHERE p_max.thread_uid = t.thread_uid)
+				END AS recent_max_no
 			FROM {$this->table} t
 			LEFT JOIN {$this->postTable} p_op ON p_op.post_uid = t.post_op_post_uid
 			WHERE t.thread_uid IN {$placeholders}

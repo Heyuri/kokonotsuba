@@ -194,22 +194,46 @@ class moduleMain extends abstractModuleMain {
 		return $states;
 	}
 
-	/** Resolve one thread's stamp, closure and whether it needs refreshing. */
+	/**
+	 * Resolve one thread's stamp, closure and whether it needs refreshing.
+	 *
+	 * @param array $row          One batchGetThreadState() row.
+	 * @param array $clientStamps thread_uid => stamp the client already holds.
+	 * @return array{stamp: string, closed: bool, refresh: bool}
+	 */
 	private function resolveThreadState(array $row, array $clientStamps): array {
-		// The stamp is just the last reply time, as digits.
-		$stamp = (string) preg_replace('/\D+/', '', (string) $row['last_reply_time']);
+		// Changes whenever the thread gets a reply.
+		$stamp = $this->buildThreadStamp($row);
+
 		// Closed threads leave the client's poll list once it hears about them.
 		$closed = $this->isThreadClosed($row);
+
 		// What the client last saw for this thread, if anything.
 		$clientStamp = $clientStamps[(string) $row['thread_uid']] ?? '';
-		// Two replies can share a second, so a just-replied thread is refreshed for a little while.
-		$recentlyActive = (bool) $row['recently_active'];
 
 		return [
 			'stamp'   => $stamp,
 			'closed'  => $closed,
-			'refresh' => $closed || $recentlyActive || $clientStamp !== $stamp,
+			'refresh' => $closed || $clientStamp !== $stamp,
 		];
+	}
+
+	/**
+	 * A thread's change stamp: its last reply time as 14 digits, plus "-{newest post no}" while
+	 * it was replied to recently, since two replies can land in the same second. The suffix
+	 * dropping off later costs one extra refresh, not a missed reply.
+	 *
+	 * @param array $row One batchGetThreadState() row.
+	 * @return string
+	 */
+	private function buildThreadStamp(array $row): string {
+		// The last reply time, as digits.
+		$stamp = (string) preg_replace('/\D+/', '', (string) $row['last_reply_time']);
+
+		// Only set for recently replied threads.
+		$recentMaxNo = $row['recent_max_no'] ?? null;
+
+		return $recentMaxNo === null ? $stamp : $stamp . '-' . (int) $recentMaxNo;
 	}
 
 	/** Whether a thread can no longer be replied to: locked, or past its board's age limit. */
@@ -524,8 +548,8 @@ class moduleMain extends abstractModuleMain {
 	 * @return array<string,string> thread_uid => stamp
 	 */
 	private function parseStamps(string $raw): array {
-		// A stamp is a timestamp reduced to its 14 digits.
-		return $this->parseUidPairs($raw, '/^\d{14}$/');
+		// A stamp is a timestamp reduced to its 14 digits, with an optional "-{post no}".
+		return $this->parseUidPairs($raw, '/^\d{14}(?:-\d{1,10})?$/');
 	}
 
 	/**
