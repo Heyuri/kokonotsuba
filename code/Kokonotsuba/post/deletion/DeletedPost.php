@@ -30,4 +30,11 @@ class DeletedPost extends Post {
 		return $val !== null ? (int)$val : null;
 	}
 	public function getFileOnlyDeleted(): bool { return (bool)$this->get('file_only_deleted', false); }
+
+	/**
+	 * Whether the deletion is still in force (not restored or purged).
+	 *
+	 * @return bool
+	 */
+	public function isOpen(): bool { return (bool)$this->get('open_flag', false); }
 }

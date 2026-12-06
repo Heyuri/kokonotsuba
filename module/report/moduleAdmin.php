@@ -276,7 +276,7 @@ class moduleAdmin extends abstractModuleAdmin {
 	/**
 	 * "Post has been reported" under a post on the live frontend, for staff who can act on it.
 	 *
-	 * The count rides along on the post itself (see the reports join in getBasePostQuery), so
+	 * The count rides along on the post itself (see the reports join in basePostQuery), so
 	 * this costs no query per post.
 	 */
 	private function onRenderReportedNotice(string &$belowComment, Post $post, bool $adminMode): void {

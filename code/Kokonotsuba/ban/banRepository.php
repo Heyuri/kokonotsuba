@@ -4,8 +4,9 @@ namespace Kokonotsuba\ban;
 
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
-
-use function Kokonotsuba\libraries\pdoPlaceholdersForIn;
+use Kokonotsuba\database\query\conditionGroup;
+use Kokonotsuba\database\query\queryBuilder;
+use Kokonotsuba\database\query\sql;
 
 /**
  * Storage for bans and warnings.
@@ -38,27 +39,66 @@ class banRepository extends baseRepository {
 	 * '' when the post recorded that the browser kept no token, null when it predates the column.
 	 */
 	public function findVisitorTokenHashForPost(int $postUid): ?string {
-		$row = $this->queryOne("SELECT visitor_token_hash FROM {$this->postTable} WHERE post_uid = ?", [$postUid]);
+		// the post's recorded token hash
+		$row = $this->from($this->postTable)->select('visitor_token_hash')->where('post_uid', $postUid)->first();
 
 		return $row === false || $row['visitor_token_hash'] === null ? null : (string) $row['visitor_token_hash'];
 	}
 
-	/** A ban row plus the staff usernames, post number, board title and appeal counts every view wants. */
-	private function baseSelect(): string {
-		return "
-			SELECT
-				b.*,
-				fa.username AS filed_by_username,
-				ra.username AS revoked_by_username,
-				p.no AS post_number,
-				bo.board_title AS board_title,
-				(SELECT COUNT(*) FROM {$this->banAppealTable} ap WHERE ap.ban_id = b.ban_id) AS appeal_count,
-				(SELECT COUNT(*) FROM {$this->banAppealTable} ap WHERE ap.ban_id = b.ban_id AND ap.status = 0) AS pending_appeal_count
-			FROM {$this->table} b
-			LEFT JOIN {$this->accountTable} fa ON fa.id = b.filed_by
-			LEFT JOIN {$this->accountTable} ra ON ra.id = b.revoked_by
-			LEFT JOIN {$this->postTable} p ON p.post_uid = b.post_uid
-			LEFT JOIN {$this->boardTable} bo ON bo.board_uid = b.board_uid";
+	/**
+	 * A ban row plus the staff usernames, post number, board title and appeal counts every view wants.
+	 *
+	 * @return queryBuilder
+	 */
+	private function baseSelect(): queryBuilder {
+		// ban columns, joined names and appeal tallies
+		return $this->from($this->table, 'b')
+			->select('b.*')
+			->selectAs('fa.username', 'filed_by_username')
+			->selectAs('ra.username', 'revoked_by_username')
+			->selectAs('p.no', 'post_number')
+			->selectAs('bo.board_title', 'board_title')
+			->selectAs($this->appealsOf()->select(sql::count()), 'appeal_count')
+			->selectAs($this->appealsOf(banAppealStatus::PENDING->value)->select(sql::count()), 'pending_appeal_count')
+			->leftJoin($this->accountTable, 'fa', 'fa.id', '=', 'b.filed_by')
+			->leftJoin($this->accountTable, 'ra', 'ra.id', '=', 'b.revoked_by')
+			->leftJoin($this->postTable, 'p', 'p.post_uid', '=', 'b.post_uid')
+			->leftJoin($this->boardTable, 'bo', 'bo.board_uid', '=', 'b.board_uid');
+	}
+
+	/**
+	 * Address, wildcard or known token: the rows that could apply to a visitor.
+	 *
+	 * @param string       $ip          Visitor address.
+	 * @param list<string> $tokenHashes Visitor tokens.
+	 * @return conditionGroup
+	 */
+	private function matchesVisitor(string $ip, array $tokenHashes): conditionGroup {
+		// exact address or any wildcard
+		$matches = (new conditionGroup())
+			->where('b.ip_pattern', $ip)
+			->orWhere('b.is_wildcard', 1);
+
+		// a ban tied to one of the tokens
+		if ($tokenHashes !== []) {
+			$matches->orWhereIn('b.visitor_token_hash', $tokenHashes);
+		}
+
+		return $matches;
+	}
+
+	/**
+	 * Lapsed, but its expiry notice is still owed.
+	 *
+	 * @return conditionGroup
+	 */
+	private function expiryNoticeOwed(): conditionGroup {
+		// never seen, never told, and a real ban
+		return (new conditionGroup())
+			->whereNull('b.seen_at')
+			->whereNull('b.expiry_seen_at')
+			->where('b.is_warning', 0)
+			->where('b.is_mute', 0);
 	}
 
 	/**
@@ -73,30 +113,19 @@ class banRepository extends baseRepository {
 	 * @return list<banEntry>
 	 */
 	public function findEnforceableFor(string $ip, array $boardUids, array $tokenHashes = []): array {
-		$matchClauses = ['b.ip_pattern = ?', 'b.is_wildcard = 1'];
+		// still running, or lapsed with its notice owed
+		$stillHolds = $this->notYetExpired()->orWhereExpr($this->expiryNoticeOwed());
 
-		// Placeholders are positional, so the parameters have to be assembled in the order the
-		// clauses appear in the statement: the moment, then board scopes, then the address, then
-		// the tokens.
-		$params = array_merge([self::now()], $boardUids, [$ip]);
+		// unrevoked rows in scope that match the visitor, newest first
+		$rows = $this->baseSelect()
+			->whereNull('b.revoked_at')
+			->whereExpr($stillHolds)
+			->whereIn('b.board_uid', $boardUids)
+			->whereExpr($this->matchesVisitor($ip, $tokenHashes))
+			->orderBy('b.filed_at', 'DESC')
+			->get();
 
-		if ($tokenHashes !== []) {
-			$matchClauses[] = 'b.visitor_token_hash IN ' . pdoPlaceholdersForIn($tokenHashes);
-			$params = array_merge($params, $tokenHashes);
-		}
-
-		$query = $this->baseSelect() . '
-			WHERE b.revoked_at IS NULL
-				AND (
-					b.expires_at IS NULL
-					OR b.expires_at > ?
-					OR (b.seen_at IS NULL AND b.expiry_seen_at IS NULL AND b.is_warning = 0 AND b.is_mute = 0)
-				)
-				AND b.board_uid IN ' . pdoPlaceholdersForIn($boardUids) . '
-				AND (' . implode(' OR ', $matchClauses) . ')
-			ORDER BY b.filed_at DESC';
-
-		return $this->hydrateAll($this->queryAll($query, $params));
+		return $this->hydrateAll($rows);
 	}
 
 	/** The current moment as a DATETIME literal, on PHP's clock. */
@@ -105,7 +134,8 @@ class banRepository extends baseRepository {
 	}
 
 	public function findById(int $banId): ?banEntry {
-		$row = $this->queryOne($this->baseSelect() . ' WHERE b.ban_id = ?', [$banId]);
+		// one ban by id
+		$row = $this->baseSelect()->where('b.ban_id', $banId)->first();
 
 		return $row === false ? null : banEntry::fromRow($row);
 	}
@@ -127,29 +157,77 @@ class banRepository extends baseRepository {
 	 * the ban table is asked as a subquery rather than a join, so the count can share this
 	 * without growing joins it has no other use for.
 	 *
+	 * @param queryBuilder $query Query on the ban table aliased b.
 	 * @param array{
 	 *     banId?: int|null, boards?: list<int>, boardUid?: int|null, status?: string,
 	 *     kind?: string, ip?: string, token?: string, general?: string, search?: string,
 	 *     reason?: string, staff?: string, postNumber?: int|null, checkpoints?: list<string>,
 	 *     dateAfter?: string, dateBefore?: string, searchAddresses?: bool
 	 * } $filters
-	 * @return array{0: string, 1: array}
+	 * @return queryBuilder The same query, narrowed.
 	 */
-	private function buildFilters(array $filters): array {
-		$clauses = [];
-		$params = [];
-
+	private function applyFilters(queryBuilder $query, array $filters): queryBuilder {
 		// Addresses are hidden from staff who may not see them, so a text search must not reach
 		// them either - it would answer "is this address banned" for someone who cannot ask.
 		$searchAddresses = ($filters['searchAddresses'] ?? true) !== false;
 
+		// each filter group narrows the same query
+		$this->applyIdentityFilters($query, $filters, $searchAddresses);
+		$this->applyStatusFilter($query, (string) ($filters['status'] ?? 'all'));
+		$this->applyKindFilter($query, (string) ($filters['kind'] ?? 'all'));
+		$this->applyDetailFilters($query, $filters);
+		$this->applyCheckpointFilter($query, $filters['checkpoints'] ?? []);
+		$this->applyDateFilters($query, $filters);
+		$this->applyGeneralSearch($query, $filters, $searchAddresses);
+
+		return $query;
+	}
+
+	/**
+	 * Narrow by ban id, board scopes, exact address and token.
+	 *
+	 * @param queryBuilder $query           Query on the ban table aliased b.
+	 * @param array        $filters         As applyFilters() takes them.
+	 * @param bool         $searchAddresses Whether address filters may apply.
+	 * @return void
+	 */
+	private function applyIdentityFilters(queryBuilder $query, array $filters, bool $searchAddresses): void {
 		$banId = (int) ($filters['banId'] ?? 0);
 
+		// one ban by id
 		if ($banId > 0) {
-			$clauses[] = 'b.ban_id = ?';
-			$params[] = $banId;
+			$query->where('b.ban_id', $banId);
 		}
 
+		$boards = $this->filterBoards($filters);
+
+		// board scopes
+		if ($boards !== []) {
+			$query->whereIn('b.board_uid', $boards);
+		}
+
+		// Exact rather than a LIKE: filtering for 192.0.2.1 must not drag in 192.0.2.10.
+		$ip = $searchAddresses ? trim((string) ($filters['ip'] ?? '')) : '';
+
+		if ($ip !== '') {
+			$query->where('b.ip_pattern', $ip);
+		}
+
+		$token = $searchAddresses ? trim((string) ($filters['token'] ?? '')) : '';
+
+		// exact token
+		if ($token !== '') {
+			$query->where('b.visitor_token_hash', $token);
+		}
+	}
+
+	/**
+	 * Board scopes asked for, deduplicated.
+	 *
+	 * @param array $filters As applyFilters() takes them.
+	 * @return list<int>
+	 */
+	private function filterBoards(array $filters): array {
 		// boardUid is the one-scope shorthand; the filter form sends a list.
 		$boards = array_map('intval', $filters['boards'] ?? []);
 
@@ -157,133 +235,238 @@ class banRepository extends baseRepository {
 			$boards[] = (int) $filters['boardUid'];
 		}
 
-		$boards = array_values(array_unique($boards));
+		return array_values(array_unique($boards));
+	}
 
-		if ($boards !== []) {
-			$clauses[] = 'b.board_uid IN ' . pdoPlaceholdersForIn($boards);
-			$params = array_merge($params, $boards);
-		}
-
-		// Exact rather than a LIKE: filtering for 192.0.2.1 must not drag in 192.0.2.10.
-		$ip = $searchAddresses ? trim((string) ($filters['ip'] ?? '')) : '';
-
-		if ($ip !== '') {
-			$clauses[] = 'b.ip_pattern = ?';
-			$params[] = $ip;
-		}
-
-		$token = $searchAddresses ? trim((string) ($filters['token'] ?? '')) : '';
-
-		if ($token !== '') {
-			$clauses[] = 'b.visitor_token_hash = ?';
-			$params[] = $token;
-		}
-
-		switch ($filters['status'] ?? 'all') {
+	/**
+	 * Narrow by lifecycle state.
+	 *
+	 * @param queryBuilder $query  Query on the ban table aliased b.
+	 * @param string       $status 'active', 'expired', 'revoked', 'appealed' or 'all'.
+	 * @return void
+	 */
+	private function applyStatusFilter(queryBuilder $query, string $status): void {
+		// 'all' adds nothing
+		switch ($status) {
 			case 'active':
-				$clauses[] = 'b.revoked_at IS NULL AND (b.expires_at IS NULL OR b.expires_at > ?)';
-				$params[] = self::now();
+				$query->whereNull('b.revoked_at')->whereExpr($this->notYetExpired());
 				break;
 			case 'expired':
-				$clauses[] = 'b.revoked_at IS NULL AND b.expires_at IS NOT NULL AND b.expires_at <= ?';
-				$params[] = self::now();
+				$query->whereNull('b.revoked_at')->whereNotNull('b.expires_at')->where('b.expires_at', '<=', self::now());
 				break;
 			case 'revoked':
-				$clauses[] = 'b.revoked_at IS NOT NULL';
+				$query->whereNotNull('b.revoked_at');
 				break;
 			case 'appealed':
-				$clauses[] = "EXISTS (SELECT 1 FROM {$this->banAppealTable} ap WHERE ap.ban_id = b.ban_id AND ap.status = 0)";
+				$query->whereExists($this->appealsOf(banAppealStatus::PENDING->value)->select(sql::value(1)));
 				break;
 		}
+	}
 
-		// A warning and a mute are ban rows with a flag on them, so the table can be narrowed to
-		// one kind the same way it is narrowed to one status.
-		switch ($filters['kind'] ?? 'all') {
+	/**
+	 * Narrow to one kind of row.
+	 *
+	 * A warning and a mute are ban rows with a flag on them, so the table can be narrowed to
+	 * one kind the same way it is narrowed to one status.
+	 *
+	 * @param queryBuilder $query Query on the ban table aliased b.
+	 * @param string       $kind  'ban', 'warning', 'mute' or 'all'.
+	 * @return void
+	 */
+	private function applyKindFilter(queryBuilder $query, string $kind): void {
+		// 'all' adds nothing
+		switch ($kind) {
 			case 'ban':
-				$clauses[] = 'b.is_warning = 0 AND b.is_mute = 0';
+				$query->where('b.is_warning', 0)->where('b.is_mute', 0);
 				break;
 			case 'warning':
-				$clauses[] = 'b.is_warning = 1';
+				$query->where('b.is_warning', 1);
 				break;
 			case 'mute':
-				$clauses[] = 'b.is_mute = 1';
+				$query->where('b.is_mute', 1);
 				break;
 		}
+	}
 
+	/**
+	 * Narrow by reason text, filing staff member and post number.
+	 *
+	 * @param queryBuilder $query   Query on the ban table aliased b.
+	 * @param array        $filters As applyFilters() takes them.
+	 * @return void
+	 */
+	private function applyDetailFilters(queryBuilder $query, array $filters): void {
 		// Any of the three reasons: which one a moderator wrote in is not something they should
 		// have to remember to search it back out.
 		$reason = trim((string) ($filters['reason'] ?? ''));
 
 		if ($reason !== '') {
-			$clauses[] = '(b.reason LIKE ? OR b.public_reason LIKE ? OR b.private_reason LIKE ?)';
-			$params = array_merge($params, array_fill(0, 3, '%' . $reason . '%'));
+			$query->whereExpr($this->reasonMatches('%' . $reason . '%'));
 		}
 
 		$staff = trim((string) ($filters['staff'] ?? ''));
 
+		// filed by a matching username
 		if ($staff !== '') {
-			$clauses[] = "b.filed_by IN (SELECT id FROM {$this->accountTable} WHERE username LIKE ?)";
-			$params[] = '%' . $staff . '%';
+			$query->whereIn('b.filed_by', $this->staffIdsLike('%' . $staff . '%'));
 		}
 
 		$postNumber = (int) ($filters['postNumber'] ?? 0);
 
+		// tied to a post with this number
 		if ($postNumber > 0) {
-			$clauses[] = "EXISTS (SELECT 1 FROM {$this->postTable} fp WHERE fp.post_uid = b.post_uid AND fp.no = ?)";
-			$params[] = $postNumber;
+			$query->whereExists($this->postNumbered($postNumber));
+		}
+	}
+
+	/**
+	 * Narrow to bans blocking any of the ticked checkpoints.
+	 *
+	 * Checkpoints are stored as the comma list the ban form built, so a ban matches when it
+	 * blocks any of the ticked ones. A warning blocks nothing and so matches none of them.
+	 *
+	 * @param queryBuilder $query       Query on the ban table aliased b.
+	 * @param array        $checkpoints Checkpoint names.
+	 * @return void
+	 */
+	private function applyCheckpointFilter(queryBuilder $query, array $checkpoints): void {
+		$checkpoints = array_filter(array_map('strval', $checkpoints));
+
+		// nothing ticked
+		if ($checkpoints === []) {
+			return;
 		}
 
-		// Checkpoints are stored as the comma list the ban form built, so a ban matches when it
-		// blocks any of the ticked ones. A warning blocks nothing and so matches none of them.
-		$checkpoints = array_filter(array_map('strval', $filters['checkpoints'] ?? []));
+		$matches = new conditionGroup();
 
-		if ($checkpoints !== []) {
-			$matches = [];
-
-			foreach ($checkpoints as $checkpoint) {
-				$matches[] = 'FIND_IN_SET(?, b.checkpoints)';
-				$params[] = $checkpoint;
-			}
-
-			$clauses[] = '(' . implode(' OR ', $matches) . ')';
+		// any ticked checkpoint in the stored list
+		foreach ($checkpoints as $checkpoint) {
+			$matches->orWhereExpr(sql::fn('FIND_IN_SET', sql::value($checkpoint), 'b.checkpoints'));
 		}
 
+		$query->whereExpr($matches);
+	}
+
+	/**
+	 * Narrow to a filing date range.
+	 *
+	 * @param queryBuilder $query   Query on the ban table aliased b.
+	 * @param array        $filters As applyFilters() takes them.
+	 * @return void
+	 */
+	private function applyDateFilters(queryBuilder $query, array $filters): void {
 		$dateAfter = self::toDateBound((string) ($filters['dateAfter'] ?? ''), false);
 
+		// lower bound
 		if ($dateAfter !== null) {
-			$clauses[] = 'b.filed_at >= ?';
-			$params[] = $dateAfter;
+			$query->where('b.filed_at', '>=', $dateAfter);
 		}
 
 		$dateBefore = self::toDateBound((string) ($filters['dateBefore'] ?? ''), true);
 
+		// upper bound
 		if ($dateBefore !== null) {
-			$clauses[] = 'b.filed_at <= ?';
-			$params[] = $dateBefore;
+			$query->where('b.filed_at', '<=', $dateBefore);
 		}
+	}
 
-		// The catch-all field: everything the specific ones ask, asked at once. "search" is what
-		// the old single-box form called it, and links to it are still in people's histories.
+	/**
+	 * The catch-all field: everything the specific ones ask, asked at once. "search" is what
+	 * the old single-box form called it, and links to it are still in people's histories.
+	 *
+	 * @param queryBuilder $query           Query on the ban table aliased b.
+	 * @param array        $filters         As applyFilters() takes them.
+	 * @param bool         $searchAddresses Whether the address may be searched.
+	 * @return void
+	 */
+	private function applyGeneralSearch(queryBuilder $query, array $filters, bool $searchAddresses): void {
 		$general = trim((string) ($filters['general'] ?? $filters['search'] ?? ''));
 
-		if ($general !== '') {
-			$matches = [
-				'b.reason LIKE ?',
-				'b.public_reason LIKE ?',
-				'b.private_reason LIKE ?',
-				"b.filed_by IN (SELECT id FROM {$this->accountTable} WHERE username LIKE ?)",
-			];
-			$params = array_merge($params, array_fill(0, 4, '%' . $general . '%'));
-
-			if ($searchAddresses) {
-				$matches[] = 'b.ip_pattern LIKE ?';
-				$params[] = '%' . $general . '%';
-			}
-
-			$clauses[] = '(' . implode(' OR ', $matches) . ')';
+		// nothing typed
+		if ($general === '') {
+			return;
 		}
 
-		return [$clauses === [] ? '' : ' WHERE ' . implode(' AND ', $clauses), $params];
+		$pattern = '%' . $general . '%';
+
+		// reasons or filing staff member
+		$matches = $this->reasonMatches($pattern)->orWhereIn('b.filed_by', $this->staffIdsLike($pattern));
+
+		// the address too, when the viewer may see it
+		if ($searchAddresses) {
+			$matches->orWhere('b.ip_pattern', 'LIKE', $pattern);
+		}
+
+		$query->whereExpr($matches);
+	}
+
+	/**
+	 * Any of the three reasons LIKE a pattern.
+	 *
+	 * @param string $pattern LIKE pattern.
+	 * @return conditionGroup
+	 */
+	private function reasonMatches(string $pattern): conditionGroup {
+		// public, private or legacy reason
+		return (new conditionGroup())
+			->where('b.reason', 'LIKE', $pattern)
+			->orWhere('b.public_reason', 'LIKE', $pattern)
+			->orWhere('b.private_reason', 'LIKE', $pattern);
+	}
+
+	/**
+	 * Account ids whose username is LIKE a pattern.
+	 *
+	 * @param string $pattern LIKE pattern.
+	 * @return queryBuilder
+	 */
+	private function staffIdsLike(string $pattern): queryBuilder {
+		// matching account ids
+		return $this->from($this->accountTable)->select('id')->where('username', 'LIKE', $pattern);
+	}
+
+	/**
+	 * Correlated probe for the ban's post having a given number.
+	 *
+	 * @param int $postNumber Post number.
+	 * @return queryBuilder
+	 */
+	private function postNumbered(int $postNumber): queryBuilder {
+		// the ban's post with that number
+		return $this->from($this->postTable, 'fp')
+			->select(sql::value(1))
+			->whereColumn('fp.post_uid', '=', 'b.post_uid')
+			->where('fp.no', $postNumber);
+	}
+
+	/**
+	 * Correlated appeals of the outer ban row, optionally in one state.
+	 *
+	 * @param int|null $status Appeal status, or null for every appeal.
+	 * @return queryBuilder
+	 */
+	private function appealsOf(?int $status = null): queryBuilder {
+		// appeals on the outer ban
+		$appeals = $this->from($this->banAppealTable, 'ap')->whereColumn('ap.ban_id', '=', 'b.ban_id');
+
+		// one state only
+		if ($status !== null) {
+			$appeals->where('ap.status', $status);
+		}
+
+		return $appeals;
+	}
+
+	/**
+	 * No expiry, or an expiry still to come.
+	 *
+	 * @return conditionGroup
+	 */
+	private function notYetExpired(): conditionGroup {
+		// open-ended or future expiry
+		return (new conditionGroup())
+			->whereNull('b.expires_at')
+			->orWhere('b.expires_at', '>', self::now());
 	}
 
 	/**
@@ -302,27 +485,25 @@ class banRepository extends baseRepository {
 	}
 
 	/**
-	 * @param array $filters As buildFilters() takes them.
+	 * @param array $filters As applyFilters() takes them.
 	 * @return list<banEntry>
 	 */
 	public function listBans(array $filters, int $limit, int $offset): array {
-		[$where, $params] = $this->buildFilters($filters);
+		// one page, newest first
+		$query = $this->baseSelect()
+			->orderBy('b.filed_at', 'DESC')
+			->orderBy('b.ban_id', 'DESC')
+			->limit(max(1, $limit), max(0, $offset));
 
-		// Interpolated rather than bound: every other parameter here is positional, and PDO will
-		// not take a named LIMIT placeholder alongside them. Both are cast, so nothing user-typed
-		// reaches the SQL.
-		$query = $this->baseSelect() . $where
-			. ' ORDER BY b.filed_at DESC, b.ban_id DESC'
-			. ' LIMIT ' . max(1, $limit) . ' OFFSET ' . max(0, $offset);
-
-		return $this->hydrateAll($this->queryAll($query, $params));
+		return $this->hydrateAll($this->applyFilters($query, $filters)->get());
 	}
 
-	/** @param array $filters As buildFilters() takes them. */
+	/** @param array $filters As applyFilters() takes them. */
 	public function countBans(array $filters): int {
-		[$where, $params] = $this->buildFilters($filters);
+		// matching rows on the bare table
+		$query = $this->from($this->table, 'b')->select(sql::count());
 
-		return (int) $this->queryValue("SELECT COUNT(*) FROM {$this->table} b" . $where, $params);
+		return (int) $this->applyFilters($query, $filters)->value();
 	}
 
 	/**
@@ -336,12 +517,11 @@ class banRepository extends baseRepository {
 			return [];
 		}
 
-		$placeholders = pdoPlaceholdersForIn($banIds);
-
-		$revoked = $this->hydrateAll($this->queryAll(
-			$this->baseSelect() . " WHERE b.ban_id IN {$placeholders} AND b.revoked_at IS NULL",
-			$banIds
-		));
+		// the given bans not yet lifted
+		$revoked = $this->hydrateAll($this->baseSelect()
+			->whereIn('b.ban_id', $banIds)
+			->whereNull('b.revoked_at')
+			->get());
 
 		if ($revoked === []) {
 			return [];
@@ -349,11 +529,10 @@ class banRepository extends baseRepository {
 
 		$ids = array_map(fn(banEntry $ban): int => $ban->id, $revoked);
 
-		$this->query(
-			"UPDATE {$this->table} SET revoked_at = ?, revoked_by = ?
-			WHERE ban_id IN " . pdoPlaceholdersForIn($ids),
-			array_merge([self::now(), $accountId], $ids)
-		);
+		// lift exactly those
+		$this->from()
+			->whereIn('ban_id', $ids)
+			->update(['revoked_at' => self::now(), 'revoked_by' => $accountId]);
 
 		return $revoked;
 	}
@@ -386,13 +565,14 @@ class banRepository extends baseRepository {
 			return [];
 		}
 
-		$rows = $this->queryAll(
-			"SELECT post_uid, public_reason FROM {$this->table}
-			WHERE public_reason IS NOT NULL AND public_reason <> ''
-				AND post_uid IN " . pdoPlaceholdersForIn($postUids) . '
-			ORDER BY filed_at ASC',
-			$postUids
-		);
+		// non-empty public reasons, oldest first so later ones win
+		$rows = $this->from()
+			->select('post_uid', 'public_reason')
+			->whereNotNull('public_reason')
+			->where('public_reason', '<>', '')
+			->whereIn('post_uid', $postUids)
+			->orderBy('filed_at', 'ASC')
+			->get();
 
 		$reasons = [];
 
@@ -412,10 +592,12 @@ class banRepository extends baseRepository {
 	 * @return int Rows removed.
 	 */
 	public function deleteExpiredMutes(): int {
-		return $this->queryAffected(
-			"DELETE FROM {$this->table} WHERE is_mute = 1 AND expires_at IS NOT NULL AND expires_at <= ?",
-			[self::now()]
-		);
+		// lapsed mutes
+		return $this->from()
+			->where('is_mute', 1)
+			->whereNotNull('expires_at')
+			->where('expires_at', '<=', self::now())
+			->delete();
 	}
 
 	/**
@@ -427,11 +609,14 @@ class banRepository extends baseRepository {
 	public function setExpiry(int $banId, ?int $expiresAt): void {
 		$stillToCome = $expiresAt === null || $expiresAt > time();
 
-		$this->query(
-			"UPDATE {$this->table} SET expires_at = ?" . ($stillToCome ? ', expiry_seen_at = NULL' : '')
-				. " WHERE ban_id = ?",
-			[$expiresAt === null ? null : date('Y-m-d H:i:s', $expiresAt), $banId]
-		);
+		$assignments = ['expires_at' => $expiresAt === null ? null : date('Y-m-d H:i:s', $expiresAt)];
+
+		// the notice is owed again
+		if ($stillToCome) {
+			$assignments['expiry_seen_at'] = null;
+		}
+
+		$this->from()->where('ban_id', $banId)->update($assignments);
 	}
 
 	/**
@@ -439,10 +624,11 @@ class banRepository extends baseRepository {
 	 * token cookie when they did. Only the first sighting is kept.
 	 */
 	public function markSeen(int $banId, bool $withCookies): void {
-		$this->query(
-			"UPDATE {$this->table} SET seen_at = ?, seen_cookies = ? WHERE ban_id = ? AND seen_at IS NULL",
-			[self::now(), $withCookies ? 1 : 0, $banId]
-		);
+		// first sighting only
+		$this->from()
+			->where('ban_id', $banId)
+			->whereNull('seen_at')
+			->update(['seen_at' => self::now(), 'seen_cookies' => $withCookies ? 1 : 0]);
 	}
 
 	/**
@@ -450,10 +636,11 @@ class banRepository extends baseRepository {
 	 * it. Only the first telling is kept.
 	 */
 	public function markExpirySeen(int $banId): void {
-		$this->query(
-			"UPDATE {$this->table} SET expiry_seen_at = ? WHERE ban_id = ? AND expiry_seen_at IS NULL",
-			[self::now(), $banId]
-		);
+		// first telling only
+		$this->from()
+			->where('ban_id', $banId)
+			->whereNull('expiry_seen_at')
+			->update(['expiry_seen_at' => self::now()]);
 	}
 
 	/**
@@ -466,20 +653,14 @@ class banRepository extends baseRepository {
 	 * @return list<banEntry>
 	 */
 	public function findVisibleFor(string $ip, array $tokenHashes = []): array {
-		$params = [$ip];
-		$matchClauses = ['b.ip_pattern = ?', 'b.is_wildcard = 1'];
+		// unrevoked rows matching the visitor, newest first
+		$rows = $this->baseSelect()
+			->whereNull('b.revoked_at')
+			->whereExpr($this->matchesVisitor($ip, $tokenHashes))
+			->orderBy('b.filed_at', 'DESC')
+			->get();
 
-		if ($tokenHashes !== []) {
-			$matchClauses[] = 'b.visitor_token_hash IN ' . pdoPlaceholdersForIn($tokenHashes);
-			$params = array_merge($params, $tokenHashes);
-		}
-
-		$query = $this->baseSelect() . '
-			WHERE b.revoked_at IS NULL
-				AND (' . implode(' OR ', $matchClauses) . ')
-			ORDER BY b.filed_at DESC';
-
-		return $this->hydrateAll($this->queryAll($query, $params));
+		return $this->hydrateAll($rows);
 	}
 
 	/** @return list<banEntry> */

@@ -9,6 +9,7 @@ use Kokonotsuba\cache\thread_fragment\threadFragments;
 
 use Kokonotsuba\action_log\actionType;
 use Kokonotsuba\ban\banService;
+use Kokonotsuba\file\uploadPrecheck;
 use Kokonotsuba\board\board;
 use Kokonotsuba\post\postValidator;
 use Kokonotsuba\account\staffAccountFromSession;
@@ -141,19 +142,22 @@ class registRoute implements route {
 			// Step 3: Verify that thread exists
 			$this->postValidator->threadSanityCheck($postData['postOpRoot'], $postData['flgh'], $postData['thread_uid'], $postData['resno'], $postData['threadDeleted'], $thread);
 
-			// Step 4: Process uploaded file (if any)
+			// Step 4: Refuse banned, flooding or locked-out posters before touching any upload
+			$this->dispatchRegistGate($postData, $thread);
+
+			// Step 5: Process uploaded file (if any)
 			$fileMeta = $this->handleFileUpload($postData['isReply'], $thumbnailCreator, $imgDir);
 
-			// Step 5: Validate & clean post content
+			// Step 6: Validate & clean post content
 			$this->validateAndCleanPostContent($postData, $fileMeta['files'], $postData['is_admin'], $thread);
 
-			// Step 6: Handle tripcode, default text, filters, and categories
+			// Step 7: Handle tripcode, default text, filters, and categories
 			$this->processPostDetails($postData, $defaultTextFiller, $postFilterApplier);
 
-			// Step 7: Final data prep (timestamps, password hashing, unique ID)
+			// Step 8: Final data prep (timestamps, password hashing, unique ID)
 			$computedPostInfo = $this->preparePostMetadata($postData, $postDateFormatter, $fileMeta['files']);
 
-			// Step 8: Validate post for database storage
+			// Step 9: Validate post for database storage
 			$this->postValidator->validateForDatabase(
 				$postData['pwdc'], $fileMeta['md5'], $computedPostInfo['dest'], $postData['roleLevel']
 			);
@@ -230,20 +234,16 @@ class registRoute implements route {
 
 			// Prune old threads
 			$this->postValidator->pruneOld($threadList);
+
+			// Save files last and inside the transaction: a fatal while thumbnailing ends the
+			// request uncommitted, so the post never exists without its file
+			$this->saveAllUploadedFiles($fileMeta['files']);
 		});
 
 		// Set cookies for password and email
-		$this->cookieService->set('pwdc', $postData['pwd'], time()+7*24*3600);
+		// HttpOnly: posting and deleting fall back to it server-side, so no script needs to read it
+		$this->cookieService->set('pwdc', $postData['pwd'], time()+7*24*3600, '', '', $this->request->isHttps(), true);
 		$this->cookieService->set('emailc', $postData['email'], time()+7*24*3600);
-
-		// Save files
-		foreach($fileMeta['files'] as $entry) {
-			// get file object
-			$file = $entry['file'];
-
-			// save attachment + thumbnail 
-			$this->saveUploadedPostFiles($entry['postFileUploadController'], $file->getExtention());
-		}
 
 		// run attachments after insert hook point once the files are on disk,
 		// since listeners such as animatedGif read the file itself
@@ -325,27 +325,64 @@ class registRoute implements route {
 		];
 	}
 
+	/**
+	 * Run the RegistGate hook: ban, flood, read-only and lockdown checks that need nothing from the
+	 * upload but whether there is one.
+	 *
+	 * @param array $postData Gathered post input.
+	 * @param bool|ThreadData $thread Thread replied to, or false for a new thread.
+	 * @return void
+	 */
+	private function dispatchRegistGate(array $postData, bool|ThreadData $thread): void {
+		// what the gate checks may look at
+		$gateInfo = [
+			'ip' => $postData['ip'],
+			'isThreadSubmit' => empty($postData['thread_uid']),
+			'roleLevel' => $postData['roleLevel'],
+			'thread' => $thread,
+			'hasFile' => $this->pickUploadInputName() !== null,
+		];
+
+		$this->moduleEngine->dispatch('RegistGate', [&$gateInfo]);
+	}
+
+	/**
+	 * The upload input that carries files: the post form's, else quick reply's, else null.
+	 *
+	 * @return ?string
+	 */
+	private function pickUploadInputName(): ?string {
+		// the main form first
+		if ($this->inputHasFiles('upfile')) {
+			return 'upfile';
+		}
+
+		// then quick reply
+		return $this->inputHasFiles('quickReplyUpFile') ? 'quickReplyUpFile' : null;
+	}
+
+	/**
+	 * Whether a multi-file upload input holds at least one file.
+	 *
+	 * @param string $inputName FILES key.
+	 * @return bool
+	 */
+	private function inputHasFiles(string $inputName): bool {
+		$upload = $this->request->getFile($inputName);
+
+		// an array input with any non-empty temp name
+		$tmpNames = $upload['tmp_name'] ?? null;
+
+		return is_array($tmpNames) && count(array_filter($tmpNames)) > 0;
+	}
+
 	private function handleFileUpload(bool $isReply, thumbnailCreator $thumbnailCreator, string $boardFileDirectory): array {
 		// init file arrays
 		$fileMetaList = [];
 		$postFileUploadControllerList = [];
 
-		// determine if multiple files are uploaded on the main input
-		$upfileData = $this->request->getFile('upfile');
-		$hasMultiUpfile =
-			isset($upfileData['tmp_name']) &&
-			is_array($upfileData['tmp_name']) &&
-			count(array_filter($upfileData['tmp_name'])) > 0;
-
-		// determine if multiple files are uploaded on quick reply
-		$quickReplyData = $this->request->getFile('quickReplyUpFile');
-		$hasMultiQuickReply =
-			isset($quickReplyData['tmp_name']) &&
-			is_array($quickReplyData['tmp_name']) &&
-			count(array_filter($quickReplyData['tmp_name'])) > 0;
-
 		// pick which input to use
-		$inputName = $hasMultiUpfile ? 'upfile' : ($hasMultiQuickReply ? 'quickReplyUpFile' : null);
+		$inputName = $this->pickUploadInputName();
 
 		// NO FILES → if OP post & imageboard mode, throw exception
 		if ($inputName === null) {
@@ -389,6 +426,11 @@ class registRoute implements route {
 			// skip empty slots
 			if ($status === UPLOAD_ERR_NO_FILE || !$tmp) {
 				continue;
+			}
+
+			// size and type first, so nothing parses a file the board would refuse
+			if ($status === UPLOAD_ERR_OK) {
+				(new uploadPrecheck($this->config))->assertRawUploadAcceptable($tmp, $name);
 			}
 
 			// convert raw PHP file into fileFromUpload object
@@ -488,7 +530,8 @@ class registRoute implements route {
 		if (strlenUnicode($postData['sub']) > $this->config['INPUT_MAX']) throw new BoardException(_T('regist_topictoolong'));
 		if (strlenUnicode($postData['pwd']) > $this->config['INPUT_MAX']) throw new BoardException(_T('regist_passtoolong'));
 
-		$this->cookieService->setRaw('namec', rawurlencode($postData['nameCookie']), time() + 7 * 24 * 3600);
+		// may hold a trip secret: never sent over plain HTTP once the site is on HTTPS
+		$this->cookieService->setRaw('namec', rawurlencode($postData['nameCookie']), time() + 7 * 24 * 3600, '', '', $this->request->isHttps());
 	
 		$postData['email'] = str_replace("\r\n", '', $postData['email']);
 		$postData['sub'] = str_replace("\r\n", '', $postData['sub']);
@@ -823,6 +866,19 @@ class registRoute implements route {
 	}
 
 	// If the extention is set (i.e the file is set), then save the files
+	/**
+	 * Save every uploaded attachment and its thumbnail to the board.
+	 *
+	 * @param array $files File meta blocks from handleFileUpload().
+	 * @return void
+	 */
+	private function saveAllUploadedFiles(array $files): void {
+		foreach ($files as $entry) {
+			// save attachment + thumbnail
+			$this->saveUploadedPostFiles($entry['postFileUploadController'], $entry['file']->getExtention());
+		}
+	}
+
 	private function saveUploadedPostFiles(?postFileUploadController $postFileUploadController, ?string $fileExtention): void {
 		if($fileExtention) {
 			$postFileUploadController->savePostThumbnailToBoard();

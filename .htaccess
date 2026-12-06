@@ -9,4 +9,9 @@
     </IfModule>
 </FilesMatch>
 
+# FilesMatch only sees a file's own name, so dot-directories (.git/, .vscode/) need a path rule.
+<IfModule mod_alias.c>
+    RedirectMatch 404 "/\."
+</IfModule>
+
 Options -Indexes

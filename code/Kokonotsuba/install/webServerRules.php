@@ -50,6 +50,7 @@ final class webServerRules {
 			['path' => 'global/globalmsg.txt', 'marker' => ''],
 			['path' => 'code/Kokonotsuba/constants.php', 'marker' => 'KOKO_VERSION'],
 			['path' => 'README.md', 'marker' => 'Kokonotsuba'],
+			['path' => '.git/HEAD', 'marker' => 'ref:'],
 		];
 	}
 

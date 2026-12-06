@@ -96,29 +96,66 @@ function html_minify($buffer){
 	return $buffer;
 }
 
+/** Compressed bytes read from a SWF to find its frame rectangle. */
+const SWF_HEADER_PROBE_BYTES = 1024;
+
+/**
+ * Inflate the start of a CWS body, stopping after the first output block.
+ *
+ * @param string $compressed zlib stream (or its prefix).
+ * @return string|false Up to a few KB of inflated bytes, or false when it is not zlib.
+ */
+function inflateSwfPrefix(string $compressed): string|false {
+	$context = @inflate_init(ZLIB_ENCODING_DEFLATE);
+
+	// zlib missing
+	if ($context === false) {
+		return false;
+	}
+
+	// a truncated stream is expected here; only a broken header fails
+	$inflated = @inflate_add($context, $compressed, ZLIB_SYNC_FLUSH);
+
+	return $inflated === false ? false : substr($inflated, 0, SWF_HEADER_PROBE_BYTES);
+}
+
 /**
  * zlib versions after 1.2.9 b0rks php_handle_swc function in php: https://bugs.php.net/bug.php?id=74910
  * so getimagesize() doesn't work with on compressed swfs
  * this is a replacement for getimagesize() to use on .swf files
  */
 function getswfsize($file) {
-	$swf = file_get_contents($file);
-	$swf = unpack(
-		'a3signature/'.
-		'Cversion/'.
-		'Vlength/'.
-		'a*payload', $swf);
-	extract($swf);
+	// the 8-byte header plus enough of the body for the frame rectangle; never the whole file
+	$head = (string)@file_get_contents($file, false, null, 0, 8 + SWF_HEADER_PROBE_BYTES);
+
+	// too short to be a SWF
+	if (strlen($head) < 9) {
+		return false;
+	}
+
+	$signature = substr($head, 0, 3);
+	$payload = substr($head, 8);
 
 	if ($signature == 'CWS') {
 		$type = IMAGETYPE_SWC;
-		$payload = gzuncompress($payload);
+
+		// inflate only the first bytes: a zlib bomb never gets to expand
+		$payload = inflateSwfPrefix($payload);
+
+		if ($payload === false) {
+			return false;
+		}
 	} else if ($signature == 'FWS') {
 		$type = IMAGETYPE_SWF;
 	} else {
 		return false;
 	}
 	 
+	// the rectangle needs at most 17 bytes
+	if (strlen($payload) < 17) {
+		return false;
+	}
+
 	$payload = substr($payload, 0, 17);
 	$payload = array_values(unpack('C*', $payload));
 

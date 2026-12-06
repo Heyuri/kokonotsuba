@@ -112,6 +112,24 @@ class WebServerRulesTest extends TestCase {
 		$this->assertStringContains('Options -Indexes', $htaccess);
 	}
 
+	public function testTheRootHtaccessDeniesDotDirectories(): void {
+		$htaccess = (string)file_get_contents(KOKO_TEST_ROOT.'/.htaccess');
+		$this->assertSame(1, preg_match('/^\s*RedirectMatch 404 "(.+)"$/m', $htaccess, $matches));
+		$regex = '#'.$matches[1].'#';
+
+		$this->assertSame(1, preg_match($regex, '/koko/.git/config'));
+		$this->assertSame(1, preg_match($regex, '/koko/.vscode/sftp.json'));
+		$this->assertSame(1, preg_match($regex, '/.git/HEAD'));
+		$this->assertSame(0, preg_match($regex, '/koko/boards/b/src/1.png'));
+		$this->assertSame(0, preg_match($regex, '/koko/static/js/postWidget.js'));
+	}
+
+	public function testTheInstallerAnswers404OnceInstalled(): void {
+		$installer = (string)file_get_contents(KOKO_TEST_ROOT.'/install.php');
+
+		$this->assertSame(1, preg_match('/isInstalled\(\$appRoot\)\) \{\s*(?:\/\/[^\n]*\s*)?http_response_code\(404\);\s*exit;/', $installer));
+	}
+
 	public function testTheApacheSnippetTurnsOnOverridesForTheInstallDirectory(): void {
 		$snippet = webServerRules::apacheSnippet('/var/www/html/kokonotsuba/');
 

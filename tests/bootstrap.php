@@ -110,5 +110,6 @@ require __DIR__ . '/framework/TestRunner.php';
 require __DIR__ . '/framework/Fuzzer.php';
 require __DIR__ . '/framework/InMemoryConfigRepository.php';
 require __DIR__ . '/framework/InMemoryTextQuoteRepository.php';
+require __DIR__ . '/framework/FilterCompiler.php';
 
 return $root;

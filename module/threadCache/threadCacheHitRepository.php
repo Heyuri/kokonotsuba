@@ -4,6 +4,9 @@ namespace Kokonotsuba\Modules\threadCache;
 
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
+use Kokonotsuba\database\query\conditionGroup;
+use Kokonotsuba\database\query\queryBuilder;
+use Kokonotsuba\database\query\sql;
 
 /**
  * All-time hit and miss counts of the thread fragment cache, per board, thread and variant.
@@ -31,28 +34,44 @@ class threadCacheHitRepository extends baseRepository {
 			return;
 		}
 
+		// existing counters grow by this request's counts
+		$addCounts = [
+			'hits' => sql::op('hits', '+', sql::inserted('hits')),
+			'misses' => sql::op('misses', '+', sql::inserted('misses')),
+			'last_hit_at' => sql::coalesce(sql::inserted('last_hit_at'), 'last_hit_at'),
+		];
+
+		// upsert every row in one statement
+		$this->from()
+			->onDuplicate($addCounts)
+			->insertMany($this->hitRows($rows));
+	}
+
+	/**
+	 * Table rows for one request's counts, stamped with the hit time when there was a hit.
+	 *
+	 * @param list<array{boardUid: int, threadUid: string, variant: string, hits: int, misses: int}> $rows
+	 * @return list<array<string, mixed>> column => value
+	 */
+	private function hitRows(array $rows): array {
+		// PHP's clock, like the other staff-facing ledgers
 		$now = (new \DateTimeImmutable())->format('Y-m-d H:i:s');
-		$values = [];
-		$params = [];
-		foreach ($rows as $i => $row) {
-			$values[] = "(:b{$i}, :t{$i}, :v{$i}, :h{$i}, :m{$i}, :l{$i})";
-			$params[":b{$i}"] = $row['boardUid'];
-			$params[":t{$i}"] = $row['threadUid'];
-			$params[":v{$i}"] = $row['variant'];
-			$params[":h{$i}"] = $row['hits'];
-			$params[":m{$i}"] = $row['misses'];
-			$params[":l{$i}"] = $row['hits'] > 0 ? $now : null;
+
+		$tableRows = [];
+
+		// one table row per counted key
+		foreach ($rows as $row) {
+			$tableRows[] = [
+				'board_uid' => $row['boardUid'],
+				'thread_uid' => $row['threadUid'],
+				'variant' => $row['variant'],
+				'hits' => $row['hits'],
+				'misses' => $row['misses'],
+				'last_hit_at' => $row['hits'] > 0 ? $now : null,
+			];
 		}
 
-		$this->query(
-			"INSERT INTO {$this->table} (board_uid, thread_uid, variant, hits, misses, last_hit_at)
-			 VALUES " . implode(', ', $values) . "
-			 ON DUPLICATE KEY UPDATE
-			     hits = hits + VALUES(hits),
-			     misses = misses + VALUES(misses),
-			     last_hit_at = COALESCE(VALUES(last_hit_at), last_hit_at)",
-			$params
-		);
+		return $tableRows;
 	}
 
 	/**
@@ -61,12 +80,18 @@ class threadCacheHitRepository extends baseRepository {
 	 * @return list<array{board_uid: int, kind: string, hits: int, misses: int, last_hit_at: ?string}>
 	 */
 	public function totalsByBoardAndKind(): array {
-		return $this->queryAll(
-			"SELECT board_uid, SUBSTRING_INDEX(variant, '-', 1) AS kind,
-			        SUM(hits) AS hits, SUM(misses) AS misses, MAX(last_hit_at) AS last_hit_at
-			 FROM {$this->table}
-			 GROUP BY board_uid, kind"
-		);
+		// the variant's prefix names its kind
+		$kind = sql::fn('SUBSTRING_INDEX', 'variant', sql::value('-'), sql::value(1));
+
+		// sum every variant of a kind per board
+		return $this->from()
+			->select('board_uid')
+			->selectAs($kind, 'kind')
+			->selectAs(sql::sum('hits'), 'hits')
+			->selectAs(sql::sum('misses'), 'misses')
+			->selectAs(sql::max('last_hit_at'), 'last_hit_at')
+			->groupBy('board_uid', 'kind')
+			->get();
 	}
 
 	/**
@@ -76,24 +101,38 @@ class threadCacheHitRepository extends baseRepository {
 	 * @return list<array{board_uid: int, thread_uid: string, post_op_number: int, hits: int, misses: int, last_hit_at: ?string}>
 	 */
 	public function mostHitThreads(int $limit, ?int $boardUid = null): array {
-		$params = [];
-		$boardFilter = '';
+		// per-thread sums joined to threads that still exist, most hit first
+		return $this->fromDerived($this->threadTotals($boardUid), 'a')
+			->select('a.board_uid', 'a.thread_uid', 't.post_op_number', 'a.hits', 'a.misses', 'a.last_hit_at')
+			->join($this->threadTable, 't', fn(conditionGroup $on) => $on
+				->whereColumn('t.thread_uid', '=', 'a.thread_uid')
+				->whereColumn('t.boardUID', '=', 'a.board_uid'))
+			->orderBy('a.hits', 'DESC')
+			->orderBy('a.last_hit_at', 'DESC')
+			->limit(max(1, $limit), 0)
+			->get();
+	}
+
+	/**
+	 * Counts summed over every variant of each thread, optionally for one board only.
+	 *
+	 * @param int|null $boardUid Board to keep, null for every board.
+	 * @return queryBuilder
+	 */
+	private function threadTotals(?int $boardUid): queryBuilder {
+		// sums per board and thread
+		$totals = $this->from()
+			->select('board_uid', 'thread_uid')
+			->selectAs(sql::sum('hits'), 'hits')
+			->selectAs(sql::sum('misses'), 'misses')
+			->selectAs(sql::max('last_hit_at'), 'last_hit_at')
+			->groupBy('board_uid', 'thread_uid');
+
+		// narrow to the board
 		if ($boardUid !== null) {
-			$boardFilter = 'WHERE board_uid = :board_uid';
-			$params[':board_uid'] = $boardUid;
+			$totals->where('board_uid', $boardUid);
 		}
 
-		$query = "SELECT a.board_uid, a.thread_uid, t.post_op_number, a.hits, a.misses, a.last_hit_at
-			FROM (
-				SELECT board_uid, thread_uid, SUM(hits) AS hits, SUM(misses) AS misses, MAX(last_hit_at) AS last_hit_at
-				FROM {$this->table}
-				{$boardFilter}
-				GROUP BY board_uid, thread_uid
-			) a
-			INNER JOIN {$this->threadTable} t ON t.thread_uid = a.thread_uid AND t.boardUID = a.board_uid
-			ORDER BY a.hits DESC, a.last_hit_at DESC";
-		$this->paginate($query, $params, max(1, $limit));
-
-		return $this->queryAll($query, $params);
+		return $totals;
 	}
 }

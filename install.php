@@ -37,8 +37,9 @@ $appRoot = __DIR__;
 $selfUrl = (string)($_SERVER['SCRIPT_NAME'] ?? 'install.php');
 $page = new installerPage($selfUrl);
 
+// once installed, the installer is not there for anyone probing it
 if (installer::isInstalled($appRoot)) {
-	$page->alreadyInstalled($appRoot);
+	http_response_code(404);
 	exit;
 }
 

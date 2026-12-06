@@ -5,6 +5,7 @@ namespace Kokonotsuba\Modules\edit;
 use Kokonotsuba\board\board;
 use Kokonotsuba\error\BoardException;
 use Kokonotsuba\file\postFileUploadController;
+use Kokonotsuba\file\uploadPrecheck;
 use Kokonotsuba\module_classes\moduleContext;
 use Kokonotsuba\post\helper\thumbnailCreator;
 use Kokonotsuba\post\Post;
@@ -247,6 +248,11 @@ final class editAttachments {
 
 			if ($status === UPLOAD_ERR_NO_FILE || !$temporaryName) {
 				continue;
+			}
+
+			// size and type first, so nothing parses a file the board would refuse
+			if ($status === UPLOAD_ERR_OK) {
+				(new uploadPrecheck($config))->assertRawUploadAcceptable($temporaryName, $fileName);
 			}
 
 			$fileFromUpload = getUserFileFromRequest($temporaryName, $fileName, $status, $index, $this->moduleContext->request);

@@ -3,6 +3,9 @@
 namespace Kokonotsuba\Modules\anonIp;
 
 use Kokonotsuba\database\ValidatesIdentifiersTrait;
+use Kokonotsuba\database\query\sqlExpr;
+
+require_once __DIR__ . '/anonIpAge.php';
 
 /**
  * One IP-bearing column the anonymizer knows about.
@@ -23,12 +26,10 @@ final class anonIpTarget {
 	 * @param string      $table       Real table name.
 	 * @param string      $ipColumn    Column holding the address.
 	 * @param string      $mode        MODE_HASH or MODE_CLEAR.
-	 * @param string|null $cutoffSql   WHERE fragment selecting rows older than the bound
-	 *                                 :cutoff, or null when the rows cannot be aged and only a
-	 *                                 full run touches them.
-	 * @param string      $guardSql    Extra WHERE fragment restricting which rows may be
+	 * @param anonIpAge|null $age     How rows older than a cutoff are selected, or null when
+	 *                                 the rows cannot be aged and only a full run touches them.
+	 * @param sqlExpr|null   $guard   Condition built with sql:: restricting which rows may be
 	 *                                 touched at all, ANDed into both run modes.
-	 * @param array       $guardParams Bound parameters for $guardSql.
 	 * @param string|null $clearTo     Value a MODE_CLEAR target writes, and the one it treats as
 	 *                                 already done. Ignored by MODE_HASH.
 	 */
@@ -37,9 +38,8 @@ final class anonIpTarget {
 		public readonly string $table,
 		public readonly string $ipColumn,
 		public readonly string $mode = self::MODE_HASH,
-		public readonly ?string $cutoffSql = null,
-		public readonly string $guardSql = '',
-		public readonly array $guardParams = [],
+		public readonly ?anonIpAge $age = null,
+		public readonly ?sqlExpr $guard = null,
 		public readonly ?string $clearTo = '',
 	) {
 		self::validateTableName($table);
@@ -53,8 +53,12 @@ final class anonIpTarget {
 		}
 	}
 
-	/** Whether a cutoff run can select rows from this table by age. */
+	/**
+	 * Whether a cutoff run can select rows from this table by age.
+	 *
+	 * @return bool
+	 */
 	public function canBeAged(): bool {
-		return $this->cutoffSql !== null;
+		return $this->age !== null;
 	}
 }

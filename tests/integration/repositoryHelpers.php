@@ -3,9 +3,9 @@
 /**
  * Integration tests for the shared repository layer, against a real MariaDB.
  *
- * baseRepository is where every repository's SQL is actually built, so its helpers are only
- * meaningfully testable against an engine: what a placeholder list means to the parser, what a
- * guarded UPDATE reports as affected, what shape a single-column SELECT comes back in.
+ * baseRepository's helpers and builder are only meaningfully testable against an engine: what
+ * an IN list means to the parser, what a guarded UPDATE reports as affected, what shape a
+ * single-column SELECT comes back in.
  *
  * Each read helper is checked against the same result fetched with hand-written SQL, so a
  * refactor that changes the shape of what a repository returns fails here rather than in a
@@ -31,7 +31,7 @@ require_once $root . '/autoload.php';
 require_once $root . '/code/Kokonotsuba/constants.php';
 
 // The libraries are namespaced *functions*, not autoloaded classes; the repositories under test
-// call into lib_query's deletion-condition builders and lib_database's placeholder helper.
+// call into lib_query's row helpers and lib_database.
 require_once $root . '/code/Kokonotsuba/libraries/lib_database.php';
 require_once $root . '/code/Kokonotsuba/libraries/lib_query.php';
 
@@ -214,28 +214,79 @@ $repeatedB = $postUid;
 // Repositories
 // ---------------------------------------------------------------------------
 
-/** Exposes baseRepository's protected helpers so they can be exercised directly. */
+/** Exposes baseRepository's protected helpers and builder so they can be exercised directly. */
 final class helperProbe extends baseRepository {
-	public function flatColumn(string $sql, array $params = [], int $column = 0): array {
-		return $this->queryFlatColumn($sql, $params, $column);
+	/**
+	 * One column of the rows matching column = value, in uid order.
+	 *
+	 * @param string $select Column to return.
+	 * @param string $where Column to match.
+	 * @param mixed $value Value.
+	 * @return array Flat list.
+	 */
+	public function flatColumn(string $select, string $where, mixed $value): array {
+		return $this->from()->select($select)->where($where, $value)->orderBy('post_uid')->pluck();
 	}
 
-	public function affected(string $sql, array $params = []): int {
-		return $this->queryAffected($sql, $params);
+	/**
+	 * Insert several rows into a table.
+	 *
+	 * @param string $table Table.
+	 * @param array<int, array<string, mixed>> $rows Rows.
+	 * @return int Rows written.
+	 */
+	public function insertRows(string $table, array $rows): int {
+		return $this->from($table)->insertMany($rows);
 	}
 
-	public function inClause(array $values): string {
-		return $this->buildInClause($values);
+	/**
+	 * Sticky the listed threads that are not sticky yet.
+	 *
+	 * @param string $table Thread table.
+	 * @param string[] $uids Thread uids.
+	 * @return int Rows changed.
+	 */
+	public function stickyUnstuck(string $table, array $uids): int {
+		return $this->from($table)->whereIn('thread_uid', $uids)->where('is_sticky', 0)->update(['is_sticky' => 1]);
 	}
 
+	/**
+	 * Thread uids of a table that are in a list.
+	 *
+	 * @param string $table Thread table.
+	 * @param string[] $uids Thread uids.
+	 * @return array Flat list.
+	 */
+	public function threadUidsIn(string $table, array $uids): array {
+		return $this->from($table)->select('thread_uid')->whereIn('thread_uid', $uids)->pluck();
+	}
+
+	/**
+	 * @param string $direction Raw direction.
+	 * @param string $default Fallback.
+	 * @return string ASC or DESC.
+	 */
 	public function direction(string $direction, string $default = 'DESC'): string {
 		return self::sortDirection($direction, $default);
 	}
 
+	/**
+	 * @param string $select Column to return.
+	 * @param string $where Column to match.
+	 * @param mixed $value Value.
+	 * @return array Flat list.
+	 */
 	public function flatPluckAll(string $select, string $where, mixed $value): array {
 		return $this->pluckAll($select, $where, $value);
 	}
 
+	/**
+	 * @param string $select Column to return.
+	 * @param string $where Column to match.
+	 * @param array $values Values.
+	 * @param bool $distinct Deduplicate.
+	 * @return array Flat list.
+	 */
 	public function flatPluckWhereIn(string $select, string $where, array $values, bool $distinct = false): array {
 		return $this->pluckWhereIn($select, $where, $values, $distinct);
 	}
@@ -313,55 +364,40 @@ $raw = static function (string $sql, array $params = []) use ($pdo): array {
 
 echo "\nbaseRepository helpers\n";
 
-testCase('queryFlatColumn returns one flat list, not a list of rows', function () use ($probe, $tableNames, $raw) {
-	$sql = "SELECT post_uid FROM `{$tableNames['POST_TABLE']}` WHERE thread_uid = 't-alpha' ORDER BY post_uid";
+testCase('a builder pluck returns one flat list, not a list of rows', function () use ($probe, $tableNames, $raw) {
+	$actual = $probe->flatColumn('post_uid', 'thread_uid', 't-alpha');
+	$expected = $raw("SELECT post_uid FROM `{$tableNames['POST_TABLE']}` WHERE thread_uid = 't-alpha' ORDER BY post_uid");
 
-	$actual = $probe->flatColumn($sql);
-
-	assertSameValue(array_map('intval', $raw($sql)), $actual, 'the column did not come back flat');
+	assertSameValue(array_map('intval', $expected), $actual, 'the column did not come back flat');
 	assertTrueValue(array_is_list($actual), 'the result was not a list');
 });
 
-testCase('queryFlatColumn returns an empty array when nothing matches', function () use ($probe, $tableNames) {
-	$flat = $probe->flatColumn("SELECT post_uid FROM `{$tableNames['POST_TABLE']}` WHERE thread_uid = 'nope'");
-
-	assertSameValue([], $flat, 'an empty result set did not come back as an empty array');
+testCase('a builder pluck returns an empty array when nothing matches', function () use ($probe) {
+	assertSameValue([], $probe->flatColumn('post_uid', 'thread_uid', 'nope'), 'an empty result set did not come back as an empty array');
 });
 
-testCase('queryFlatColumn can take a column other than the first', function () use ($probe, $tableNames) {
-	$flat = $probe->flatColumn(
-		"SELECT post_uid, no FROM `{$tableNames['POST_TABLE']}` WHERE thread_uid = 't-alpha' AND is_op = 1",
-		[],
-		1
-	);
-
-	assertSameValue([100], $flat, 'the second column was not returned');
-});
-
-testCase('queryAffected counts the rows a multi-row insert wrote', function () use ($probe, $tableNames, $pdo) {
+testCase('insertMany counts the rows a multi-row insert wrote', function () use ($probe, $tableNames, $pdo) {
 	$table = $tableNames['QUOTE_LINK_TABLE'];
 	$pdo->exec("DELETE FROM `{$table}`");
 
-	$written = $probe->affected(
-		"INSERT INTO `{$table}` (board_uid, host_post_uid, target_post_uid) VALUES (?, ?, ?), (?, ?, ?), (?, ?, ?)",
-		[1, 2, 1, 1, 3, 1, 1, 5, 4]
-	);
+	$written = $probe->insertRows($table, [
+		['board_uid' => 1, 'host_post_uid' => 2, 'target_post_uid' => 1],
+		['board_uid' => 1, 'host_post_uid' => 3, 'target_post_uid' => 1],
+		['board_uid' => 1, 'host_post_uid' => 5, 'target_post_uid' => 4],
+	]);
 
 	assertSameValue(3, $written, 'the insert reported the wrong row count');
 	$pdo->exec("DELETE FROM `{$table}`");
 });
 
-testCase('queryAffected counts only the rows an update actually changed', function () use ($probe, $tableNames, $pdo) {
+testCase('update counts only the rows a guarded update actually changed', function () use ($probe, $tableNames, $pdo) {
 	$table = $tableNames['THREAD_TABLE'];
 	$pdo->exec("UPDATE `{$table}` SET is_sticky = 0");
 
 	// two of the three match the guard, so a caller cannot just count the ids it passed
 	$pdo->exec("UPDATE `{$table}` SET is_sticky = 1 WHERE thread_uid = 't-alpha'");
 
-	$changed = $probe->affected(
-		"UPDATE `{$table}` SET is_sticky = 1 WHERE thread_uid IN (?, ?, ?) AND is_sticky = 0",
-		['t-alpha', 't-beta', 't-gamma']
-	);
+	$changed = $probe->stickyUnstuck($table, ['t-alpha', 't-beta', 't-gamma']);
 
 	assertSameValue(2, $changed, 'the guarded update reported the wrong row count');
 
@@ -369,29 +405,20 @@ testCase('queryAffected counts only the rows an update actually changed', functi
 	$pdo->exec("UPDATE `{$table}` SET is_sticky = 1 WHERE thread_uid = 't-beta'");
 });
 
-testCase('buildInClause brings its own parentheses', function () use ($probe) {
-	assertSameValue('(?)', $probe->inClause([1]), 'a single value was not wrapped');
-	assertSameValue('(?, ?, ?)', $probe->inClause([1, 2, 3]), 'a list was not wrapped');
-	assertSameValue('(NULL)', $probe->inClause([]), 'an empty list did not degrade to (NULL)');
-});
+testCase('a builder IN list of any length parses and matches', function () use ($probe, $tableNames) {
+	$lists = [['t-alpha'], ['t-alpha', 't-beta'], ['t-alpha', 't-beta', 't-gamma']];
 
-testCase('an in-clause of any length parses and matches', function () use ($probe, $tableNames) {
-	$table = $tableNames['THREAD_TABLE'];
-
-	foreach ([['t-alpha'], ['t-alpha', 't-beta'], ['t-alpha', 't-beta', 't-gamma']] as $uids) {
-		$clause = $probe->inClause($uids);
-		$found = $probe->flatColumn("SELECT thread_uid FROM `{$table}` WHERE thread_uid IN {$clause}", $uids);
+	// each list finds exactly its own values
+	foreach ($lists as $uids) {
+		$found = $probe->threadUidsIn($tableNames['THREAD_TABLE'], $uids);
 
 		sort($found);
 		assertSameValue($uids, $found, 'an IN list of ' . count($uids) . ' did not match its own values');
 	}
 });
 
-testCase('an empty in-clause matches nothing rather than erroring', function () use ($probe, $tableNames) {
-	$clause = $probe->inClause([]);
-	$found = $probe->flatColumn("SELECT thread_uid FROM `{$tableNames['THREAD_TABLE']}` WHERE thread_uid IN {$clause}");
-
-	assertSameValue([], $found, 'an empty IN list did not match nothing');
+testCase('an empty builder IN list matches nothing rather than erroring', function () use ($probe, $tableNames) {
+	assertSameValue([], $probe->threadUidsIn($tableNames['THREAD_TABLE'], []), 'an empty IN list did not match nothing');
 });
 
 testCase('sortDirection folds anything unrecognised to the default', function () use ($probe) {

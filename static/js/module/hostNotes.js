@@ -1,4 +1,22 @@
 (function() {
+	/**
+	 * Replace an element's content with text, one line per newline, joined by <br> elements.
+	 * @param {Element} el
+	 * @param {string} text
+	 * @returns {void}
+	 */
+	function setMultilineText(el, text) {
+		// Clear the old content
+		el.textContent = '';
+
+		// Append each line as a text node, a <br> between lines
+		const lines = String(text).split('\n');
+		lines.forEach(function(line, i) {
+			if (i > 0) el.appendChild(document.createElement('br'));
+			el.appendChild(document.createTextNode(line));
+		});
+	}
+
 	/** Set a form field's value, if the form has one by that name. */
 	function setField(form, name, value) {
 		const field = form.elements[name];
@@ -71,7 +89,7 @@
 		if (data.note_id) noteEl.dataset.hostNoteId = data.note_id;
 
 		const text = noteEl.querySelector('.hostNoteText');
-		if (text) text.innerHTML = (data.note || '').replace(/\n/g, '<br>');
+		if (text) setMultilineText(text, data.note || '');
 
 		const addedBy = noteEl.querySelector('.hostNoteAddedBy');
 		if (addedBy) {
@@ -162,7 +180,7 @@
 
 				if (data && typeof data.note === 'string') {
 					const text = noteEl.querySelector('.hostNoteText');
-					if (text) text.innerHTML = data.note.replace(/\n/g, '<br>');
+					if (text) setMultilineText(text, data.note);
 				}
 				showMessage('Host note edited.', true);
 			},

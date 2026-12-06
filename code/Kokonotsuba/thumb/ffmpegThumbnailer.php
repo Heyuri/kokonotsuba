@@ -2,6 +2,9 @@
 
 namespace Kokonotsuba\thumb;
 
+use function Puchiko\commandTimeoutPrefix;
+use function Puchiko\ffmpegImageInputGuard;
+
 /**
  * Thumbnails through the ffmpeg binary.
  *
@@ -15,6 +18,9 @@ final class ffmpegThumbnailer implements thumbnailerInterface {
 	/** mjpeg's quality scale runs the other way to ours: 2 is best, 31 is worst. */
 	private const MJPEG_BEST = 2;
 	private const MJPEG_WORST = 31;
+
+	/** Seconds one thumbnail may take before the process is killed. */
+	private const TIMEOUT_SECONDS = 20;
 
 	public function getMethodName(): string {
 		return 'ffmpeg';
@@ -50,8 +56,10 @@ final class ffmpegThumbnailer implements thumbnailerInterface {
 			return false;
 		}
 
-		$command = self::BINARY
-			. ' -y -v error -nostdin'
+		// bounded in time and to one thread: the child's CPU is not the request's
+		$command = commandTimeoutPrefix(self::TIMEOUT_SECONDS) . self::BINARY
+			. ' -y -v error -nostdin -threads 1'
+			. ' ' . ffmpegImageInputGuard()
 			. ' -i ' . escapeshellarg($sourceFile)
 			. ' -filter_complex ' . escapeshellarg($this->buildFilter($options, imageProbe::orientation($sourceFile)))
 			. ' -map ' . escapeshellarg('[out]')

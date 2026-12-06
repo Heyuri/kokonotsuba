@@ -32,19 +32,21 @@ class adminLoginController {
 
 		$ip = (string)$this->request->userIp();
 
+		// the account the database collation resolves the name to, so its spellings share a counter
+		$account = $this->accountRepository->getAccountByUsername($username);
+		$accountId = $account ? (int)$account->getId() : null;
+
 		// brute force protection: the ledger, not the session, decides whether this may proceed
-		$lockoutSeconds = $this->loginAttemptService->getLockoutSeconds($username, $ip);
+		$lockoutSeconds = $this->loginAttemptService->getLockoutSeconds($username, $ip, $accountId);
 
 		if($lockoutSeconds > 0) {
 			$this->softErrorHandler->errorAndExit(_T('login_throttled', $lockoutSeconds), 429);
 			return;
 		}
 
-		$account = $this->accountRepository->getAccountByUsername($username);
-		
 		if($account && $this->authenticationHandler->verifyPasswordHash($password, $account)) {
 			// the earlier failures stop counting toward a lockout, but stay on record to warn about
-			$this->loginAttemptService->recordSuccess($username, $ip);
+			$this->loginAttemptService->recordSuccess($username, (int)$account->getId());
 
 			// Set session
 			$this->loginSessionHandler->login($account);
@@ -55,8 +57,6 @@ class adminLoginController {
 			// update last login time
 			$this->accountRepository->updateLastLoginByID($account->getId());
 		} else {
-			$accountId = $account ? (int)$account->getId() : null;
-
 			$this->loginAttemptService->recordFailure(
 				$username,
 				$accountId,

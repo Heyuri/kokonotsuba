@@ -75,9 +75,9 @@ class moduleMain extends abstractModuleMain {
 
 		$request = $this->moduleContext->request;
 
-		$this->modulePageUrl = $request->absoluteUrl($this->getModulePageURL([], false, false));
+		$this->modulePageUrl = $request->rootRelativeUrl($this->getModulePageURL([], false, false));
 		$this->serveImageUrl = $this->presetPageUrl('bannerServeImage');
-		$this->staticUrl = $request->absoluteUrl($this->getConfig('STATIC_URL'));
+		$this->staticUrl = $request->rootRelativeUrl($this->getConfig('STATIC_URL'));
 
 		if ($this->showBoardBanner) {
 			$this->registerScript('banners.js');
@@ -96,11 +96,12 @@ class moduleMain extends abstractModuleMain {
 	}
 
 	/**
-	 * A module endpoint URL, resolved to a real URL.
+	 * A module endpoint URL, resolved from the site root.
 	 *
 	 * WEBSITE_URL may be relative, in which case every URL built on it resolves against whatever
 	 * document happens to hold it. These are used as an iframe source, as the image source inside
 	 * that frame, and as redirect targets, so none of them can rely on the board page's directory.
+	 * No host is added: the markup is cached, and the Host header is the client's to choose.
 	 */
 	private function presetPageUrl(string $pageName, string $presetKey = ''): string {
 		$params = ['pageName' => $pageName];
@@ -108,7 +109,7 @@ class moduleMain extends abstractModuleMain {
 			$params['preset'] = $presetKey;
 		}
 
-		return $this->moduleContext->request->absoluteUrl($this->getModulePageURL($params, false, false));
+		return $this->moduleContext->request->rootRelativeUrl($this->getModulePageURL($params, false, false));
 	}
 
 	/** Whether a preset has anything to draw. Asked at most once per preset per request. */
@@ -184,16 +185,8 @@ class moduleMain extends abstractModuleMain {
 			throw new BoardException(_T('banner_no_file'));
 		}
 
-		$link = null;
-		if ($preset->usesLink) {
-			$link = trim($this->moduleContext->request->getParameter('banner_link', 'POST', '') ?? '');
-			if ($link !== '' && !filter_var($link, FILTER_VALIDATE_URL)) {
-				throw new BoardException(_T('banner_invalid_link'));
-			}
-			if ($link === '') {
-				$link = null;
-			}
-		}
+		// the destination link, http(s) only
+		$link = readSubmittedBannerLink($this->moduleContext->request, $preset);
 
 		$this->bannerService->submitBanner($preset, $file, $link, $this->moduleContext->request->getRemoteAddr());
 	}
@@ -226,7 +219,7 @@ class moduleMain extends abstractModuleMain {
 		}
 
 		$bannerImageUrl = $this->serveImageUrl . '&file=' . urlencode($banner->banner_file_name);
-		$bannerLink = $banner->link ? sanitizeStr($banner->link) : '#';
+		$bannerLink = bannerLinkHref($banner->link);
 
 		echo '<!DOCTYPE html>
 		<html lang="en" style="overflow:hidden;">
@@ -236,7 +229,7 @@ class moduleMain extends abstractModuleMain {
 				<title>Banner</title>
 			</head>
 			<body style="margin: 0;">
-				<a href="' . $bannerLink . '" target="_blank"><img style="max-width: 100%;" src="' . sanitizeStr($bannerImageUrl) . '"></a>
+				<a href="' . $bannerLink . '" target="_blank" rel="noopener noreferrer"><img style="max-width: 100%;" src="' . sanitizeStr($bannerImageUrl) . '"></a>
 			</body>
 		</html>';
 	}

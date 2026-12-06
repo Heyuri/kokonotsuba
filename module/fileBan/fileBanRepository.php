@@ -32,23 +32,31 @@ class fileBanRepository extends baseRepository {
 	}
 
 	public function getEntries(int $limit, int $offset, ?int $entryId = null): array {
-		$where = $entryId === null ? '' : 'WHERE fb.id = :id';
-		$query = "
-			SELECT fb.*, a.username AS added_by_username
-			FROM {$this->table} fb
-			LEFT JOIN {$this->accountTable} a ON a.id = fb.added_by
-			{$where}
-			ORDER BY fb.id DESC
-		";
+		// ban rows with the adder's name, newest first
+		$query = $this->from($this->table, 'fb')
+			->select('fb.*')
+			->selectAs('a.username', 'added_by_username')
+			->leftJoin($this->accountTable, 'a', 'a.id', '=', 'fb.added_by')
+			->orderBy('fb.id', 'DESC')
+			->limit($limit, $offset);
 
-		$params = $entryId === null ? [] : [':id' => $entryId];
-		$this->paginate($query, $params, $limit, $offset);
+		// narrow to one entry when asked
+		if ($entryId !== null) {
+			$query->where('fb.id', $entryId);
+		}
 
-		return $this->queryAll($query, $params);
+		return $query->get();
 	}
 
 	public function getTotalEntries(?int $entryId = null): int {
-		return $entryId === null ? $this->count() : $this->count('id = :id', [':id' => $entryId]);
+		$query = $this->from();
+
+		// one entry when an id is given
+		if ($entryId !== null) {
+			$query->where('id', $entryId);
+		}
+
+		return $query->count();
 	}
 
 	public function deleteEntries(array $entryIDs): void {

@@ -82,4 +82,24 @@ final class TripcodeRendererTest extends TestCase {
 		$out = $r->renderTripcode('Bob', 'aBcDeF', '', '');
 		$this->assertStringNotContains('capcodeSection', $out);
 	}
+
+	public function testSecureUserCapcodeMatchesSecureTripcode(): void {
+		$userCapcodes = [
+			['tripcode' => 'SeCuRe1234', 'is_secure' => 1, 'color_hex' => '#00f', 'cap_text' => 'Mod'],
+		];
+		$r = new tripcodeRenderer($userCapcodes, []);
+		$out = $r->renderTripcode('Bob', '', 'SeCuRe1234', '');
+
+		$this->assertStringContains('## Mod', $out);
+	}
+
+	public function testSecureCapcodeIsNotEarnedByEqualRegularTripcode(): void {
+		$userCapcodes = [
+			['tripcode' => 'SeCuRe1234', 'is_secure' => 1, 'color_hex' => '#00f', 'cap_text' => 'Mod'],
+		];
+		$r = new tripcodeRenderer($userCapcodes, []);
+		$out = $r->renderTripcode('Bob', 'SeCuRe1234', '', '');
+
+		$this->assertStringNotContains('## Mod', $out);
+	}
 }

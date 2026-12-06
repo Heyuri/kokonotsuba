@@ -55,13 +55,12 @@ class stickyRepository extends baseRepository {
 			return [];
 		}
 
-		$threadUids = array_values($threadUids);
-		$inClause = $this->buildInClause($threadUids);
-
-		return $this->queryFlatColumn(
-			"SELECT thread_uid FROM {$this->table} WHERE thread_uid IN $inClause AND is_sticky = 1",
-			$threadUids
-		);
+		// the listed threads that are stickied
+		return $this->from()
+			->select('thread_uid')
+			->whereIn('thread_uid', $threadUids)
+			->where('is_sticky', 1)
+			->pluck();
 	}
 
 	public function toggleSticky(string $thread_uid): bool {

@@ -7,13 +7,13 @@ include_once __DIR__ . '/lockDownLibrary.php';
 use Kokonotsuba\error\BoardException;
 use Kokonotsuba\ip\ipAnonymizer;
 use Kokonotsuba\module_classes\abstractModuleMain;
-use Kokonotsuba\module_classes\traits\listeners\RegistBeginListenerTrait;
+use Kokonotsuba\module_classes\traits\listeners\RegistGateListenerTrait;
 
 use function Kokonotsuba\libraries\_T;
 
 /** While a board is locked down, only browsers or addresses that posted there before it began may post. */
 class moduleMain extends abstractModuleMain {
-	use RegistBeginListenerTrait;
+	use RegistGateListenerTrait;
 
 	public function getName(): string {
 		return 'lockDown : Board lock-down';
@@ -24,10 +24,10 @@ class moduleMain extends abstractModuleMain {
 	}
 
 	public function initialize(): void {
-		$this->listenRegistBegin('onRegistBegin');
+		$this->listenRegistGate('onRegistGate');
 	}
 
-	public function onRegistBegin(array &$registInfo): void {
+	public function onRegistGate(array &$registInfo): void {
 		if ($registInfo['roleLevel']->isStaff()) {
 			return;
 		}

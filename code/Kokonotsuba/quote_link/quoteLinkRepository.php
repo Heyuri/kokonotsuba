@@ -4,9 +4,10 @@ namespace Kokonotsuba\quote_link;
 
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
-
-use function Kokonotsuba\libraries\pdoPlaceholdersForIn;
-use function Kokonotsuba\libraries\objectivePositionSubquery;
+use Kokonotsuba\database\query\conditionGroup;
+use Kokonotsuba\database\query\postVisibility;
+use Kokonotsuba\database\query\queryBuilder;
+use Kokonotsuba\database\query\sql;
 
 /** Repository for quote-link records that track post-to-post reply references. */
 class quoteLinkRepository extends baseRepository {
@@ -63,42 +64,51 @@ class quoteLinkRepository extends baseRepository {
 		return $indexedQuoteLinks;
 	}
 
-	private function getQuoteLinkQuery(bool $deletedInPositions = false): string {
-		// Objective position of the quoted (target) post within its thread — this is what
+	/**
+	 * Quote links aliased q with their target post, its thread and both sides' open deletion rows.
+	 *
+	 * @param bool $deletedInPositions Count deleted posts in target positions.
+	 * @return queryBuilder
+	 */
+	private function getQuoteLinkQuery(bool $deletedInPositions = false): queryBuilder {
+		$query = $this->from(null, 'q');
+
+		// Objective position of the quoted (target) post within its thread: this is what
 		// the quote-link URL's page number is derived from. Using the stored post_position
 		// column here would point links at the wrong page once replies have been deleted.
-		$targetObjectivePosition = objectivePositionSubquery($this->postTable, $this->deletedPostsTable, 'tp', $deletedInPositions);
+		$targetObjectivePosition = postVisibility::objectivePosition($query, $this->postTable, $this->deletedPostsTable, 'tp', $deletedInPositions);
 
-		$query = "
-			SELECT
-				q.quotelink_id,
-				q.board_uid,
-				q.target_post_uid,
-				q.host_post_uid,
+		$query->select('q.quotelink_id', 'q.board_uid', 'q.target_post_uid', 'q.host_post_uid')
+			->selectAs('tp.no', 'target_no')
+			->selectAs('tt.post_op_number', 'target_post_op_number')
+			->selectAs('tp.boardUID', 'target_board_uid')
+			->selectAs($targetObjectivePosition, 'target_post_position')
+			->selectAs('hdp.open_flag', 'host_open_flag')
+			->selectAs('tdp.open_flag', 'target_open_flag')
+			->selectAs('hdp.file_only', 'host_file_only')
+			->selectAs('tdp.file_only', 'target_file_only')
+			->join($this->postTable, 'tp', 'q.target_post_uid', '=', 'tp.post_uid')
+			->join($this->threadTable, 'tt', 'tp.thread_uid', '=', 'tt.thread_uid');
 
-				tp.no AS target_no,
-				tt.post_op_number AS target_post_op_number,
-
-				tp.boardUID AS target_board_uid,
-				{$targetObjectivePosition} AS target_post_position,
-
-				hdp.open_flag AS host_open_flag,
-				tdp.open_flag AS target_open_flag,
-				hdp.file_only AS host_file_only,
-				tdp.file_only AS target_file_only
-
-			FROM {$this->table} q
-			JOIN {$this->postTable} tp ON q.target_post_uid = tp.post_uid
-			JOIN {$this->threadTable} tt ON tp.thread_uid = tt.thread_uid
-
-			-- No join onto the host post or its thread: prepareResults() keeps only
-			-- host_post_uid, which the quote-link row already carries. The deletion state below
-			-- hangs off q.host_post_uid directly.
-			LEFT JOIN {$this->deletedPostsTable} hdp ON q.host_post_uid = hdp.post_uid AND hdp.open_flag = 1
-			LEFT JOIN {$this->deletedPostsTable} tdp ON q.target_post_uid = tdp.post_uid AND tdp.open_flag = 1
-		";
+		// No join onto the host post or its thread: prepareResults() keeps only
+		// host_post_uid, which the quote-link row already carries. The deletion state below
+		// hangs off q.host_post_uid directly.
+		$this->joinOpenDeletionRows($query, 'hdp', 'q.host_post_uid');
+		$this->joinOpenDeletionRows($query, 'tdp', 'q.target_post_uid');
 
 		return $query;
+	}
+
+	/**
+	 * LEFT JOIN every open deletion row (post or file level) of one side of the link.
+	 *
+	 * @param queryBuilder $query Quote link query.
+	 * @param string $alias Alias of the joined deletion rows.
+	 * @param string $postUidColumn Column holding that side's post uid.
+	 * @return void
+	 */
+	private function joinOpenDeletionRows(queryBuilder $query, string $alias, string $postUidColumn): void {
+		$query->leftJoin($this->deletedPostsTable, $alias, fn(conditionGroup $on) => $on->whereColumn($postUidColumn, '=', "{$alias}.post_uid")->where("{$alias}.open_flag", 1));
 	}
 
 	/**
@@ -118,30 +128,34 @@ class quoteLinkRepository extends baseRepository {
 			return [];
 		}
 
-		$inClause = pdoPlaceholdersForIn($postUids);
-
-		// get the query
-		$query = $this->getQuoteLinkQuery($deletedInPositions);
-
 		// Host side only. This used to also match "OR q.target_post_uid IN (...)", which on a board
 		// whose rendered posts are popular quote targets pulled back every post that had ever
 		// quoted them - thousands of rows, each costing a correlated position subquery and an
 		// array in prepareResults(), all of them filed under a host uid nobody looks up.
-		$query .= "WHERE q.host_post_uid IN $inClause";
+		$query = $this->getQuoteLinkQuery($deletedInPositions)->whereIn('q.host_post_uid', array_values($postUids));
 
 		// if we want to exclude quote links from deleted posts
 		if(!$includeDeletedPostQuotelinks) {
-			$query .= " AND (
-				COALESCE(hdp.open_flag, tdp.open_flag) IS NULL
-				OR (
-					COALESCE(hdp.file_only, 0) = 1
-					OR COALESCE(tdp.file_only, 0) = 1
-				)
-			)";
+			$query->whereGroup(fn(conditionGroup $group) => $this->neitherSideDeleted($group));
 		}
 
-		$rows = $this->queryAll($query, array_values($postUids));
-		return $this->prepareResults($rows);
+		return $this->prepareResults($query->get());
+	}
+
+	/**
+	 * Neither side has an open deletion row, or one of them is only a file deletion.
+	 *
+	 * @param conditionGroup $group Group to fill.
+	 * @return void
+	 */
+	private function neitherSideDeleted(conditionGroup $group): void {
+		// COALESCE(hdp.open_flag, tdp.open_flag) IS NULL
+		$group->whereNull(sql::coalesce('hdp.open_flag', 'tdp.open_flag'));
+
+		// OR (COALESCE(hdp.file_only, 0) = 1 OR COALESCE(tdp.file_only, 0) = 1)
+		$group->orWhereGroup(fn(conditionGroup $fileOnly) => $fileOnly
+			->where(sql::coalesce('hdp.file_only', sql::value(0)), 1)
+			->orWhere(sql::coalesce('tdp.file_only', sql::value(0)), 1));
 	}
 
 	/**
@@ -151,9 +165,7 @@ class quoteLinkRepository extends baseRepository {
 	 * @return array Quote-link results indexed by host_post_uid.
 	 */
 	public function getQuoteLinksByBoardUid(int $boardUid): array {
-		$query = $this->getQuoteLinkQuery();
-		$query .= "WHERE q.board_uid = :board_uid";
-		$rows = $this->queryAll($query, [':board_uid' => $boardUid]);
+		$rows = $this->getQuoteLinkQuery()->where('q.board_uid', $boardUid)->get();
 		return $this->prepareResults($rows);
 	}
 
@@ -169,34 +181,55 @@ class quoteLinkRepository extends baseRepository {
 			return 0;
 		}
 
-		$placeholders = [];
-		$params = [];
+		// keep only well-formed links
+		$rows = $this->quoteLinkRows($quoteLinks);
+
+		// insertMany() writes nothing for an empty list and returns the affected rows
+		return $this->from()->insertMany($rows);
+	}
+
+	/**
+	 * Turn link data into insert rows, skipping any with a missing or non-numeric uid.
+	 *
+	 * @param array $quoteLinks Array of link data arrays.
+	 * @return array<int, array{board_uid: int, host_post_uid: int, target_post_uid: int}>
+	 */
+	private function quoteLinkRows(array $quoteLinks): array {
+		$rows = [];
 
 		foreach ($quoteLinks as $link) {
-			if (
-				!isset($link['host_post_uid'], $link['target_post_uid'], $link['board_uid']) ||
-				!is_numeric($link['host_post_uid']) ||
-				!is_numeric($link['target_post_uid']) ||
-				!is_numeric($link['board_uid'])
-			) {
+			// skip malformed entries
+			if (!$this->isValidQuoteLink($link)) {
 				continue;
 			}
 
-			$placeholders[] = "(?, ?, ?)";
-			$params[] = (int) $link['board_uid'];
-			$params[] = (int) $link['host_post_uid'];
-			$params[] = (int) $link['target_post_uid'];
+			// one row per link
+			$rows[] = [
+				'board_uid' => (int) $link['board_uid'],
+				'host_post_uid' => (int) $link['host_post_uid'],
+				'target_post_uid' => (int) $link['target_post_uid'],
+			];
 		}
 
-		if (empty($placeholders)) {
-			return 0;
+		return $rows;
+	}
+
+	/**
+	 * Whether a link entry has all three uids and each is numeric.
+	 *
+	 * @param mixed $link Link data.
+	 * @return bool
+	 */
+	private function isValidQuoteLink(mixed $link): bool {
+		// all three keys present
+		if (!isset($link['host_post_uid'], $link['target_post_uid'], $link['board_uid'])) {
+			return false;
 		}
 
-		$query = "INSERT INTO {$this->table} (board_uid, host_post_uid, target_post_uid) VALUES " . implode(', ', $placeholders);
-
-		// query() only reports success, so this used to return a coerced `true` - callers
-		// logging "inserted N links" were told 1 no matter how many rows went in.
-		return $this->queryAffected($query, $params);
+		// and numeric
+		return is_numeric($link['host_post_uid'])
+			&& is_numeric($link['target_post_uid'])
+			&& is_numeric($link['board_uid']);
 	}
 
 	/**

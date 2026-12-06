@@ -5,9 +5,10 @@ namespace Kokonotsuba\Modules\catalog;
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
 use Kokonotsuba\database\OrderFieldWhitelistTrait;
-
-use function Kokonotsuba\libraries\openDeletionExistsCondition;
-use function Kokonotsuba\libraries\excludeDeletedThreadsCondition;
+use Kokonotsuba\database\query\conditionGroup;
+use Kokonotsuba\database\query\postVisibility;
+use Kokonotsuba\database\query\queryBuilder;
+use Kokonotsuba\database\query\sql;
 
 /**
  * Lightweight repository for catalog-specific queries.
@@ -19,6 +20,19 @@ class catalogRepository extends baseRepository {
 	use OrderFieldWhitelistTrait;
 
 	private array $allowedOrderFields;
+
+	/** Thumbnail column => output alias. */
+	private const FILE_COLUMNS = [
+		'id' => 'file_id',
+		'stored_filename' => 'file_stored_name',
+		'file_ext' => 'file_extension',
+		'file_width' => 'file_width',
+		'file_height' => 'file_height',
+		'thumb_file_width' => 'file_thumb_width',
+		'thumb_file_height' => 'file_thumb_height',
+		'mime_type' => 'file_mime_type',
+		'is_hidden' => 'file_is_hidden',
+	];
 
 	public function __construct(
 		databaseConnection $databaseConnection,
@@ -58,71 +72,81 @@ class catalogRepository extends baseRepository {
 
 		$direction = self::sortDirection($direction);
 
-		$excludeDeleted = excludeDeletedThreadsCondition($this->deletedPostsTable);
-		$replyVisible = ' AND NOT ' . openDeletionExistsCondition($this->deletedPostsTable, 'cp.post_uid');
-
 		// Fetch thread metadata + OP post data + first attachment in a single query.
 		// Uses a lateral-style subquery to grab only the first file per OP post.
-		$query = "
-			SELECT
-				t.thread_uid,
-				t.post_op_number,
-				t.is_sticky,
-				t.last_bump_time,
-				t.thread_created_time,
+		$query = $this->from(null, 't')
+			->select('t.thread_uid', 't.post_op_number', 't.is_sticky', 't.last_bump_time', 't.thread_created_time')
+			->selectAs('op.sub', 'op_subject')
+			->selectAs('op.com', 'op_comment')
+			->selectAs('op.text_format', 'op_text_format')
+			->selectAs($this->replyCount(), 'reply_count');
 
-				op.sub AS op_subject,
-				op.com AS op_comment,
-				op.text_format AS op_text_format,
+		// thumbnail columns, then the board
+		$this->selectFileColumns($query)->selectAs('op.boardUID', 'boardUID');
 
-				(
-					SELECT COUNT(*) - 1
-					FROM {$this->postTable} cp
-					WHERE cp.thread_uid = t.thread_uid
-					{$replyVisible}
-				) AS reply_count,
+		$query->join($this->postTable, 'op', 'op.post_uid', '=', 't.post_op_post_uid')
+			->leftJoin($this->fileTable, 'f', fn(conditionGroup $on) => $this->firstFileOn($on))
+			->where('t.boardUID', $boardUID);
 
-				f.id AS file_id,
-				f.stored_filename AS file_stored_name,
-				f.file_ext AS file_extension,
-				f.file_width AS file_width,
-				f.file_height AS file_height,
-				f.thumb_file_width AS file_thumb_width,
-				f.thumb_file_height AS file_thumb_height,
-				f.mime_type AS file_mime_type,
-				f.is_hidden AS file_is_hidden,
-				op.boardUID AS boardUID
-
-			FROM {$this->table} t
-
-			INNER JOIN {$this->postTable} op
-				ON op.post_uid = t.post_op_post_uid
-
-			LEFT JOIN {$this->fileTable} f
-				ON f.post_uid = op.post_uid
-				AND f.id = (
-					-- oldest file still on the post, falling back to a deleted one when a
-					-- replacement never arrived, so a file dropped and re-uploaded shows the new one
-					SELECT f2.id
-					FROM {$this->fileTable} f2
-					WHERE f2.post_uid = op.post_uid
-					ORDER BY f2.is_deleted ASC, f2.id ASC
-					LIMIT 1
-				)
-
-			WHERE t.boardUID = :board_uid
-			{$excludeDeleted}
-
-			ORDER BY t.is_sticky DESC, t.{$orderBy} {$direction}
-		";
-
-		$params = [':board_uid' => $boardUID];
+		// live threads, stickies first
+		postVisibility::whereThreadVisible($query, $this->deletedPostsTable)
+			->orderBy('t.is_sticky', 'DESC')
+			->orderBy("t.{$orderBy}", $direction);
 
 		if ($limit > 0) {
-			$this->paginate($query, $params, $limit, $offset);
+			$query->limit($limit, $offset);
 		}
 
-		return $this->queryAll($query, $params);
+		return $query->get();
+	}
+
+	/**
+	 * Select the thumbnail columns of file alias f.
+	 *
+	 * @param queryBuilder $query Catalog query.
+	 * @return queryBuilder The query.
+	 */
+	private function selectFileColumns(queryBuilder $query): queryBuilder {
+		// one aliased column per field
+		foreach (self::FILE_COLUMNS as $column => $alias) {
+			$query->selectAs("f.{$column}", $alias);
+		}
+
+		return $query;
+	}
+
+	/**
+	 * Live replies of the outer thread t: COUNT(*) - 1 over its visible posts.
+	 *
+	 * @return queryBuilder Scalar subquery.
+	 */
+	private function replyCount(): queryBuilder {
+		$count = $this->from($this->postTable, 'cp')
+			->select(sql::op(sql::count(), '-', sql::value(1)))
+			->whereColumn('cp.thread_uid', '=', 't.thread_uid');
+
+		// deleted replies do not count
+		postVisibility::whereVisible($count, $count, $this->deletedPostsTable, 'cp.post_uid');
+
+		return $count;
+	}
+
+	/**
+	 * ON for the OP's thumbnail: the oldest file still on the post, falling back to a deleted
+	 * one when a replacement never arrived, so a file dropped and re-uploaded shows the new one.
+	 *
+	 * @param conditionGroup $on Join condition.
+	 * @return void
+	 */
+	private function firstFileOn(conditionGroup $on): void {
+		$firstFile = $this->from($this->fileTable, 'f2')
+			->select('f2.id')
+			->whereColumn('f2.post_uid', '=', 'op.post_uid')
+			->orderBy('f2.is_deleted', 'ASC')
+			->orderBy('f2.id', 'ASC')
+			->limit(1);
+
+		$on->whereColumn('f.post_uid', '=', 'op.post_uid')->where('f.id', $firstFile);
 	}
 
 	/**
@@ -132,15 +156,8 @@ class catalogRepository extends baseRepository {
 	 * @return int Thread count.
 	 */
 	public function countCatalogEntries(int $boardUID): int {
-		$excludeDeleted = excludeDeletedThreadsCondition($this->deletedPostsTable);
+		$query = $this->from(null, 't')->where('t.boardUID', $boardUID);
 
-		$query = "
-			SELECT COUNT(*)
-			FROM {$this->table} t
-			WHERE t.boardUID = :board_uid
-			{$excludeDeleted}
-		";
-
-		return (int) ($this->queryColumn($query, [':board_uid' => $boardUID]) ?? 0);
+		return postVisibility::whereThreadVisible($query, $this->deletedPostsTable)->count();
 	}
 }

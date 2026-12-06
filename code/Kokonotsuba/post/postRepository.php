@@ -2,16 +2,20 @@
 
 namespace Kokonotsuba\post;
 
-use function Kokonotsuba\libraries\openDeletionExistsCondition;
-
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
+use Kokonotsuba\database\filter\postFilters;
 use Kokonotsuba\database\OrderFieldWhitelistTrait;
+use Kokonotsuba\database\query\basePostQuery;
+use Kokonotsuba\database\query\caseExpr;
+use Kokonotsuba\database\query\conditionGroup;
+use Kokonotsuba\database\query\funcExpr;
+use Kokonotsuba\database\query\postQueryTables;
+use Kokonotsuba\database\query\postVisibility;
+use Kokonotsuba\database\query\queryBuilder;
+use Kokonotsuba\database\query\sql;
 
-use function Kokonotsuba\libraries\bindPostFilterParameters;
-use function Kokonotsuba\libraries\getBasePostQuery;
 use function Kokonotsuba\libraries\mergeMultiplePostRows;
-use function Kokonotsuba\libraries\pdoPlaceholdersForIn;
 
 /** Repository for post records, supporting full-text retrieval, batch insertion, and deletion. */
 class postRepository extends baseRepository {
@@ -69,12 +73,53 @@ class postRepository extends baseRepository {
 	 * @return int Post count.
 	 */
 	public function postCount($filters = []) {
-		$query = "SELECT COUNT(post_uid) FROM {$this->table} WHERE 1";
+		// count the posts table
+		$query = $this->from()->select(sql::count('post_uid'));
 
-		$params = [];
-		bindPostFilterParameters($params, $query, $filters);
-		
-		return $this->queryColumn($query, $params);
+		// narrowed by the request filters
+		postFilters::rules()->apply($query, $filters);
+
+		return $query->value();
+	}
+
+	/**
+	 * Table names for the shared post-centric query.
+	 *
+	 * @return postQueryTables
+	 */
+	private function postQueryTables(): postQueryTables {
+		return new postQueryTables(
+			$this->table,
+			$this->deletedPostsTable,
+			$this->fileTable,
+			$this->threadTable,
+			$this->soudaneTable,
+			$this->noteTable,
+			$this->accountTable,
+			$this->countryFlagTable,
+			$this->displayIpTable,
+			$this->reportTable,
+		);
+	}
+
+	/**
+	 * The full post query (alias p): attachments, votes, notes, deletion and optional columns.
+	 *
+	 * @param bool $viewDeleted Whether deleted posts are returned too.
+	 * @return queryBuilder
+	 */
+	private function fullPostQuery(bool $viewDeleted): queryBuilder {
+		return basePostQuery::postCentric($this->selectWithoutTable(), $this->postQueryTables(), $viewDeleted);
+	}
+
+	/**
+	 * Run a full post query and fold its attachment rows into posts.
+	 *
+	 * @param queryBuilder $query Query from fullPostQuery().
+	 * @return array|false Merged posts, or false when there are none.
+	 */
+	private function fetchMergedPosts(queryBuilder $query): array|false {
+		return mergeMultiplePostRows($query->get());
 	}
 
 	/**
@@ -100,13 +145,11 @@ class postRepository extends baseRepository {
 		}
 
 		// Fetch the full join data for only those post_uids.
-		// pdoPlaceholdersForIn uses positional '?' placeholders; pass $postUids as the params array.
-		$inClause = pdoPlaceholdersForIn($postUids);
-		$query = getBasePostQuery($this->table, $this->deletedPostsTable, $this->fileTable, $this->threadTable, $this->soudaneTable, $this->noteTable, $this->accountTable, $includeDeleted, false, $this->countryFlagTable, $this->displayIpTable, reportTable: $this->reportTable);
-		$query .= " WHERE p.post_uid IN $inClause ORDER BY p.$order DESC";
+		$query = $this->fullPostQuery($includeDeleted)
+			->whereIn('p.post_uid', $postUids)
+			->orderBy("p.{$order}", 'DESC');
 
-		$posts = $this->queryAll($query, $postUids);
-		$posts = mergeMultiplePostRows($posts);
+		$posts = $this->fetchMergedPosts($query);
 
 		return $posts ?? [];
 	}
@@ -116,7 +159,7 @@ class postRepository extends baseRepository {
 	 *
 	 * Uses a simple single-table query so the database can apply the boardUID index
 	 * and ORDER BY post_uid LIMIT efficiently, without materialising any of the
-	 * expensive JOINs (soudane aggregate, notes, files, etc.) from getBasePostQuery.
+	 * expensive JOINs (soudane aggregate, notes, files, etc.) from the full post query.
 	 *
 	 * @param int    $amount         Number of post_uids to return.
 	 * @param int    $offset         Pagination offset.
@@ -126,24 +169,20 @@ class postRepository extends baseRepository {
 	 * @return array Flat array of post_uid integers.
 	 */
 	private function getFilteredPostUids(int $amount, int $offset, array $filters, bool $includeDeleted, string $order): array {
-		if ($includeDeleted) {
-			$query = "SELECT p.post_uid FROM {$this->table} p WHERE 1";
-		} else {
-			// Exclude posts with an open post-level deletion, matching getBasePostQuery().
-			$query = "
-				SELECT p.post_uid FROM {$this->table} p
-				WHERE NOT " . openDeletionExistsCondition($this->deletedPostsTable, 'p.post_uid') . "
-				AND 1
-			";
+		$query = $this->from($this->table, 'p')->select('p.post_uid');
+
+		// Exclude posts with an open post-level deletion, matching the full post query.
+		if (!$includeDeleted) {
+			postVisibility::whereVisible($query, $query, $this->deletedPostsTable, 'p.post_uid');
 		}
 
-		$params = [];
-		bindPostFilterParameters($params, $query, $filters);
-		$query .= " ORDER BY p.$order DESC";
-		$this->paginate($query, $params, $amount, $offset);
+		// request filters, then one page in the requested order
+		postFilters::rules()->apply($query, $filters);
 
-		$rows = $this->queryAll($query, $params);
-		return array_column($rows, 'post_uid');
+		return $query
+			->orderBy("p.{$order}", 'DESC')
+			->limit($amount, $offset)
+			->pluck();
 	}
 
 	/**
@@ -153,51 +192,56 @@ class postRepository extends baseRepository {
 	 * @return array Array of merged post data arrays.
 	 */
 	public function fetchPostsFromBoardsAndThreads(array $boardThreadMap, bool $viewDeleted = false): array {
-		if (empty($boardThreadMap)) {
+		// one (board AND (post OR thread)) group per board with ids
+		$conditions = $this->boardThreadConditions($boardThreadMap);
+
+		// nothing to look up
+		if ($conditions->isEmpty()) {
 			return array();
 		}
 
+		// any of the board groups
+		$posts = $this->fetchMergedPosts($this->fullPostQuery($viewDeleted)->whereExpr($conditions));
+
+		// no match comes back as false, never a list
+		return $posts ?: [];
+	}
+
+	/**
+	 * OR of one board group per board that lists thread/post UIDs.
+	 *
+	 * @param array<int, array<int>> $boardThreadMap Map of boardUID => array of thread/post UIDs.
+	 * @return conditionGroup Empty when no board lists any.
+	 */
+	private function boardThreadConditions(array $boardThreadMap): conditionGroup {
+		$conditions = new conditionGroup();
+
+		// a board without ids adds nothing
 		foreach ($boardThreadMap as $boardUID => $threadIDs) {
-			if (empty($threadIDs)) {
-				unset($boardThreadMap[$boardUID]);
+			if (!empty($threadIDs)) {
+				$conditions->orWhereExpr($this->boardThreadCondition($boardUID, $threadIDs));
 			}
 		}
 
-		$conditions = array();
-		$params = array();
+		return $conditions;
+	}
 
-		foreach ($boardThreadMap as $boardUID => $threadIDs) {
-			if (empty($threadIDs)) {
-				continue;
-			}
+	/**
+	 * p.boardUID = ? AND (p.post_uid IN (...) OR p.thread_uid IN (...)).
+	 *
+	 * @param int|string $boardUID Board UID.
+	 * @param array $threadIDs Thread or post UIDs on that board.
+	 * @return conditionGroup
+	 */
+	private function boardThreadCondition(int|string $boardUID, array $threadIDs): conditionGroup {
+		// the ids match either the post itself or its thread
+		$either = (new conditionGroup())
+			->whereIn('p.post_uid', $threadIDs)
+			->orWhereIn('p.thread_uid', $threadIDs);
 
-			$inClause = pdoPlaceholdersForIn($threadIDs);
-			$conditions[] = "(p.boardUID = ? AND (p.post_uid IN $inClause OR p.thread_uid IN $inClause))";
-
-			// First placeholder is boardUID
-			$params[] = $boardUID;
-			// Next placeholders are threadIDs twice (post_uid and thread_uid)
-			foreach ($threadIDs as $threadID) {
-				$params[] = $threadID;
-			}
-			foreach ($threadIDs as $threadID) {
-				$params[] = $threadID;
-			}
-		}
-
-		if (empty($conditions)) {
-			return array();
-		}
-
-		$whereClause = implode(' OR ', $conditions);
-		$query = getBasePostQuery($this->table, $this->deletedPostsTable, $this->fileTable, $this->threadTable, $this->soudaneTable, $this->noteTable, $this->accountTable, $viewDeleted, false, $this->countryFlagTable, $this->displayIpTable, reportTable: $this->reportTable);
-		$query .= " WHERE {$whereClause}";
-
-		$posts = $this->queryAll($query, $params);
-
-		$posts = mergeMultiplePostRows($posts);
-
-		return $posts ?? [];
+		return (new conditionGroup())
+			->where('p.boardUID', $boardUID)
+			->whereExpr($either);
 	}
 
 	/**
@@ -208,24 +252,11 @@ class postRepository extends baseRepository {
 	 * @return Post|false Merged post object, or false if not found.
 	 */
 	public function getPostByUid(int $post_uid, bool $viewDeleted = false): Post|false {
-		// get base post query
-		$query = getBasePostQuery($this->table, $this->deletedPostsTable, $this->fileTable, $this->threadTable, $this->soudaneTable, $this->noteTable, $this->accountTable,  $viewDeleted, false, $this->countryFlagTable, $this->displayIpTable, reportTable: $this->reportTable);
-		
-		// append WHERE clause to get it by the post uid
-		$query .= " WHERE p.post_uid = :post_uid";
-		
-		// parameter
-		$params = [
-			':post_uid' => $post_uid
-		];
+		// the full post query, by post uid
+		$query = $this->fullPostQuery($viewDeleted)->where('p.post_uid', $post_uid);
 
-		// fetch row(s)
-		// it has to have fetch all instead of fetchOne because multiple attachments = multiple rows returned
-		// its up to mergeMultiplePostRows to take care of those extra attachment rows
-		$post = $this->queryAll($query, $params);
-
-		// merge attachment row
-		$post = mergeMultiplePostRows($post);
+		// fetch all rows (one per attachment) and merge them into the post
+		$post = $this->fetchMergedPosts($query);
 
 		// return row
 		// make sure to return the first
@@ -233,45 +264,67 @@ class postRepository extends baseRepository {
 	}
 
 	/**
-	 * Fetch a single post by UID with attachments, skipping soudane/notes/deleted_posts JOINs.
+	 * Fetch a single visible post by UID with attachments, skipping soudane/notes JOINs.
+	 * A post with an open deletion is not found.
 	 *
 	 * @param int $post_uid Post UID.
-	 * @return Post|false Merged post object, or false if not found.
+	 * @return Post|false Merged post object, or false if not found or deleted.
 	 */
 	public function getCorePostByUid(int $post_uid): Post|false {
-		$query = "
-			SELECT
-				p.*,
-				t.post_op_number,
-				f.id                 AS attachment_id,
-				f.file_name          AS attachment_file_name,
-				f.stored_filename    AS attachment_stored_filename,
-				f.file_ext           AS attachment_file_ext,
-				f.file_md5           AS attachment_file_md5,
-				f.file_size          AS attachment_file_size,
-				f.file_width         AS attachment_file_width,
-				f.file_height        AS attachment_file_height,
-				f.thumb_file_width   AS attachment_thumb_width,
-				f.thumb_file_height  AS attachment_thumb_height,
-				f.mime_type          AS attachment_mime_type,
-				f.is_hidden          AS attachment_is_hidden,
-				f.is_animated        AS attachment_is_animated,
-				f.is_spoilered       AS attachment_is_spoilered,
-				f.is_deleted         AS attachment_is_deleted,
-				f.timestamp_added    AS attachment_timestamp_added
-			FROM {$this->table} p
-			INNER JOIN {$this->threadTable} t ON p.thread_uid = t.thread_uid
-			LEFT JOIN {$this->fileTable} f ON f.post_uid = p.post_uid
-			WHERE p.post_uid = :post_uid
-		";
+		// the post with its thread's OP number, one row per attachment
+		$query = $this->from($this->table, 'p')
+			->select('p.*', 't.post_op_number')
+			->join($this->threadTable, 't', 'p.thread_uid', '=', 't.thread_uid')
+			->leftJoin($this->fileTable, 'f', 'f.post_uid', '=', 'p.post_uid')
+			->where('p.post_uid', $post_uid);
 
-		$params = [':post_uid' => $post_uid];
+		// a deleted post is not served
+		postVisibility::whereVisible($query, $query, $this->deletedPostsTable, 'p.post_uid');
 
-		$rows = $this->queryAll($query, $params);
+		// attachment columns under their attachment_ aliases
+		$this->selectAttachmentColumns($query);
 
-		$post = mergeMultiplePostRows($rows);
+		// fold the attachment rows into one post
+		$post = mergeMultiplePostRows($query->get());
 
 		return $post[0] ?? false;
+	}
+
+	/**
+	 * Attachment columns of the file table (alias f) and the alias each is read under.
+	 */
+	private const ATTACHMENT_COLUMNS = [
+		'f.id' => 'attachment_id',
+		'f.file_name' => 'attachment_file_name',
+		'f.stored_filename' => 'attachment_stored_filename',
+		'f.file_ext' => 'attachment_file_ext',
+		'f.file_md5' => 'attachment_file_md5',
+		'f.file_size' => 'attachment_file_size',
+		'f.file_width' => 'attachment_file_width',
+		'f.file_height' => 'attachment_file_height',
+		'f.thumb_file_width' => 'attachment_thumb_width',
+		'f.thumb_file_height' => 'attachment_thumb_height',
+		'f.mime_type' => 'attachment_mime_type',
+		'f.is_hidden' => 'attachment_is_hidden',
+		'f.is_animated' => 'attachment_is_animated',
+		'f.is_spoilered' => 'attachment_is_spoilered',
+		'f.is_deleted' => 'attachment_is_deleted',
+		'f.timestamp_added' => 'attachment_timestamp_added',
+	];
+
+	/**
+	 * Add the attachment columns to a query that joins the file table as f.
+	 *
+	 * @param queryBuilder $query Query to extend.
+	 * @return void
+	 */
+	private function selectAttachmentColumns(queryBuilder $query): void {
+		$columns = self::ATTACHMENT_COLUMNS;
+
+		// each column under its attachment_ alias
+		foreach ($columns as $column => $alias) {
+			$query->selectAs($column, $alias);
+		}
 	}
 
 	/**
@@ -299,26 +352,14 @@ class postRepository extends baseRepository {
 		$board_uid = $board->getBoardUid();
 	
 		// Sanitize and deduplicate post numbers
-		$sanitizedNumbers = array_unique(array_map('intval', $postNumbers));
+		$sanitizedNumbers = array_values(array_unique(array_map('intval', $postNumbers)));
 
-		// Get IN clause placeholders and parameter bindings
-		$inParams = [];
-		$inClause = '(' . implode(', ', array_map(function($i) use (&$inParams, $sanitizedNumbers) {
-		    $param = ":no_$i";
-		    $inParams[$param] = $sanitizedNumbers[$i];
-		    return $param;
-		}, array_keys($sanitizedNumbers))) . ')';
-
-		$query = "
-    		SELECT no, post_uid
-		    FROM {$this->table}
-		    WHERE no IN $inClause
-		    AND boardUID = :board_uid";
-
-		// Merge board UID with IN clause parameters
-		$params = array_merge([':board_uid' => $board_uid], $inParams);
-
-		$rows = $this->queryAll($query, $params);
+		// those numbers on this board
+		$rows = $this->from()
+			->select('no', 'post_uid')
+			->whereIn('no', $sanitizedNumbers)
+			->where('boardUID', $board_uid)
+			->get();
 
 		// Map post_number (no) => post_uid
 		$resolved = [];
@@ -337,13 +378,12 @@ class postRepository extends baseRepository {
 	 * @return mixed Post UID, or null if not found.
 	 */
 	public function resolvePostUidFromPostNumber($board, $postNumber) {
-		$query = "SELECT post_uid FROM {$this->table} WHERE no = :post_number AND boardUID = :board_uid";
-		$params = [
-			':post_number' => strval($postNumber),
-			':board_uid' => $board->getBoardUID()
-		];
-		$postUID = $this->queryColumn($query, $params);
-		return $postUID;
+		// the uid of that number on this board
+		return $this->from()
+			->select('post_uid')
+			->where('no', strval($postNumber))
+			->where('boardUID', $board->getBoardUID())
+			->value();
 	}
 
 	/**
@@ -372,25 +412,31 @@ class postRepository extends baseRepository {
 			return;
 		}
 
-		foreach (array_chunk($statusesByUid, 200, true) as $chunk) {
-			$cases = '';
-			$caseParams = [];
-			$uids = [];
+		$chunks = array_chunk($statusesByUid, 200, true);
 
-			foreach ($chunk as $postUid => $status) {
-				$cases .= ' WHEN ? THEN ?';
-				$caseParams[] = $postUid;
-				$caseParams[] = $status;
-				$uids[] = $postUid;
-			}
-
-			$inClause = pdoPlaceholdersForIn($uids);
-
-			$this->query(
-				"UPDATE {$this->table} SET status = CASE post_uid{$cases} END WHERE post_uid IN $inClause",
-				array_merge($caseParams, $uids)
-			);
+		// one statement per chunk
+		foreach ($chunks as $chunk) {
+			$this->from()
+				->whereIn('post_uid', array_keys($chunk))
+				->update(['status' => $this->statusCase($chunk)]);
 		}
+	}
+
+	/**
+	 * CASE picking each post's new status by its uid.
+	 *
+	 * @param array<int, string> $statusesByUid post UID => new status value.
+	 * @return caseExpr
+	 */
+	private function statusCase(array $statusesByUid): caseExpr {
+		$case = sql::case();
+
+		// one branch per post
+		foreach ($statusesByUid as $postUid => $status) {
+			$case->when(sql::op('post_uid', '=', sql::value($postUid)), sql::value($status));
+		}
+
+		return $case;
 	}
 
 	/**
@@ -411,15 +457,35 @@ class postRepository extends baseRepository {
 	 * @return int The post_uid the row was given.
 	 */
 	public function insertPost(array $params): int {
-		$query = "INSERT INTO {$this->table} 
-			(no, poster_hash, boardUID, thread_uid, post_position, is_op, root, category, tag, pwd, now, 
-			name, tripcode, secure_tripcode, capcode, email, sub, com, host, visitor_token_hash, status, text_format) 
-			VALUES (:no, :poster_hash, :boardUID, :thread_uid, :post_position, :is_op, :root,
-			:category, :tag, :pwd, :now, :name, :tripcode, :secure_tripcode, :capcode, :email, :sub, :com, :host, :visitor_token_hash, :status, :text_format)";
-		
-		$this->query($query, $params);
+		// insert returns the new post_uid
+		return (int)$this->from()->insert($this->postRowFromParams($params));
+	}
 
-		return (int)$this->lastInsertId();
+	/**
+	 * Columns a post insert writes, in the order postRegistData::toParams() emits them.
+	 */
+	private const INSERT_COLUMNS = [
+		'no', 'poster_hash', 'boardUID', 'thread_uid', 'post_position', 'is_op',
+		'root', 'category', 'tag', 'pwd', 'now', 'name', 'tripcode', 'secure_tripcode',
+		'capcode', 'email', 'sub', 'com', 'host', 'visitor_token_hash', 'status', 'text_format'
+	];
+
+	/**
+	 * Turn a parameter array keyed ':column' or 'column' into an insert row.
+	 *
+	 * @param array $params Parameter array.
+	 * @return array<string, mixed> column => value
+	 */
+	private function postRowFromParams(array $params): array {
+		$columns = self::INSERT_COLUMNS;
+		$row = [];
+
+		// each column from its ':column' key, falling back to the bare name
+		foreach ($columns as $column) {
+			$row[$column] = array_key_exists(":{$column}", $params) ? $params[":{$column}"] : $params[$column];
+		}
+
+		return $row;
 	}
 
 	/**
@@ -429,8 +495,11 @@ class postRepository extends baseRepository {
 	 * @return int|null Maximum position, or null if the thread has no posts.
 	 */
 	public function getMaxPostPosition(string $threadUID): ?int {
-		$query = "SELECT MAX(post_position) FROM {$this->table} WHERE thread_uid = :thread_uid";
-		return $this->queryValue($query, [':thread_uid' => $threadUID]);
+		// highest position in the thread
+		return $this->from()
+			->select(sql::max('post_position'))
+			->where('thread_uid', $threadUID)
+			->value();
 	}
 
 	/**
@@ -440,16 +509,17 @@ class postRepository extends baseRepository {
 	 * @return array|false Associative row with 'email' and 'status', or false if not found.
 	 */
 	public function getOpPostEmailAndStatus(string $threadUID): array|false {
-		return $this->queryOne("
-			SELECT email, status
-			FROM {$this->table}
-			WHERE post_uid = (
-				SELECT post_op_post_uid
-				FROM {$this->threadTable}
-				WHERE thread_uid = ?
-			)
-			LIMIT 1
-		", [$threadUID]);
+		// the OP's uid, read off the thread row
+		$opPostUid = $this->from($this->threadTable)
+			->select('post_op_post_uid')
+			->where('thread_uid', $threadUID);
+
+		// that post's email and status
+		return $this->from()
+			->select('email', 'status')
+			->where('post_uid', $opPostUid)
+			->limit(1)
+			->first();
 	}
 
 	/**
@@ -460,39 +530,26 @@ class postRepository extends baseRepository {
 	 * @return array|false Array of merged post data arrays, or false if not found.
 	 */
 	public function getPostsByUids(array $postUIDsList, bool $viewDeleted = false): array|false {
-		// get base query
-		$query = getBasePostQuery($this->table, $this->deletedPostsTable, $this->fileTable, $this->threadTable, $this->soudaneTable, $this->noteTable, $this->accountTable, $viewDeleted, false, $this->countryFlagTable, $this->displayIpTable, reportTable: $this->reportTable);
+		// the full post query for those uids
+		$query = $this->fullPostQuery($viewDeleted)->whereIn('p.post_uid', $postUIDsList);
 
-		// generate in clause
-		$inClause = pdoPlaceholdersForIn($postUIDsList);
-
-		// append where clause
-		$query .= " WHERE p.post_uid IN $inClause";
-
-		// fetch posts
-		$posts = $this->queryAll($query, $postUIDsList);
-
-		// merge multiple rows
-		$posts = mergeMultiplePostRows($posts);
-		
-		// return posts
-		return $posts;
+		// fetch and merge the attachment rows
+		return $this->fetchMergedPosts($query);
 	}
 
 	/**
-	 * Return the distinct thread_uid for the given post UIDs (returns only the first match via queryColumn).
+	 * Return the distinct thread_uid for the given post UIDs (only the first match).
 	 *
 	 * @param int[] $postUIDsList Array of post UIDs.
 	 * @return string|null Thread UID, or null if none found.
 	 */
 	public function getThreadUIDsByPostUIDs(array $postUIDsList): ?string {
-		$inClause = pdoPlaceholdersForIn($postUIDsList);
-
-		return $this->queryColumn("
-			SELECT DISTINCT thread_uid
-			FROM {$this->table}
-			WHERE post_uid IN $inClause
-		", $postUIDsList);
+		// first distinct thread of those posts
+		return $this->from()
+			->distinct()
+			->select('thread_uid')
+			->whereIn('post_uid', $postUIDsList)
+			->value();
 	}
 
 	/**
@@ -513,29 +570,18 @@ class postRepository extends baseRepository {
 	 * @return array|false Array of merged post data arrays, or false if none found.
 	 */
 	public function getPostsByThreadUIDs(array $threadUids, bool $includeDeleted = false): array|false {	
-		$threadUids = array_values($threadUids);
-		$inClause = pdoPlaceholdersForIn($threadUids);
+		// the full post query for those threads
+		$query = $this->fullPostQuery($includeDeleted)->whereIn('p.thread_uid', $threadUids);
 
-		// base post query
-		$query = getBasePostQuery($this->table, $this->deletedPostsTable, $this->fileTable, $this->threadTable, $this->soudaneTable, $this->noteTable, $this->accountTable,  $includeDeleted, false, $this->countryFlagTable, $this->displayIpTable, reportTable: $this->reportTable);
-
-		// append where clause
-		$query .= " WHERE p.thread_uid IN $inClause";
-
-		// fetch post rows
-		$posts = $this->queryAll($query, $threadUids);
-
-		// merge attachment rows
-		$posts = mergeMultiplePostRows($posts);
-
-		return $posts;
+		// fetch and merge the attachment rows
+		return $this->fetchMergedPosts($query);
 	}
 
 	/**
 	 * Fetch the minimal per-post state the deletion cascade needs for whole threads: identity,
 	 * OP-ness and the post's current open deletion row.
 	 *
-	 * Deliberately not built on getBasePostQuery(). The cascade only ever reads post_uid, is_op,
+	 * Deliberately not built on basePostQuery::postCentric(). The cascade only ever reads post_uid, is_op,
 	 * open_flag and by_proxy, while the base query also carries attachments, staff notes, account
 	 * names, three vote aggregates and a correlated objective_position COUNT(*) — and that last one
 	 * costs O(replies^2) index probes, so deleting a thread got dramatically slower the longer the
@@ -552,26 +598,19 @@ class postRepository extends baseRepository {
 			return [];
 		}
 
-		$inClause = pdoPlaceholdersForIn($threadUids);
+		// each post with its open deletion rows
+		$query = $this->from($this->table, 'p')
+			->select('p.post_uid', 'p.thread_uid', 'p.is_op', 'dp.open_flag', 'dp.by_proxy')
+			->leftJoin($this->deletedPostsTable, 'dp', $this->openDeletionRowsOn(...))
+			->whereIn('p.thread_uid', $threadUids);
 
-		// Visible posts only, matching getBasePostQuery()'s $viewDeleted = false filter: a post that
+		// Visible posts only, matching the full post query's $viewDeleted = false filter: a post that
 		// already has an open post-level deletion is gone and must not be flagged again. Every open
 		// row that survives that filter is therefore attachment-level, which is exactly what
 		// open_flag/by_proxy reported here before.
-		$query = "
-			SELECT
-				p.post_uid,
-				p.thread_uid,
-				p.is_op,
-				dp.open_flag,
-				dp.by_proxy
-			FROM {$this->table} p
-			LEFT JOIN {$this->deletedPostsTable} dp
-				ON dp.post_uid = p.post_uid AND dp.open_flag = 1
-			WHERE p.thread_uid IN $inClause
-				AND NOT " . openDeletionExistsCondition($this->deletedPostsTable, 'p.post_uid');
+		postVisibility::whereVisible($query, $query, $this->deletedPostsTable, 'p.post_uid');
 
-		$rows = $this->queryAll($query, $threadUids);
+		$rows = $query->get();
 
 		if (!$rows) {
 			return [];
@@ -586,6 +625,16 @@ class postRepository extends baseRepository {
 		}
 
 		return array_values($posts);
+	}
+
+	/**
+	 * ON for the open deletion rows of post p: dp.post_uid = p.post_uid AND dp.open_flag = 1.
+	 *
+	 * @param conditionGroup $on Join condition.
+	 * @return void
+	 */
+	private function openDeletionRowsOn(conditionGroup $on): void {
+		$on->whereColumn('dp.post_uid', '=', 'p.post_uid')->where('dp.open_flag', 1);
 	}
 
 	/**
@@ -606,22 +655,16 @@ class postRepository extends baseRepository {
 	 * @return bool|Post Merged post data array, or false if not found.
 	 */
 	public function getOpeningPostFromThread(string $threadUid, bool $includeDeleted = false): bool|Post {
-		// get base post query
-		$query = getBasePostQuery($this->table, $this->deletedPostsTable, $this->fileTable, $this->threadTable, $this->soudaneTable, $this->noteTable, $this->accountTable, $includeDeleted, false, $this->countryFlagTable, $this->displayIpTable, reportTable: $this->reportTable);
+		// the OP's uid, read off the thread row
+		$opPostUid = $this->from($this->threadTable)
+			->select('post_op_post_uid')
+			->where('thread_uid', $threadUid);
 
-		// append WHERE clause
-		$query .= " WHERE p.post_uid = (SELECT post_op_post_uid FROM {$this->threadTable} WHERE thread_uid = :thread_uid)";
+		// the full post query for that post
+		$query = $this->fullPostQuery($includeDeleted)->where('p.post_uid', $opPostUid);
 
-		$params = [
-			':thread_uid' => $threadUid
-		];
-
-		$post = $this->queryAll($query, $params);
-	
 		// merge data
-		$post = mergeMultiplePostRows($post)[0] ?? false;
-
-		return $post;
+		return $this->fetchMergedPosts($query)[0] ?? false;
 	}
 
 	/**
@@ -643,33 +686,38 @@ class postRepository extends baseRepository {
 		if ($postUids === [] || $this->boardTable === '') {
 			return [];
 		}
-		$inClause = pdoPlaceholdersForIn($postUids);
-		$query = "
-			SELECT DISTINCT p.thread_uid, p.boardUID, b.storage_directory_name
-			FROM {$this->table} p
-			INNER JOIN {$this->boardTable} b ON b.board_uid = p.boardUID
-			WHERE p.post_uid IN $inClause
-		";
+		// each thread with its board's storage directory
+		$rows = $this->from($this->table, 'p')
+			->distinct()
+			->select('p.thread_uid', 'p.boardUID', 'b.storage_directory_name')
+			->join($this->boardTable, 'b', 'b.board_uid', '=', 'p.boardUID')
+			->whereIn('p.post_uid', $postUids)
+			->get();
 
-		return array_map(fn(array $row): array => [
+		return array_map($this->touchedThreadRow(...), $rows);
+	}
+
+	/**
+	 * Cast a touched-thread row to its declared types.
+	 *
+	 * @param array $row Row from getThreadsTouchedByPosts().
+	 * @return array{thread_uid: string, boardUID: int, storage_directory_name: string}
+	 */
+	private function touchedThreadRow(array $row): array {
+		return [
 			'thread_uid' => (string)$row['thread_uid'],
 			'boardUID' => (int)$row['boardUID'],
 			'storage_directory_name' => (string)$row['storage_directory_name'],
-		], $this->queryAll($query, $postUids));
+		];
 	}
 
 	public function getUniquePairFromPostUids(array $postUIDsList): array|false {
-		$inClause = pdoPlaceholdersForIn($postUIDsList);
-
-		$query = "
-			SELECT DISTINCT thread_uid, boardUID
-			FROM {$this->table}
-			WHERE post_uid IN $inClause
-		";
-
-		$pair = $this->queryAll($query, $postUIDsList);
-		
-		return $pair;
+		// distinct thread and board pairs of those posts
+		return $this->from()
+			->distinct()
+			->select('thread_uid', 'boardUID')
+			->whereIn('post_uid', $postUIDsList)
+			->get();
 	}
 
 
@@ -682,39 +730,11 @@ class postRepository extends baseRepository {
 	public function insertPostsBatch(array $posts): array {
 		if (empty($posts)) return [];
 
-		// Manually define the columns
-		$columns = [
-			'no', 'poster_hash', 'boardUID', 'thread_uid', 'post_position', 'is_op',
-			'root', 'category', 'tag', 'pwd', 'now', 'name', 'tripcode', 'secure_tripcode',
-			'capcode', 'email', 'sub', 'com', 'host', 'visitor_token_hash', 'status', 'text_format'
-		];
+		// toParams() emits the columns in INSERT_COLUMNS order, so position decides the column
+		$rows = array_map($this->postRowFromPositions(...), array_values($posts));
 
-		// Reindex the array
-		$posts = array_values($posts);
-
-		// Create the column list for the query
-		$fieldList = implode(', ', $columns);
-
-		// Positional placeholders, not the ':name' keys the param arrays carry: every row
-		// carries the same key set, so reusing them gave each row the same named placeholders
-		// and flattening collapsed all but the last row's values into one.
-		$rowPlaceholders = '(' . implode(', ', array_fill(0, count($columns), '?')) . ')';
-
-		$paramsForQuery = [];
-
-		foreach ($posts as $post) {
-			// toParams() emits the columns in the order listed above, so positional order holds
-			foreach (array_values($post) as $value) {
-				$paramsForQuery[] = $value;
-			}
-		}
-
-		// Construct the full SQL query
-		$query = "INSERT INTO {$this->table} ($fieldList) VALUES "
-			. implode(', ', array_fill(0, count($posts), $rowPlaceholders));
-
-		// Execute the query with the parameters
-		$this->query($query, $paramsForQuery);
+		// one multi-row insert
+		$this->from()->insertMany($rows);
 
 		// Get the first inserted ID and generate the range of post_uids
 		$firstId = $this->lastInsertId();
@@ -722,6 +742,16 @@ class postRepository extends baseRepository {
 	}
 
 
+
+	/**
+	 * Key a positional post parameter array by INSERT_COLUMNS.
+	 *
+	 * @param array $post Param array from postRegistData::toParams().
+	 * @return array<string, mixed> column => value
+	 */
+	private function postRowFromPositions(array $post): array {
+		return array_combine(self::INSERT_COLUMNS, array_values($post));
+	}
 
 	/**
 	 * Fetch post UIDs that have the exact same comment content within a given time window.
@@ -740,34 +770,42 @@ class postRepository extends baseRepository {
 	 * @return array|null Returns an array of matching post UIDs, or null if none are found
 	 */
 	public function getRepeatedPosts(string $comment, ?string $defaultComment, int $timeWindow, ?string $host = null): ?array {
-		// Base query: find posts with the same comment within the given time window
-		$query = "
-			SELECT post_uid
-			FROM {$this->table}
-			WHERE com = :comment
-			AND root >= (UTC_TIMESTAMP() - INTERVAL :timeWindow SECOND)
-		";
+		// posts with the same comment within the time window
+		$query = $this->repeatedCommentQuery($comment, $defaultComment, $timeWindow, $host);
 
-		// Base parameters for the query
-		$params = [
-			':comment' => $comment,
-			':timeWindow' => $timeWindow
-		];
+		// Normalize empty result sets to null for easier upstream handling
+		return $query->pluck() ?: null;
+	}
+
+	/**
+	 * Post uids with this exact comment made within the time window.
+	 *
+	 * @param string      $comment        Comment to match.
+	 * @param string|null $defaultComment Boilerplate comment to exclude, or null.
+	 * @param int         $timeWindow     Seconds to look back from now.
+	 * @param string|null $host           Only posts from this host, or null for any.
+	 * @return queryBuilder
+	 */
+	private function repeatedCommentQuery(string $comment, ?string $defaultComment, int $timeWindow, ?string $host): queryBuilder {
+		// same comment, recent enough
+		$windowStart = sql::op(sql::fn('UTC_TIMESTAMP'), '-', sql::interval($timeWindow, 'SECOND'));
+		$query = $this->from()
+			->select('post_uid')
+			->where('com', $comment)
+			->where('root', '>=', $windowStart);
 
 		// If a default comment is provided, explicitly exclude it
 		// This allows callers to skip spam checks for known boilerplate content
 		if ($defaultComment !== null) {
-			$query .= " AND com != :defaultComment";
-			$params[':defaultComment'] = $defaultComment;
+			$query->where('com', '!=', $defaultComment);
 		}
 
+		// only this poster
 		if ($host !== null) {
-			$query .= " AND host = :host";
-			$params[':host'] = $host;
+			$query->where('host', $host);
 		}
 
-		// Normalize empty result sets to null for easier upstream handling
-		return $this->queryFlatColumn($query, $params) ?: null;
+		return $query;
 	}
 
 	/**
@@ -780,30 +818,11 @@ class postRepository extends baseRepository {
 	 * @return array|null Returns an array of matching post UIDs, or null if none are found
 	 */
 	public function getRepeatedOpPosts(string $comment, ?string $defaultComment, int $timeWindow, ?string $host = null): ?array {
-		$query = "
-			SELECT post_uid
-			FROM {$this->table}
-			WHERE com = :comment
-			AND is_op = 1
-			AND root >= (UTC_TIMESTAMP() - INTERVAL :timeWindow SECOND)
-		";
+		// repeated comments, opening posts only
+		$query = $this->repeatedCommentQuery($comment, $defaultComment, $timeWindow, $host)
+			->where('is_op', 1);
 
-		$params = [
-			':comment' => $comment,
-			':timeWindow' => $timeWindow
-		];
-
-		if ($defaultComment !== null) {
-			$query .= " AND com != :defaultComment";
-			$params[':defaultComment'] = $defaultComment;
-		}
-
-		if ($host !== null) {
-			$query .= " AND host = :host";
-			$params[':host'] = $host;
-		}
-
-		return $this->queryFlatColumn($query, $params) ?: null;
+		return $query->pluck() ?: null;
 	}
 
 	/**
@@ -836,37 +855,64 @@ class postRepository extends baseRepository {
 	 * @return array<int, array<int, int>> Board UID => post number => its thread's OP number.
 	 */
 	public function findThreadNumbersForPostNumbers(array $numbersByBoard): array {
+		// one (board AND numbers) group per board
+		$boardConditions = $this->boardNumberConditions($numbersByBoard);
+
+		// nothing to look up
+		if ($boardConditions === []) {
+			return [];
+		}
+
+		// each post with its thread's OP number
+		$query = $this->from($this->table, 'p')
+			->select('p.boardUID', 'p.no', 't.post_op_number')
+			->join($this->threadTable, 't', 'p.thread_uid', '=', 't.thread_uid');
+
+		// any of the board groups
+		foreach ($boardConditions as $condition) {
+			$query->orWhereExpr($condition);
+		}
+
+		return $this->indexThreadNumbers($query->get());
+	}
+
+	/**
+	 * One "p.boardUID = ? AND p.no IN (...)" group per board with numbers.
+	 *
+	 * @param array<int, list<int>> $numbersByBoard Board UID => post numbers on that board.
+	 * @return conditionGroup[]
+	 */
+	private function boardNumberConditions(array $numbersByBoard): array {
 		$conditions = [];
-		$params = [];
 
 		foreach ($numbersByBoard as $boardUid => $postNumbers) {
 			$postNumbers = array_values(array_unique(array_map('intval', $postNumbers)));
 
+			// a board with no numbers adds nothing
 			if ($postNumbers === []) {
 				continue;
 			}
 
-			$conditions[] = "(p.boardUID = ? AND p.no IN " . pdoPlaceholdersForIn($postNumbers) . ")";
-			$params[] = (int)$boardUid;
-
-			foreach ($postNumbers as $postNumber) {
-				$params[] = $postNumber;
-			}
+			// those numbers on that board
+			$conditions[] = (new conditionGroup())
+				->where('p.boardUID', (int)$boardUid)
+				->whereIn('p.no', $postNumbers);
 		}
 
-		if ($conditions === []) {
-			return [];
-		}
+		return $conditions;
+	}
 
-		$query = "
-			SELECT p.boardUID, p.no, t.post_op_number
-				FROM {$this->table} p
-			INNER JOIN {$this->threadTable} t ON p.thread_uid = t.thread_uid
-			WHERE " . implode(' OR ', $conditions);
-
+	/**
+	 * Index thread-number rows as board UID => post number => OP number.
+	 *
+	 * @param array $rows Rows with boardUID, no and post_op_number.
+	 * @return array<int, array<int, int>>
+	 */
+	private function indexThreadNumbers(array $rows): array {
 		$threadNumbers = [];
 
-		foreach ($this->queryAll($query, $params) as $row) {
+		// file each row under its board and number
+		foreach ($rows as $row) {
 			$threadNumbers[(int)$row['boardUID']][(int)$row['no']] = (int)$row['post_op_number'];
 		}
 
@@ -886,14 +932,12 @@ class postRepository extends baseRepository {
 			return ['hour' => 0, 'day' => 0];
 		}
 
-		$query = "
-			SELECT COALESCE(SUM(p.root >= ?), 0) AS hour_count, COUNT(*) AS day_count
-			FROM {$this->table} p
-			WHERE p.root >= ?
-			AND p.boardUID IN " . $this->buildInClause($boardUids) . "
-			AND NOT " . openDeletionExistsCondition($this->deletedPostsTable, 'p.post_uid');
-
-		$row = $this->queryOne($query, [$hourSince, $daySince, ...array_map('intval', $boardUids)]);
+		// live posts of the day window, those of the hour counted inside it
+		$row = $this->livePostsOnBoards($boardUids)
+			->selectAs($this->countPostedSince($hourSince), 'hour_count')
+			->selectAs(sql::count(), 'day_count')
+			->where('p.root', '>=', $daySince)
+			->first();
 
 		return ['hour' => (int)($row['hour_count'] ?? 0), 'day' => (int)($row['day_count'] ?? 0)];
 	}
@@ -913,25 +957,11 @@ class postRepository extends baseRepository {
 			return [];
 		}
 
-		$in = $this->buildInClause($boardUids);
-		$uids = array_map('intval', $boardUids);
-		$notDeleted = 'NOT ' . openDeletionExistsCondition($this->deletedPostsTable, 'p.post_uid');
-
 		// totals stay on the board index; reading root or host for every row is several times slower
-		$totals = $this->queryAll("
-			SELECT p.boardUID, COUNT(*) AS post_count
-			FROM {$this->table} p
-			WHERE p.boardUID IN $in AND $notDeleted
-			GROUP BY p.boardUID", $uids);
+		$totals = $this->boardPostTotals($boardUids);
 
-		$recent = $this->queryAll("
-			SELECT p.boardUID,
-				COALESCE(SUM(p.root >= ?), 0) AS hour_count,
-				COALESCE(SUM(p.root >= ?), 0) AS day_count,
-				COUNT(DISTINCT COALESCE(CONCAT('t:', p.visitor_token_hash), CONCAT('i:', p.host))) AS user_count
-			FROM {$this->table} p
-			WHERE p.boardUID IN $in AND p.root >= ? AND $notDeleted
-			GROUP BY p.boardUID", [$hourSince, $daySince, ...$uids, $usersSince]);
+		// hour, day and user counts of the users window
+		$recent = $this->boardRecentActivity($boardUids, $hourSince, $daySince, $usersSince);
 
 		$activity = [];
 		foreach ($totals as $row) {
@@ -948,5 +978,69 @@ class postRepository extends baseRepository {
 		}
 
 		return $activity;
+	}
+
+	/**
+	 * Live posts (alias p) on the given boards.
+	 *
+	 * @param int[] $boardUids Boards.
+	 * @return queryBuilder
+	 */
+	private function livePostsOnBoards(array $boardUids): queryBuilder {
+		// posts of those boards
+		$query = $this->from($this->table, 'p')->whereIn('p.boardUID', array_map('intval', $boardUids));
+
+		// without an open post-level deletion
+		return postVisibility::whereVisible($query, $query, $this->deletedPostsTable, 'p.post_uid');
+	}
+
+	/**
+	 * COALESCE(SUM(p.root >= ?), 0): posts at or after a time.
+	 *
+	 * @param string $since UTC 'Y-m-d H:i:s'.
+	 * @return funcExpr
+	 */
+	private function countPostedSince(string $since): funcExpr {
+		return sql::coalesce(sql::sum(sql::op('p.root', '>=', sql::value($since))), sql::literalInt(0));
+	}
+
+	/**
+	 * Live post count per board.
+	 *
+	 * @param int[] $boardUids Boards.
+	 * @return array Rows with boardUID and post_count.
+	 */
+	private function boardPostTotals(array $boardUids): array {
+		return $this->livePostsOnBoards($boardUids)
+			->select('p.boardUID')
+			->selectAs(sql::count(), 'post_count')
+			->groupBy('p.boardUID')
+			->get();
+	}
+
+	/**
+	 * Per-board hour, day and distinct-user counts of live posts since $usersSince.
+	 *
+	 * @param int[]  $boardUids  Boards.
+	 * @param string $hourSince  Start of the 'hour' window.
+	 * @param string $daySince   Start of the 'day' window.
+	 * @param string $usersSince Start of the 'users' window.
+	 * @return array Rows with boardUID, hour_count, day_count and user_count.
+	 */
+	private function boardRecentActivity(array $boardUids, string $hourSince, string $daySince, string $usersSince): array {
+		// a user is a token fingerprint, or the address for a post without one
+		$user = sql::coalesce(
+			sql::fn('CONCAT', sql::value('t:'), 'p.visitor_token_hash'),
+			sql::fn('CONCAT', sql::value('i:'), 'p.host'),
+		);
+
+		return $this->livePostsOnBoards($boardUids)
+			->select('p.boardUID')
+			->selectAs($this->countPostedSince($hourSince), 'hour_count')
+			->selectAs($this->countPostedSince($daySince), 'day_count')
+			->selectAs(sql::countDistinct($user), 'user_count')
+			->where('p.root', '>=', $usersSince)
+			->groupBy('p.boardUID')
+			->get();
 	}
 }

@@ -45,6 +45,16 @@ final class EmojiReplacerTest extends TestCase {
 		$this->assertSame(1, substr_count($out, "\u{200D}"));
 	}
 
+	public function testEmojiInsideAnAttributeIsLeftAlone(): void {
+		$html = '<a href="https://x.example/😄" title="😄">😄</a>';
+
+		$out = $this->replacer()->replace($html);
+
+		// the href and title keep the character, only the link text becomes an image
+		$this->assertTrue(str_starts_with($out, '<a href="https://x.example/😄" title="😄"><img class="emoji"'));
+		$this->assertSame(1, substr_count($out, '<img'));
+	}
+
 	public function testUrlAndNameAreEscaped(): void {
 		$out = (new emojiReplacer(['😄' => 'a"b'], 'https://s/?x=1&y=2/'))->replace('😄');
 

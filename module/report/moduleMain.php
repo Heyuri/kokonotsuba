@@ -17,6 +17,7 @@ use Kokonotsuba\renderers\post\postMenu;
 use function Kokonotsuba\libraries\_T;
 use function Kokonotsuba\libraries\getCsrfHiddenInput;
 use function Kokonotsuba\libraries\getOrCreateCsrfToken;
+use function Kokonotsuba\libraries\isActiveStaffSession;
 use function Kokonotsuba\libraries\html\drawPager;
 use function Kokonotsuba\libraries\requirePostWithCsrf;
 use function Kokonotsuba\libraries\searchBoardArrayForBoard;
@@ -53,6 +54,12 @@ class moduleMain extends abstractModuleMain {
 
 	/** Post|false keyed by UID, so a post reported more than once is fetched once. */
 	private array $postCache = [];
+
+	/** @var int[]|null Listed board uids, read on first use. */
+	private ?array $listedBoardUids = null;
+
+	/** Pending reports one address may have open at once. */
+	private const MAX_PENDING_PER_IP = 10;
 
 	public function getName(): string {
 		return 'Post reports';
@@ -215,8 +222,14 @@ class moduleMain extends abstractModuleMain {
 		$postUid = (int) $request->getParameter('postUid', 'POST', 0);
 		$post = $postUid > 0 ? $this->moduleContext->postRepository->getPostByUid($postUid) : false;
 
-		if (!$post || $post->isDeleted()) {
+		if (!$post || $post->isDeleted() || !$this->postIsReportableHere($post)) {
 			$this->fail(_T('report_error_post_not_found'), 404);
+			return;
+		}
+
+		// one address cannot fill the queue across many posts
+		if ($this->reportService->countOpenReportsFromIp($reporterIp) >= self::MAX_PENDING_PER_IP) {
+			$this->fail(_T('report_error_too_many_open'), 429);
 			return;
 		}
 
@@ -279,7 +292,7 @@ class moduleMain extends abstractModuleMain {
 		$postUid = (int) $this->moduleContext->request->getParameter('postUid', 'GET', 0);
 		$post = $postUid > 0 ? $this->moduleContext->postRepository->getPostByUid($postUid) : false;
 
-		if (!$post || $post->isDeleted()) {
+		if (!$post || $post->isDeleted() || !$this->postIsReportableHere($post)) {
 			throw new BoardException(_T('report_error_post_not_found'));
 		}
 
@@ -402,6 +415,36 @@ class moduleMain extends abstractModuleMain {
 		}
 
 		return $this->reportPostPreview->render($post);
+	}
+
+	/**
+	 * Whether a post may be reported (and shown in the form) from this board: one on this board
+	 * or on a listed board. A post on an unlisted board is not found from elsewhere, so walking
+	 * post uids reveals nothing about unlisted boards.
+	 *
+	 * @param Post $post Post being reported.
+	 * @return bool
+	 */
+	private function postIsReportableHere(Post $post): bool {
+		// staff see every board; anyone may report on the board this page is on
+		if (isActiveStaffSession() || $post->getBoardUID() === $this->moduleContext->board->getBoardUID()) {
+			return true;
+		}
+
+		return in_array($post->getBoardUID(), $this->listedBoardUids(), true);
+	}
+
+	/**
+	 * Uids of the listed boards, read once per request.
+	 *
+	 * @return int[]
+	 */
+	private function listedBoardUids(): array {
+		// every listed board's uid
+		return $this->listedBoardUids ??= array_map(
+			static fn($board) => (int)$board->getBoardUID(),
+			$this->moduleContext->boardService->getAllListedBoards() ?? []
+		);
 	}
 
 	/** URL of the report form for a post, on the current board's live frontend. */

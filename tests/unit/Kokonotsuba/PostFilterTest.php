@@ -2,11 +2,9 @@
 
 namespace Koko\Tests\Unit\Kokonotsuba;
 
+use Koko\Tests\Framework\FilterCompiler;
 use Koko\Tests\Framework\TestCase;
-
-use function Kokonotsuba\libraries\bindPostFilterParameters;
-
-require_once KOKO_TEST_ROOT . '/code/Kokonotsuba/libraries/lib_filter.php';
+use Kokonotsuba\database\filter\postFilters;
 
 /**
  * The filters behind the manage-posts screen, and the browser one in particular.
@@ -18,22 +16,23 @@ require_once KOKO_TEST_ROOT . '/code/Kokonotsuba/libraries/lib_filter.php';
  */
 final class PostFilterTest extends TestCase {
 
-	/** @param array<string, mixed> $filters @return array{0: string, 1: array<string, mixed>} */
+	/**
+	 * The post filter conditions, as postFilters::rules()->apply() adds them to a builder.
+	 *
+	 * @param array<string, mixed> $filters Filter values.
+	 * @param bool $prefixColumn Whether the post columns sit behind the 'p' alias.
+	 * @return array{0: string, 1: array<string, mixed>} Condition SQL and its parameters.
+	 */
 	private function build(array $filters, bool $prefixColumn = false): array {
-		$query = 'SELECT * FROM posts WHERE 1=1';
-		$params = [];
-
-		bindPostFilterParameters($params, $query, $filters, $prefixColumn);
-
-		return [$query, $params];
+		return FilterCompiler::compile(postFilters::rules(), $filters, $prefixColumn ? 'p' : '', 'pflt');
 	}
 
 	public function testTheBrowserFilterIsAnEqualityNotAPrefixMatch(): void {
 		[$query, $params] = $this->build(['visitor_token_hash' => 'a3f9c1d2b4e60718']);
 
-		$this->assertStringContains('visitor_token_hash = :visitor_token_hash', $query);
-		$this->assertStringNotContains('visitor_token_hash LIKE', $query);
-		$this->assertSame('a3f9c1d2b4e60718', $params[':visitor_token_hash']);
+		$this->assertStringContains('`visitor_token_hash` = :pflt0', $query);
+		$this->assertStringNotContains('visitor_token_hash` LIKE', $query);
+		$this->assertSame('a3f9c1d2b4e60718', $params[':pflt0']);
 	}
 
 	/** The value is bound, never spliced into the statement. */
@@ -41,7 +40,7 @@ final class PostFilterTest extends TestCase {
 		[$query, $params] = $this->build(['visitor_token_hash' => "'; DROP TABLE posts; --"]);
 
 		$this->assertStringNotContains('DROP TABLE', $query);
-		$this->assertSame("'; DROP TABLE posts; --", $params[':visitor_token_hash']);
+		$this->assertSame("'; DROP TABLE posts; --", $params[':pflt0']);
 	}
 
 	/**
@@ -51,8 +50,8 @@ final class PostFilterTest extends TestCase {
 	public function testTheDisplayedHalfIsNotTreatedAsTheWholeTokenHash(): void {
 		[, $params] = $this->build(['visitor_token_hash' => 'a3f9c1d2']);
 
-		$this->assertSame('a3f9c1d2', $params[':visitor_token_hash']);
-		$this->assertNotSame('a3f9c1d2%', $params[':visitor_token_hash']);
+		$this->assertSame('a3f9c1d2', $params[':pflt0']);
+		$this->assertNotSame('a3f9c1d2%', $params[':pflt0']);
 	}
 
 	public function testAnAbsentBrowserFilterAddsNothing(): void {
@@ -77,7 +76,7 @@ final class PostFilterTest extends TestCase {
 	public function testTheBrowserFilterFollowsTheColumnPrefix(): void {
 		[$query] = $this->build(['visitor_token_hash' => 'a3f9c1d2b4e60718'], true);
 
-		$this->assertStringContains('p.visitor_token_hash = :visitor_token_hash', $query);
+		$this->assertStringContains('`p`.`visitor_token_hash` = :pflt0', $query);
 	}
 
 	/** It narrows alongside the address rather than replacing it. */
@@ -87,8 +86,8 @@ final class PostFilterTest extends TestCase {
 			'ip_address' => '192.168.1.5',
 		]);
 
-		$this->assertStringContains('visitor_token_hash = :visitor_token_hash', $query);
-		$this->assertStringContains('host LIKE :ip_like', $query);
-		$this->assertSame('a3f9c1d2b4e60718', $params[':visitor_token_hash']);
+		$this->assertStringContains('`visitor_token_hash` = :pflt0', $query);
+		$this->assertStringContains('`host` LIKE :pflt1', $query);
+		$this->assertSame('a3f9c1d2b4e60718', $params[':pflt0']);
 	}
 }

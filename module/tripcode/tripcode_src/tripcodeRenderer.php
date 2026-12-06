@@ -2,7 +2,7 @@
 
 namespace Kokonotsuba\Modules\tripcode;
 
-use function Puchiko\array\find_row_by_key_value;
+use function Puchiko\strings\sanitizeStr;
 
 class tripcodeRenderer {
 	/**
@@ -99,11 +99,11 @@ class tripcodeRenderer {
 			return '';
 		}
 
-		// Extract the capcode color
-		$capcodeColor = $capcode['color_hex'];
+		// Extract the capcode color, only a plain hex colour reaches the style attribute
+		$capcodeColor = preg_match('/^#?[0-9a-fA-F]{3,8}$/', (string)$capcode['color_hex']) ? $capcode['color_hex'] : 'inherit';
 	
-		// Extract the capcode text
-		$capcodeText = $capcode['cap_text'];
+		// Extract the capcode text, escaped, with % doubled: the result is used as a sprintf format
+		$capcodeText = str_replace('%', '%%', sanitizeStr((string)$capcode['cap_text']));
 	
 		// Wrap the name HTML and append capcode text, applying the capcode color
 		// %s is where the name goes
@@ -134,30 +134,47 @@ class tripcodeRenderer {
 		}
 	}
 
+	/**
+	 * The user capcode a post's trip earns: a secure row matches the secure trip, a regular
+	 * row the regular trip. A secure trip is checked first, as it is the one that took effect.
+	 *
+	 * @param string $tripcode Regular tripcode of the post.
+	 * @param string $secure_tripcode Secure tripcode of the post.
+	 * @return array|null The capcode row, or null.
+	 */
 	private function findUserCapcode(string $tripcode, string $secure_tripcode): ?array {
-		// check for a regular tripcode in the userCapcodes array
-		$capcodeRow = find_row_by_key_value($this->userCapcodes(), 'tripcode', $tripcode);
+		$rows = $this->userCapcodes();
 
-		// if no matching tripcode entry is found, stop here and return null
-		if (!$capcodeRow) {
+		// secure rows are keyed on the secure trip
+		$secureRow = $this->findCapcodeRow($rows, $secure_tripcode, true);
+		if ($secureRow !== null) {
+			return $secureRow;
+		}
+
+		// regular rows on the regular trip
+		return $this->findCapcodeRow($rows, $tripcode, false);
+	}
+
+	/**
+	 * First row with this trip and this secure flag.
+	 *
+	 * @param array $rows Capcode rows.
+	 * @param string $trip Trip to match exactly.
+	 * @param bool $isSecure Which kind of row to match.
+	 * @return array|null
+	 */
+	private function findCapcodeRow(array $rows, string $trip, bool $isSecure): ?array {
+		// an empty trip never matches
+		if ($trip === '') {
 			return null;
 		}
 
-		// the capcode entry was found, so extract its relevant data
-		$isSecure = !empty($capcodeRow['is_secure']); // flag indicating if this tripcode is secure
-		$tripcodeFromCapcode = $capcodeRow['tripcode']; // the stored tripcode value from the capcode entry
-
-		// if this capcode is marked as secure and the provided secure_tripcode matches it, it's valid
-		if ($isSecure && $secure_tripcode === $tripcodeFromCapcode) {
-			return $capcodeRow;
+		foreach ($rows as $row) {
+			if ($row['tripcode'] === $trip && !empty($row['is_secure']) === $isSecure) {
+				return $row;
+			}
 		}
 
-		// if this capcode is not secure and the provided regular tripcode matches, it's valid
-		if (!$isSecure && $tripcode === $tripcodeFromCapcode) {
-			return $capcodeRow;
-		}
-
-		// if none of the above conditions match, the capcode is not valid for this user
 		return null;
 	}
 

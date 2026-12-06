@@ -251,6 +251,8 @@ $fuzzer->target(
 					configSchema::TYPE_BOOL  => is_bool($value),
 					configSchema::TYPE_INT   => is_int($value),
 					configSchema::TYPE_ARRAY => is_array($value),
+					// a select keeps its option's own type, int keys included
+					configSchema::TYPE_SELECT => configSchema::matchOption($configFields[$dotpath], $value) === $value,
 					default                  => is_string($value),
 				};
 

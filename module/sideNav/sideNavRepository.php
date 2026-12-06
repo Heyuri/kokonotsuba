@@ -18,12 +18,22 @@ class sideNavRepository extends baseRepository {
 
 	/** @return array<int, array{id: int, title: string, kind: string, sort_order: int}> */
 	public function getGroups(): array {
-		return $this->queryAll("SELECT id, title, kind, sort_order FROM {$this->table} ORDER BY sort_order, id");
+		// every group in display order
+		return $this->from()
+			->select('id', 'title', 'kind', 'sort_order')
+			->orderBy('sort_order')
+			->orderBy('id')
+			->get();
 	}
 
 	/** @return array<int, array{id: int, label: string, url: string, slug: string, source: ?string, hidden: int, group_id: int, sort_order: int}> */
 	public function getLinks(): array {
-		return $this->queryAll("SELECT id, label, url, slug, source, hidden, group_id, sort_order FROM {$this->linkTable} ORDER BY sort_order, id");
+		// every link in display order
+		return $this->from($this->linkTable)
+			->select('id', 'label', 'url', 'slug', 'source', 'hidden', 'group_id', 'sort_order')
+			->orderBy('sort_order')
+			->orderBy('id')
+			->get();
 	}
 
 	/** @return array<int, array> groups in order, each with its links in order under 'links' */
@@ -57,29 +67,35 @@ class sideNavRepository extends baseRepository {
 
 	/** @param array{label: string, url: string, slug: string, source: ?string, hidden: int} $link */
 	public function addLink(array $link, int $groupId, int $sortOrder): void {
-		$this->query(
-			"INSERT INTO {$this->linkTable} (label, url, slug, source, hidden, group_id, sort_order) VALUES (:label, :url, :slug, :source, :hidden, :group_id, :sort_order)",
-			$this->linkParams($link, $groupId, $sortOrder)
-		);
+		// store the link under its group
+		$this->from($this->linkTable)->insert($this->linkRow($link, $groupId, $sortOrder));
 	}
 
 	/** @param array{label: string, url: string, slug: string, source: ?string, hidden: int} $link */
 	public function updateLink(int $id, array $link, int $groupId, int $sortOrder): void {
-		$this->query(
-			"UPDATE {$this->linkTable} SET label = :label, url = :url, slug = :slug, source = :source, hidden = :hidden, group_id = :group_id, sort_order = :sort_order WHERE id = :id",
-			$this->linkParams($link, $groupId, $sortOrder) + [':id' => $id]
-		);
+		// overwrite every field of the link
+		$this->from($this->linkTable)
+			->where('id', $id)
+			->update($this->linkRow($link, $groupId, $sortOrder));
 	}
 
-	private function linkParams(array $link, int $groupId, int $sortOrder): array {
+	/**
+	 * Column values of a link row.
+	 *
+	 * @param array $link Link fields (label, url, slug, source, hidden).
+	 * @param int $groupId Owning group id.
+	 * @param int $sortOrder Position inside the group.
+	 * @return array<string, mixed> column => value
+	 */
+	private function linkRow(array $link, int $groupId, int $sortOrder): array {
 		return [
-			':label' => $link['label'],
-			':url' => $link['url'],
-			':slug' => (string) ($link['slug'] ?? ''),
-			':source' => $link['source'],
-			':hidden' => (int) $link['hidden'],
-			':group_id' => $groupId,
-			':sort_order' => $sortOrder,
+			'label' => $link['label'],
+			'url' => $link['url'],
+			'slug' => (string) ($link['slug'] ?? ''),
+			'source' => $link['source'],
+			'hidden' => (int) $link['hidden'],
+			'group_id' => $groupId,
+			'sort_order' => $sortOrder,
 		];
 	}
 
@@ -88,7 +104,8 @@ class sideNavRepository extends baseRepository {
 		if (!$ids) {
 			return;
 		}
-		$in = $this->buildInClause($ids);
-		$this->query("DELETE FROM {$this->linkTable} WHERE id IN {$in}", array_values($ids));
+
+		// drop the listed links
+		$this->from($this->linkTable)->whereIn('id', $ids)->delete();
 	}
 }

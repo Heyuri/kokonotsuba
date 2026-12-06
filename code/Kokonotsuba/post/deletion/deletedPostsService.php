@@ -1063,6 +1063,29 @@ class deletedPostsService {
 	 * @param int $deletedPostId Deletion record ID to remove.
 	 * @return void
 	 */
+	/**
+	 * Remove a closed (restored) deletion record and log it. An open record is refused: removing
+	 * it would silently bring the post back without a restore.
+	 *
+	 * @param int $deletedPostId Deletion record ID.
+	 * @return void
+	 * @throws BoardException When the record does not exist or is still open.
+	 */
+	public function removeClosedEntry(int $deletedPostId): void {
+		// the record, which must exist
+		$entry = $this->getDeletedPostRowById($deletedPostId)
+			?? throw new BoardException('Record not found.', 404);
+
+		// only records of finished deletions may go
+		if ($entry->isOpen()) {
+			throw new BoardException('Only restored records can be deleted. Restore or purge the post first.');
+		}
+
+		$this->removeEntry($deletedPostId);
+
+		$this->logAction("Deleted the restore record of post No.{$entry->getNumber()}", $entry->getBoardUID(), actionType::POST_RESTORE);
+	}
+
 	public function removeEntry(int $deletedPostId): void {
 		// run transaction
 		$this->inTransaction(function() use($deletedPostId) {

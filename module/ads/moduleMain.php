@@ -2,6 +2,8 @@
 
 namespace Kokonotsuba\Modules\ads;
 
+use Kokonotsuba\post\textFormat;
+
 require_once __DIR__ . '/adEntry.php';
 require_once __DIR__ . '/adRepository.php';
 require_once __DIR__ . '/adsActionType.php';
@@ -164,7 +166,7 @@ class moduleMain extends abstractModuleMain {
 			'{$POST_POSITION}'              => 'AD',
 			'{$SUB}'                        => '',
 			'{$NAME_TEXT}'                  => '',
-			'{$NAME}'                       => generatePostNameHtml($this->moduleContext->moduleEngine, $name, '', '', '', '', false),
+			'{$NAME}'                       => generatePostNameHtml($this->moduleContext->moduleEngine, $name, '', '', '', '', false, textFormat::LEGACY_HTML),
 			'{$NOW}'                        => $now,
 			'{$POSTER_HASH}'                => '',
 			'{$POSTER_HASH_COUNT}'          => '',

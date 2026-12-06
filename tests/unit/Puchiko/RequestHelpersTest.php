@@ -6,6 +6,8 @@ use Koko\Tests\Framework\TestCase;
 
 use function Puchiko\request\absoluteUrl;
 use function Puchiko\request\isDirectRequestFor;
+use function Puchiko\request\isHttpUrl;
+use function Puchiko\request\rootRelativeUrl;
 
 /**
  * Unit tests for the Puchiko\request helpers.
@@ -82,5 +84,27 @@ final class RequestHelpersTest extends TestCase {
 		$this->assertFalse(isDirectRequestFor($backend, ['SCRIPT_FILENAME' => '/var/www/html/kokonotsuba/boards/b/koko.php']));
 		$this->assertFalse(isDirectRequestFor($backend, ['SCRIPT_FILENAME' => '']));
 		$this->assertFalse(isDirectRequestFor($backend, []));
+	}
+
+	public function testIsHttpUrlAcceptsWebLinks(): void {
+		$this->assertTrue(isHttpUrl('https://example.com'));
+		$this->assertTrue(isHttpUrl('HTTP://example.com/a?b=c'));
+	}
+
+	public function testIsHttpUrlRefusesScriptSchemes(): void {
+		$this->assertFalse(isHttpUrl('javascript://x/%0Aalert(document.domain)'));
+		$this->assertFalse(isHttpUrl('JaVaScRiPt://x/%0Aalert(1)'));
+		$this->assertFalse(isHttpUrl('data://text/html,<script>alert(1)</script>'));
+		$this->assertFalse(isHttpUrl('vbscript://x/msgbox'));
+		$this->assertFalse(isHttpUrl('ftp://example.com/file'));
+		$this->assertFalse(isHttpUrl('not a url'));
+	}
+
+	public function testRootRelativeUrlNeverAddsAHost(): void {
+		$this->assertSame('/boards/test/koko.php?load=banner', rootRelativeUrl('koko.php?load=banner', '/boards/test/koko.php'));
+		$this->assertSame('/boards/test/', rootRelativeUrl('/boards/test/', '/koko.php'));
+		$this->assertSame('//cdn.example/x.png', rootRelativeUrl('//cdn.example/x.png', '/koko.php'));
+		$this->assertSame('https://example.net/x', rootRelativeUrl('https://example.net/x', '/koko.php'));
+		$this->assertSame('/koko.php', rootRelativeUrl('koko.php', 'koko.php'));
 	}
 }

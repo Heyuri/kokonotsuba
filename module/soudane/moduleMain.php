@@ -7,6 +7,7 @@ use Kokonotsuba\cache\thread_fragment\threadFragments;
 use Kokonotsuba\ban\banCheckpoint;
 use Kokonotsuba\error\BoardException;
 use Kokonotsuba\ip\ipAnonymizer;
+use Kokonotsuba\ip\ipNetwork;
 use Kokonotsuba\database\databaseConnection;
 use Kokonotsuba\module_classes\abstractModuleMain;
 use Kokonotsuba\module_classes\traits\BanCheckpointTrait;
@@ -274,19 +275,16 @@ class moduleMain extends abstractModuleMain {
 			$this->assertNotBanned(banCheckpoint::SOUDANE);
 		}
 
-		// Validate that the post exists and get the poster's IP
-		$posterHost = $this->moduleContext->postRepository->resolveHostFromPostUid((int) $postUid);
-		if ($posterHost === null) {
+		// the post, deleted ones excluded: nobody scores or votes on what readers cannot see
+		$post = $this->moduleContext->postRepository->getPostByUid((int) $postUid);
+		if ($post === false) {
 			throw new BoardException(_T('error_post_not_found'));
 		}
 
-		// Prevent users from voting on their own posts
 		$ip = $this->moduleContext->request->userIp();
-		if ($posterHost === (string) $ip) {
-			renderJsonErrorPage(_T('soudane_vote_own_post'));
-		}
 
-		// If the type is 'score', calculate and output the score, then exit
+		// A score is the same answer for everyone; the own-post check runs only for votes, so a
+		// score request cannot be used to ask whether a post came from the caller's address
 		if ($type === 'score') {
 			$scoreValue = $this->getScore($postUid);
 			$scoreText = _T('score_pre_text', $scoreValue);
@@ -294,15 +292,22 @@ class moduleMain extends abstractModuleMain {
 			exit;
 		}
 
+		// Prevent users from voting on their own posts
+		if ($post->getIp() === (string) $ip) {
+			renderJsonErrorPage(_T('soudane_vote_own_post'));
+		}
+
 		// Load existing votes for the post and type
 		$log = $this->loadVotes($postUid, $type);
 
 		$yeahIPs = !empty($log) ? array_column($log, 'ip_address') : [];
 
-		// An IP stored before anonymization appears raw; afterwards it appears as its salted
-		// hash. Check every form so the toggle works either way.
+		// one vote per network: an IPv6 voter is filed under their /64, which they cannot rotate out of
 		$ipStr = (string) $ip;
-		$forms = ipAnonymizer::fromSettings()->storedForms($ipStr);
+		$voterKey = ipNetwork::networkAddress($ipStr);
+
+		// every stored form this voter may have: raw or anonymized, network key or a pre-/64 address
+		$forms = $this->voterForms($ipStr, $voterKey);
 
 		// Check if the current IP has already voted; if so, remove the vote (toggle off)
 		if (array_intersect($forms, $yeahIPs) !== []) {
@@ -310,13 +315,13 @@ class moduleMain extends abstractModuleMain {
 			$yeahIPs = array_values(array_filter($yeahIPs, fn($v) => !in_array($v, $forms, true)));
 
 			// Remove the vote using the service
-			$this->soudaneService->removeVote($postUid, $ipStr, $type);
+			$this->removeVoterVotes((int) $postUid, $ipStr, $voterKey, $type);
 		} else {
 			// add to yeah IPs so we can render changes upon a new vote right away
-			$yeahIPs[] = $ip;
+			$yeahIPs[] = $voterKey;
 
 			// Save the new vote using the service
-			$this->soudaneService->addVote($postUid, $ip, $type);
+			$this->soudaneService->addVote($postUid, $voterKey, $type);
 		}
 
 		// the count is drawn into the post, so the thread's cached markup is stale
@@ -331,5 +336,39 @@ class moduleMain extends abstractModuleMain {
 		}
 
 		echo $buttonText;
+	}
+
+	/**
+	 * Every stored form of a voter's key: raw and anonymized, for the network key and for the
+	 * full address that votes were filed under before keys moved to the /64.
+	 *
+	 * @param string $ip The voter's address.
+	 * @param string $voterKey The voter's network address.
+	 * @return string[]
+	 */
+	private function voterForms(string $ip, string $voterKey): array {
+		$anonymizer = ipAnonymizer::fromSettings();
+
+		// both keys, each raw or hashed
+		return array_values(array_unique(array_merge($anonymizer->storedForms($voterKey), $anonymizer->storedForms($ip))));
+	}
+
+	/**
+	 * Toggle a voter's vote off, wherever it was filed.
+	 *
+	 * @param int $postUid The post voted on.
+	 * @param string $ip The voter's address (key of votes cast before the /64 change).
+	 * @param string $voterKey The voter's network address.
+	 * @param string $type Vote type.
+	 * @return void
+	 */
+	private function removeVoterVotes(int $postUid, string $ip, string $voterKey, string $type): void {
+		// the vote under the network key
+		$this->soudaneService->removeVote($postUid, $voterKey, $type);
+
+		// an older vote under the full address
+		if ($ip !== $voterKey) {
+			$this->soudaneService->removeVote($postUid, $ip, $type);
+		}
 	}
 }

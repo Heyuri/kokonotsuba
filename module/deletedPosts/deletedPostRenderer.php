@@ -26,7 +26,7 @@ use function Kokonotsuba\libraries\html\drawDeletedPostsFilterForm;
 use function Kokonotsuba\libraries\getCsrfHiddenInput;
 use function Kokonotsuba\libraries\_T;
 use function Kokonotsuba\libraries\searchBoardArrayForBoard;
-use function Kokonotsuba\libraries\getFiltersFromRequest;
+use Kokonotsuba\database\filter\deletedPostFilters;
 use function Puchiko\strings\buildSmartQuery;
 use function Puchiko\strings\sanitizeStr;
 
@@ -633,7 +633,9 @@ class deletedPostRenderer {
 		$defaultFilters = $this->getDefaultFilters();
 
 		// read filters from request (handles redirect on form submission)
-		$filters = getFiltersFromRequest($baseUrl, $isSubmission, $defaultFilters, $this->request);
+		$filterRules = deletedPostFilters::rules();
+		$filters = $filterRules->fromRequest($this->request, $defaultFilters);
+		$filterRules->redirectIfSubmitted($baseUrl, $isSubmission, $defaultFilters, $filters);
 
 		// strip ip_address if user lacks permission
 		$canViewIp = false;

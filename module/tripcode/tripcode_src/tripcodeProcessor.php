@@ -5,7 +5,10 @@ namespace Kokonotsuba\Modules\tripcode;
 use Kokonotsuba\error\BoardException;
 use Kokonotsuba\userRole;
 use function Kokonotsuba\libraries\_T;
+use function Kokonotsuba\libraries\containsFakeTripSymbol;
 use function Kokonotsuba\libraries\generateTripcode;
+use function Kokonotsuba\libraries\markFraudsterName;
+use function Kokonotsuba\libraries\stripNameControls;
 
 class tripcodeProcessor {
 
@@ -20,12 +23,12 @@ class tripcodeProcessor {
 	 *                             asked for this way by too low a role is refused outright.
 	 */
 	public function apply(string &$name, string &$tripcode, string &$secure_tripcode, string &$capcode, userRole $roleLevel, string $capcodeInput = ''): void {
-		// Check for fraud symbols in the name and append " (fraudster)" if found
-		if ($this->containsFraudSymbol($name)) {
-			$name .= " (fraudster)";
+		// no bidi or zero-width tricks in a displayed name
+		$name = stripNameControls($name);
 
-			// replace symbols for good measure
-			$name = $this->replaceFullWithHollow($name);
+		// a name faking a trip or capcode is marked as such
+		if (containsFakeTripSymbol($name)) {
+			$name = markFraudsterName($name);
 
 			// no trip for a fraudster, and never the unhashed password in its place
 			$tripcode = '';
@@ -58,26 +61,6 @@ class tripcodeProcessor {
 
 	}
 
-	// Check if name contains fraud symbols
-	private function containsFraudSymbol(string $name): bool {
-		return preg_match('/[◆◇♢♦⟡★]/u', $name);
-	}
-
-	private function replaceFullWithHollow(string $text) {
-	    // Define the replacements in an associative array
-	    $replacements = [
-	        '★' => '☆',  // Full star to hollow star
-	        '♦' => '♢',  // Full diamond to hollow diamond
-	        '◆' => '◇'  // Full black diamond to hollow diamond
-	    ];
-
-	    // Replace full symbols with hollow ones
-	    foreach ($replacements as $full => $hollow) {
-	        $text = str_replace($full, $hollow, $text);
-	    }
-
-	    return $text;
-	}
 
 	/** An explicit "## Mod" from someone who is not one is an error, not a tripcode. */
 	private function assertCapcodeAllowed(string $capcodeInput, userRole $roleLevel): void {

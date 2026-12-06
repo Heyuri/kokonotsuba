@@ -52,8 +52,11 @@ class noteRepository extends baseRepository {
 	 * @return bool True if the note is owned by the account.
 	 */
 	public function noteOwnedByAccount(int $accountId, int $noteId): bool {
-		$query = "SELECT 1 FROM {$this->table} WHERE id = :note_id AND added_by = :account_id";
-		return $this->queryValue($query, [':note_id' => $noteId, ':account_id' => $accountId]) === 1;
+		// the note exists and was added by the account
+		return $this->from()
+			->where('id', $noteId)
+			->where('added_by', $accountId)
+			->exists();
 	}
 
 	/**

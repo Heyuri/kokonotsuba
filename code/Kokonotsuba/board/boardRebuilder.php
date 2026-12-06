@@ -123,6 +123,9 @@ class boardRebuilder {
 			$this->threadService->countDeletedPostsIn([$thread]);
 		}
 
+		// a page past the last is refused before anything is rendered or cached
+		$this->assertThreadPageExists($thread, $page, $repliesPerPage);
+
 		$cachedBlock = $cache?->get($uid, $variant, threadFragmentCache::stampFor($thread));
 
 		$threadData = $cachedBlock !== null
@@ -265,6 +268,30 @@ class boardRebuilder {
 		if ($threads !== [] && $this->fragmentCache(true) !== null) {
 			// index fragments are shared by every reader, so draw them with the index template
 			$this->withIndexTemplate(fn() => $this->renderThreadsToPteVals($threads, $this->buildPteVals(false), false, false, true));
+		}
+	}
+
+	/**
+	 * Refuse a thread page number past the thread's last page, so a page number cannot mint a
+	 * new cache file (or render) per value.
+	 *
+	 * @param Thread $thread Thread row.
+	 * @param ?int $page Requested page, null for the unpaged view.
+	 * @param int $repliesPerPage Replies per page.
+	 * @return void
+	 * @throws BoardException 404 when the page does not exist.
+	 */
+	private function assertThreadPageExists(Thread $thread, ?int $page, int $repliesPerPage): void {
+		// the unpaged view and page 1 always exist
+		if ($page === null || $page <= 1) {
+			return;
+		}
+
+		// totalPosts includes OP; last reply position = totalPosts - 1
+		$lastPage = getPageForPostPosition($thread->getPostCount() - 1, $repliesPerPage);
+
+		if ($page > $lastPage) {
+			throw new BoardException(_T('page_not_found'), 404);
 		}
 	}
 

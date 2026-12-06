@@ -306,18 +306,43 @@ testCase('spraying usernames from one IP still locks out', function () use ($rep
 	assertTrueValue($service->getLockoutSeconds('e', '10.0.0.7') > 0, 'the per-IP counter did not lock the sprayer out');
 });
 
-testCase('a successful login lifts the lockout', function () use ($repository, $reset) {
+testCase('a successful login lifts the lockout', function () use ($repository, $reset, $accountId) {
 	$reset();
 	$service = new loginAttemptService($repository, new loginAttemptPolicy(3, 900, 30, 3600), new loginAttemptPolicy(15, 900, 30, 3600));
 
-	$repository->recordFailure('Mod', null, '10.0.0.1', 'agent');
-	$repository->recordFailure('Mod', null, '10.0.0.1', 'agent');
-	$repository->recordFailure('Mod', null, '10.0.0.1', 'agent');
-	assertTrueValue($service->getLockoutSeconds('Mod', '10.0.0.1') > 0, 'the account was not locked out to begin with');
+	$repository->recordFailure('Mod', $accountId, '10.0.0.1', 'agent');
+	$repository->recordFailure('Mod', $accountId, '10.0.0.1', 'agent');
+	$repository->recordFailure('Mod', $accountId, '10.0.0.1', 'agent');
+	assertTrueValue($service->getLockoutSeconds('Mod', '10.0.0.1', $accountId) > 0, 'the account was not locked out to begin with');
 
-	$service->recordSuccess('Mod', '10.0.0.1');
+	$service->recordSuccess('Mod', $accountId);
 
-	assertSameValue(0, $service->getLockoutSeconds('Mod', '10.0.0.1'), 'the lockout survived a successful login');
+	assertSameValue(0, $service->getLockoutSeconds('Mod', '10.0.0.1', $accountId), 'the lockout survived a successful login');
+});
+
+testCase('spellings the collation folds onto one account share its counter', function () use ($repository, $reset, $accountId) {
+	$reset();
+	$service = new loginAttemptService($repository, new loginAttemptPolicy(3, 900, 30, 3600), new loginAttemptPolicy(15, 900, 30, 3600));
+
+	// three accented variants, each resolved by the database to the same account
+	foreach (['Mód', 'Möd', 'Mòd'] as $spelling) {
+		$repository->recordFailure($spelling, $accountId, '10.0.0.1', 'agent');
+	}
+
+	assertTrueValue($service->getLockoutSeconds('Mōd', '10.0.0.2', $accountId) > 0, 'a fresh spelling got a fresh allowance');
+});
+
+testCase('logging in to one account does not reset the IP counter for others', function () use ($repository, $reset, $accountId) {
+	$reset();
+	$service = new loginAttemptService($repository, new loginAttemptPolicy(10, 900, 30, 3600), new loginAttemptPolicy(3, 900, 30, 3600));
+
+	foreach (['a', 'b', 'c'] as $username) {
+		$repository->recordFailure($username, null, '10.0.0.7', 'agent');
+	}
+
+	$service->recordSuccess('Mod', $accountId);
+
+	assertTrueValue($service->getLockoutSeconds('d', '10.0.0.7') > 0, 'a login to another account cleared the spray');
 });
 
 // ---------------------------------------------------------------------------

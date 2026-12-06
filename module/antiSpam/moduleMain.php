@@ -6,6 +6,7 @@ require_once __DIR__ . '/antiSpamRepository.php';
 require_once __DIR__ . '/antiSpamService.php';
 require_once __DIR__ . '/antiSpamLib.php';
 
+use Kokonotsuba\ip\ipNetwork;
 use Kokonotsuba\action_log\actionLogReferences;
 use Kokonotsuba\ban\banCheckpoint;
 use Kokonotsuba\error\BoardException;
@@ -15,6 +16,9 @@ use Kokonotsuba\ip\IPAddress;
 use Kokonotsuba\module_classes\abstractModuleMain;
 use Kokonotsuba\Modules\antiSpam\antiSpamService;
 
+use function Puchiko\regex\isValidRegex;
+use function Puchiko\regex\regexMatchesOrFails;
+use function Puchiko\regex\wrapRegexBody;
 use function Kokonotsuba\libraries\_T;
 use function Kokonotsuba\Modules\antiSpam\getAntiSpamService;
 use function Puchiko\json\renderJsonErrorPage;
@@ -237,8 +241,9 @@ class moduleMain extends abstractModuleMain {
 	private function banUser(string $reason, int $durationSeconds, bool $isMute = false): ?int {
 		$expires = $this->moduleContext->request->getRequestTime() + $durationSeconds;
 
+		// an IPv6 poster is banned on the whole /64 they could rotate through
 		$banId = $this->getBanService()->fileBan(
-			(string) $this->moduleContext->request->userIp(),
+			ipNetwork::banPatternFor((string) $this->moduleContext->request->userIp()),
 			GLOBAL_BOARD_UID,
 			[banCheckpoint::POST->value],
 			$expires,
@@ -257,9 +262,36 @@ class moduleMain extends abstractModuleMain {
 		return $banId;
 	}
 
+	/**
+	 * Match a regex rule. A pattern that does not compile (saved before patterns were checked) is
+	 * skipped and logged; an engine error on the posted text counts as a match.
+	 *
+	 * @param string $value Field value.
+	 * @param string $body Pattern without delimiters.
+	 * @param bool $caseSensitive Whether case matters.
+	 * @return bool
+	 */
+	private function matchesRegexRule(string $value, string $body, bool $caseSensitive): bool {
+		// delimiters and flags
+		$pattern = wrapRegexBody($body, $caseSensitive ? 'u' : 'iu');
+
+		// a broken stored pattern must not block every post
+		if (!isValidRegex($pattern)) {
+			error_log('antiSpam: skipping a rule whose pattern does not compile: ' . $pattern);
+			return false;
+		}
+
+		return regexMatchesOrFails($pattern, $value);
+	}
+
 	private function matchesRule(string $value, array $rule): bool {
 		// Extract pattern from rule
 		$pattern = $rule['pattern'];
+
+		// regex rules fold case with the i flag: lowercasing a pattern would turn \D into \d
+		if ($rule['match_type'] === 'regex') {
+			return $this->matchesRegexRule($value, $pattern, (bool)$rule['case_sensitive']);
+		}
 
 		// Normalize case if rule is not case-sensitive
 		if(!$rule['case_sensitive']){
@@ -268,22 +300,13 @@ class moduleMain extends abstractModuleMain {
 		}
 
 		// normalize spacing for non-regex rules
-		if ($rule['match_type'] !== 'regex') {
-			$value = $this->normalizeField($value);
-		}
+		$value = $this->normalizeField($value);
 
 		// Apply matching strategy
 		switch($rule['match_type']){
 			case 'exact':
 				// Value must exactly match the pattern
 				return $value === $pattern;
-				break;
-			case 'regex':
-				// wrapped pattern with delimiters
-				$pattern = '/' . str_replace('/', '\/', $pattern) . '/u';
-
-				// Treat pattern as raw regex (admin responsibility)
-				return preg_match($pattern, $value) === 1;
 				break;
 			case 'fuzzy':
 				// Fuzzy matching requires a maximum allowed distance

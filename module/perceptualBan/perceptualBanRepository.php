@@ -4,6 +4,7 @@ namespace Kokonotsuba\Modules\perceptualBan;
 
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
+use Kokonotsuba\database\query\sql;
 
 class perceptualBanRepository extends baseRepository {
 	public function __construct(
@@ -24,21 +25,17 @@ class perceptualBanRepository extends baseRepository {
 	 * @return array Matching rows sorted by distance
 	 */
 	public function findMatchingBans(int $hashInt, int $threshold): array {
-		$query = "
-			SELECT id, phash, phash_hex, BIT_COUNT(phash ^ :hash) AS distance
-			FROM {$this->table}
-			WHERE BIT_COUNT(phash ^ :hash2) <= :threshold
-			ORDER BY distance ASC
-			LIMIT 1
-		";
+		// hamming distance between the stored and given hash
+		$distance = sql::fn('BIT_COUNT', sql::op('phash', '^', sql::value($hashInt)));
 
-		$params = [
-			':hash' => $hashInt,
-			':hash2' => $hashInt,
-			':threshold' => $threshold,
-		];
-
-		return $this->queryAll($query, $params);
+		// closest ban within the threshold
+		return $this->from()
+			->select('id', 'phash', 'phash_hex')
+			->selectAs($distance, 'distance')
+			->where($distance, '<=', $threshold)
+			->orderBy('distance', 'ASC')
+			->limit(1)
+			->get();
 	}
 
 	/**
@@ -64,19 +61,20 @@ class perceptualBanRepository extends baseRepository {
 	 * @return array Ban rows ordered newest-first
 	 */
 	public function getEntries(int $limit, int $offset, ?int $entryId = null): array {
-		$where = $entryId === null ? '' : 'WHERE pb.id = :id';
-		$query = "
-			SELECT pb.*, a.username AS added_by_username
-			FROM {$this->table} pb
-			LEFT JOIN {$this->accountTable} a ON a.id = pb.added_by
-			{$where}
-			ORDER BY pb.id DESC
-		";
+		// ban rows with the adder's name, newest first
+		$query = $this->from($this->table, 'pb')
+			->select('pb.*')
+			->selectAs('a.username', 'added_by_username')
+			->leftJoin($this->accountTable, 'a', 'a.id', '=', 'pb.added_by')
+			->orderBy('pb.id', 'DESC')
+			->limit($limit, $offset);
 
-		$params = $entryId === null ? [] : [':id' => $entryId];
-		$this->paginate($query, $params, $limit, $offset);
+		// narrow to one entry when asked
+		if ($entryId !== null) {
+			$query->where('pb.id', $entryId);
+		}
 
-		return $this->queryAll($query, $params);
+		return $query->get();
 	}
 
 	/**
@@ -85,7 +83,14 @@ class perceptualBanRepository extends baseRepository {
 	 * @return int Total count
 	 */
 	public function getTotalEntries(?int $entryId = null): int {
-		return $entryId === null ? $this->count() : $this->count('id = :id', [':id' => $entryId]);
+		$query = $this->from();
+
+		// one entry when an id is given
+		if ($entryId !== null) {
+			$query->where('id', $entryId);
+		}
+
+		return $query->count();
 	}
 
 	/**

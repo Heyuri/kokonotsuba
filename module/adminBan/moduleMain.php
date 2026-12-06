@@ -17,7 +17,7 @@ use Kokonotsuba\module_classes\traits\listeners\BelowCommentListenerTrait;
 use Kokonotsuba\module_classes\traits\listeners\PostsPrefetchListenerTrait;
 use Kokonotsuba\module_classes\traits\listeners\FormFuncsListenerTrait;
 use Kokonotsuba\module_classes\traits\listeners\ModuleHeaderListenerTrait;
-use Kokonotsuba\module_classes\traits\listeners\RegistBeginListenerTrait;
+use Kokonotsuba\module_classes\traits\listeners\RegistGateListenerTrait;
 
 use function Kokonotsuba\libraries\_T;
 use function Kokonotsuba\libraries\getCsrfHiddenInput;
@@ -42,7 +42,7 @@ class moduleMain extends abstractModuleMain {
 	use PostsPrefetchListenerTrait;
 	use FormFuncsListenerTrait;
 	use ModuleHeaderListenerTrait;
-	use RegistBeginListenerTrait;
+	use RegistGateListenerTrait;
 
 	private banImagePicker $banImagePicker;
 	private ?bannedPostPreview $bannedPostPreview = null;
@@ -83,7 +83,7 @@ class moduleMain extends abstractModuleMain {
 			$this->getModulePageURL([], false, true)
 		);
 
-		$this->listenRegistBegin('onRegistBegin');
+		$this->listenRegistGate('onRegistGate');
 		$this->listenPostsPrefetch('onPrefetchPublicReasons');
 		$this->listenBelowComment('onRenderPublicBanNotice');
 		$this->listenModuleHeader('onGenerateModuleHeader');
@@ -91,7 +91,7 @@ class moduleMain extends abstractModuleMain {
 	}
 
 	/** Posting is a checkpoint like any other; this is where it is entered. */
-	public function onRegistBegin(array &$registInfo): void {
+	public function onRegistGate(array &$registInfo): void {
 		$this->assertNotBanned(banCheckpoint::POST, null, $registInfo['ip'] ?? null);
 	}
 

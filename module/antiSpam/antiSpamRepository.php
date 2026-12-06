@@ -4,6 +4,8 @@ namespace Kokonotsuba\Modules\antiSpam;
 
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
+use Kokonotsuba\database\query\conditionGroup;
+use Kokonotsuba\database\query\queryBuilder;
 
 /** Repository for spam string filter rules. */
 class antiSpamRepository extends baseRepository {
@@ -33,30 +35,73 @@ class antiSpamRepository extends baseRepository {
 		bool $hasFilenames = false,
 		bool $isOp = false
 	): false|array {
-		$query = "
-			SELECT *
-				FROM {$this->table}
-			WHERE is_active = 1
-			  AND (apply_op_only = 0 OR :is_op = 1)
-			  AND (
-				(apply_subject = 1 AND :subject IS NOT NULL) OR
-				(apply_comment = 1 AND :comment IS NOT NULL) OR
-				(apply_name = 1 AND :name IS NOT NULL) OR
-				(apply_email = 1 AND :email IS NOT NULL) OR
-				(apply_filename = 1 AND :has_filenames = 1)
-			  )
-		";
+		// apply_* flags of the fields this post actually has
+		$flags = $this->presentFieldFlags($subject, $comment, $name, $email, $hasFilenames);
 
-		$params = [
-			':subject' => $subject,
-			':comment' => $comment,
-			':name' => $name,
-			':email' => $email,
-			':has_filenames' => $hasFilenames,
-			':is_op' => $isOp,
+		// no field to test: no rule can apply
+		if ($flags === []) {
+			return [];
+		}
+
+		$query = $this->from()->where('is_active', 1);
+
+		// op-only rules are skipped for replies
+		if (!$isOp) {
+			$query->where('apply_op_only', 0);
+		}
+
+		// a rule applies when it covers any present field
+		return $query->whereGroup(fn(conditionGroup $group) => $this->anyFlagSet($group, $flags))->get();
+	}
+
+	/**
+	 * apply_* columns of the post fields that are present.
+	 *
+	 * @param string|null $subject      Subject or null.
+	 * @param string|null $comment      Comment or null.
+	 * @param string|null $name         Name or null.
+	 * @param string|null $email        Email or null.
+	 * @param bool        $hasFilenames Whether the post has files.
+	 * @return string[] Flag column names.
+	 */
+	private function presentFieldFlags(?string $subject, ?string $comment, ?string $name, ?string $email, bool $hasFilenames): array {
+		// flag column => whether its field is present
+		$present = [
+			'apply_subject' => $subject !== null,
+			'apply_comment' => $comment !== null,
+			'apply_name' => $name !== null,
+			'apply_email' => $email !== null,
+			'apply_filename' => $hasFilenames,
 		];
 
-		return $this->queryAll($query, $params);
+		return array_keys(array_filter($present));
+	}
+
+	/**
+	 * OR together "flag = 1" for each column.
+	 *
+	 * @param conditionGroup $group Group to fill.
+	 * @param string[]       $flags Flag column names.
+	 * @return void
+	 */
+	private function anyFlagSet(conditionGroup $group, array $flags): void {
+		// flag1 = 1 OR flag2 = 1 ...
+		foreach ($flags as $flag) {
+			$group->orWhere($flag, 1);
+		}
+	}
+
+	/**
+	 * Rule rows ("s") carrying the creating account's username.
+	 *
+	 * @return queryBuilder
+	 */
+	private function rulesWithCreator(): queryBuilder {
+		// rule columns plus the creator's name
+		return $this->from($this->table, 's')
+			->select('s.*')
+			->selectAs('a.username', 'created_by_username')
+			->leftJoin($this->accountTable, 'a', 'a.id', '=', 's.created_by');
 	}
 
 	/**
@@ -121,17 +166,8 @@ class antiSpamRepository extends baseRepository {
 	 * @return array|false Array of rows, or false if none.
 	 */
 	public function getEntries(int $limit, int $offset): false|array {
-		$query = "
-			SELECT s.*, a.username AS created_by_username
-				FROM {$this->table} s
-			LEFT JOIN {$this->accountTable} a ON a.id = s.created_by
-			ORDER BY s.id DESC
-		";
-
-		$params = [];
-		$this->paginate($query, $params, $limit, $offset);
-
-		return $this->queryAll($query, $params);
+		// newest rules first, one page
+		return $this->rulesWithCreator()->orderBy('s.id', 'DESC')->limit($limit, $offset)->get();
 	}
 
 	/**
@@ -160,12 +196,8 @@ class antiSpamRepository extends baseRepository {
 	 * @return array|false Associative row, or false if not found.
 	 */
 	public function getEntryById(int $id): false|array {
-		$query = "SELECT s.*, a.username AS created_by_username
-					FROM {$this->table} s
-					LEFT JOIN {$this->accountTable} a ON a.id = s.created_by
-					WHERE s.id = :id";
-
-		return $this->queryOne($query, [':id' => $id]);
+		// one rule by id
+		return $this->rulesWithCreator()->where('s.id', $id)->first();
 	}
 
 	/**

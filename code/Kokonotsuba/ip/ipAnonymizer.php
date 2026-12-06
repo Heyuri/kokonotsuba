@@ -2,6 +2,9 @@
 
 namespace Kokonotsuba\ip;
 
+use Kokonotsuba\database\query\sql;
+use Kokonotsuba\database\query\sqlExpr;
+
 /**
  * Salted one-way hashing of stored IP addresses, and the test for whether a stored value has
  * already been through it.
@@ -15,7 +18,7 @@ namespace Kokonotsuba\ip;
  * accept both forms, which is what storedForms() is for.
  */
 final class ipAnonymizer {
-	/** Digest characters kept. Must match the LEFT(..., 16) in hashColumnSql(). */
+	/** Digest characters kept. Shared by hash() and hashColumnExpr(). */
 	public const HASH_LENGTH = 16;
 
 	private static ?self $instance = null;
@@ -72,13 +75,27 @@ final class ipAnonymizer {
 		return (bool) preg_match('/^[0-9a-f]{' . self::HASH_LENGTH . '}$/', $value);
 	}
 
-	/** SQL matching rows whose IP column has not been anonymized yet. */
-	public static function notAnonymizedSql(string $column): string {
-		return "{$column} NOT REGEXP '^[0-9a-f]{" . self::HASH_LENGTH . "}$'";
+	/**
+	 * Condition matching rows whose IP column has not been anonymized yet.
+	 *
+	 * @param string $column IP column.
+	 * @return sqlExpr
+	 */
+	public static function notAnonymizedExpr(string $column): sqlExpr {
+		return sql::op($column, 'NOT REGEXP', sql::value('^[0-9a-f]{' . self::HASH_LENGTH . '}$'));
 	}
 
-	/** SQL producing the anonymized form of a column, salted by the bound :anon_salt. */
-	public static function hashColumnSql(string $column): string {
-		return "LEFT(SHA2(CONCAT(:anon_salt, {$column}), 512), " . self::HASH_LENGTH . ")";
+	/**
+	 * The stored form of a column computed in SQL: LEFT(SHA2(CONCAT(salt, column), 512), HASH_LENGTH),
+	 * the same value hash() produces in PHP.
+	 *
+	 * @param string $column IP column.
+	 * @return sqlExpr
+	 */
+	public function hashColumnExpr(string $column): sqlExpr {
+		// salted digest
+		$digest = sql::fn('SHA2', sql::fn('CONCAT', sql::value($this->requireSalt()), $column), sql::literalInt(512));
+
+		return sql::fn('LEFT', $digest, sql::literalInt(self::HASH_LENGTH));
 	}
 }

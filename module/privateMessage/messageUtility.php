@@ -3,8 +3,12 @@
 namespace Kokonotsuba\Modules\privateMessage;
 
 use Closure;
+use function Kokonotsuba\libraries\containsFakeTripSymbol;
 use function Kokonotsuba\libraries\generateTripcode;
+use function Kokonotsuba\libraries\markFraudsterName;
+use function Kokonotsuba\libraries\stripNameControls;
 use function Puchiko\strings\sanitizeStr;
+use function Puchiko\session\ensureSession;
 
 class messageUtility {
 	public function __construct(
@@ -52,6 +56,9 @@ class messageUtility {
 	 *                        than chosen on the login form.
 	 */
 	public function setUsertripCode(string $tripCode, bool $automatic = false): void {
+		// the identity is kept in the session, so make sure one is running
+		ensureSession();
+
 		$_SESSION['private_message_tripcode'] = $tripCode;
 		$_SESSION['private_message_tripcode_automatic'] = $automatic;
 	}
@@ -84,23 +91,19 @@ class messageUtility {
 	}
 
 	/**
-	 * Whether a tripcode from a post may take over the session. A login chosen on the
-	 * form wins, so an identity the user picked is never swapped out from under them.
-	 */
-	public function canAdoptPostTripcode(): bool {
-		return !$this->isLoggedIn() || !empty($_SESSION['private_message_tripcode_automatic']);
-	}
-
-	/**
 	 * Log in as the tripcode a post was just made with. Posting with a tripcode proves
-	 * the same thing the login form asks for, so no second login is needed.
+	 * the same thing the login form asks for, so no second login is needed, and it
+	 * replaces any earlier identity: a login forced on the user by someone else is
+	 * undone the next time they post with their own trip.
+	 *
+	 * @param string $tripcode Regular tripcode column of the post.
+	 * @param string $secureTripcode Secure tripcode column of the post.
+	 * @return void
 	 */
 	public function loginFromPostTripcode(string $tripcode, string $secureTripcode): void {
-		if (!$this->canAdoptPostTripcode()) {
-			return;
-		}
-
 		$identity = $this->buildTripcodeIdentity($tripcode, $secureTripcode);
+
+		// no trip, or already signed in as it
 		if ($identity === '' || $identity === $this->getUsertripCode()) {
 			return;
 		}
@@ -124,9 +127,29 @@ class messageUtility {
 			$tripcodeHash = '◆' . $tripcode;
 		}
 
+		// the same fake-trip rule as a post's name
+		$nameOnly = $this->cleanSenderName($nameOnly);
+
 		return [
 			'name' => sanitizeStr($nameOnly),
 			'tripcode' => $tripcodeHash,
 		];
+	}
+
+	/**
+	 * Strip bidi and zero-width characters from a PM sender name and mark one that fakes a trip.
+	 *
+	 * @param string $name Name part of what the sender typed.
+	 * @return string Cleaned name.
+	 */
+	private function cleanSenderName(string $name): string {
+		$name = stripNameControls($name);
+
+		// a name passing for a trip is marked, as on posts
+		if (containsFakeTripSymbol($name)) {
+			return markFraudsterName($name);
+		}
+
+		return $name;
 	}
 }

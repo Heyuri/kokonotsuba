@@ -3,8 +3,8 @@
 /**
  * Integration tests for post-deletion visibility, run against a real MariaDB.
  *
- * The unit suite pins the *shape* of the generated SQL. This pins what that SQL actually means once
- * the database evaluates it — which is the part that matters, because the whole predicate rests on
+ * The unit suite pins the *shape* of the SQL the builder generates. This pins what that SQL actually
+ * means once the database evaluates it — which is the part that matters, because the whole predicate rests on
  * a STORED generated column and its UNIQUE index:
  *
  *     open_key = CASE WHEN restored_at IS NULL AND file_id IS NULL THEN post_uid ELSE NULL END
@@ -34,16 +34,17 @@ if (PHP_SAPI !== 'cli') {
 require_once __DIR__ . '/../../autoload.php';
 require_once __DIR__ . '/../../code/Kokonotsuba/libraries/lib_query.php';
 
+use Kokonotsuba\database\databaseConnection;
+use Kokonotsuba\database\query\basePostQuery;
+use Kokonotsuba\database\query\liveSchemaProvider;
+use Kokonotsuba\database\query\postQueryTables;
+use Kokonotsuba\database\query\postVisibility;
+use Kokonotsuba\database\query\queryBuilder;
 use Kokonotsuba\post\Post;
 
 use Kokonotsuba\userRole;
 
-use function Kokonotsuba\libraries\excludeDeletedThreadsCondition;
-use function Kokonotsuba\libraries\getBasePostQuery;
 use function Kokonotsuba\libraries\mergeMultiplePostRows;
-use function Kokonotsuba\libraries\objectivePositionSubquery;
-use function Kokonotsuba\libraries\openDeletionExistsCondition;
-use function Kokonotsuba\libraries\openFileDeletionExistsCondition;
 
 const POSTS = 'posts';
 const DELETED = 'deleted_posts';
@@ -121,6 +122,19 @@ try {
 		. " GRANT ALL PRIVILEGES ON \\`koko_predicate_test\\`.* TO 'koko_test'@'localhost';\"\n");
 	exit(2);
 }
+
+// the builder runs on the app's connection to the same database
+preg_match('/host=([^;]+)/', $dsn, $hostMatch);
+preg_match('/dbname=([^;]+)/', $dsn, $nameMatch);
+preg_match('/charset=([^;]+)/', $dsn, $charsetMatch);
+databaseConnection::createInstance([
+	'DATABASE_DRIVER' => 'mysql',
+	'DATABASE_HOST' => $hostMatch[1] ?? '127.0.0.1',
+	'DATABASE_NAME' => $nameMatch[1] ?? '',
+	'DATABASE_CHARSET' => $charsetMatch[1] ?? 'utf8mb4',
+	'DATABASE_USERNAME' => $user,
+	'DATABASE_PASSWORD' => $pass,
+]);
 
 // ---------------------------------------------------------------------------
 // Schema + fixtures
@@ -323,15 +337,44 @@ function loadFixtures(PDO $pdo): void {
 // Helpers over the production query builders
 // ---------------------------------------------------------------------------
 
-/** Post uids the board/thread rendering path considers visible, in a given thread. */
-function visiblePostUids(PDO $pdo, string $threadUid, bool $viewDeleted = false): array {
-	$sql = getBasePostQuery(POSTS, DELETED, FILES, THREADS, SOUDANE, NOTES, ACCOUNTS, $viewDeleted, false);
-	$sql .= ' WHERE p.thread_uid = :thread_uid';
+/**
+ * Builder on the test database. The schema is read on first use, which is after resetSchema().
+ *
+ * @param string|null $table Table.
+ * @param string|null $alias Alias.
+ * @return queryBuilder
+ */
+function qb(?string $table = null, ?string $alias = null): queryBuilder {
+	static $schema = null;
 
-	$stmt = $pdo->prepare($sql);
-	$stmt->execute([':thread_uid' => $threadUid]);
+	// one live schema read per run
+	$db = databaseConnection::getInstance();
+	$schema ??= new liveSchemaProvider($db);
 
-	$uids = array_map('intval', array_column($stmt->fetchAll(), 'post_uid'));
+	return new queryBuilder($db, $schema, $table, $alias);
+}
+
+/**
+ * Table names of the post queries.
+ *
+ * @return postQueryTables
+ */
+function postTables(): postQueryTables {
+	return new postQueryTables(POSTS, DELETED, FILES, THREADS, SOUDANE, NOTES, ACCOUNTS);
+}
+
+/**
+ * Post uids the board/thread rendering path considers visible, in a given thread.
+ *
+ * @param string $threadUid Thread uid.
+ * @param bool $viewDeleted Include deleted posts.
+ * @return int[]
+ */
+function visiblePostUids(string $threadUid, bool $viewDeleted = false): array {
+	// the production post-centric query
+	$rows = basePostQuery::postCentric(qb(), postTables(), $viewDeleted)->where('p.thread_uid', $threadUid)->get();
+
+	$uids = array_map('intval', array_column($rows, 'post_uid'));
 
 	return array_values(array_unique($uids));
 }
@@ -340,29 +383,32 @@ function visiblePostUids(PDO $pdo, string $threadUid, bool $viewDeleted = false)
  * Posts of a thread as the renderers see them: merged into Post objects with their attachments and
  * deletion metadata attached, keyed by post uid.
  *
+ * @param string $threadUid Thread uid.
  * @return array<int, Post>
  */
-function mergedPosts(PDO $pdo, string $threadUid): array {
-	$sql = getBasePostQuery(POSTS, DELETED, FILES, THREADS, SOUDANE, NOTES, ACCOUNTS, true, false);
-	$sql .= ' WHERE p.thread_uid = :thread_uid';
-
-	$stmt = $pdo->prepare($sql);
-	$stmt->execute([':thread_uid' => $threadUid]);
+function mergedPosts(string $threadUid): array {
+	// every post, deleted ones included
+	$rows = basePostQuery::postCentric(qb(), postTables(), true)->where('p.thread_uid', $threadUid)->get();
 
 	$posts = [];
-	foreach (mergeMultiplePostRows($stmt->fetchAll()) ?: [] as $post) {
+	foreach (mergeMultiplePostRows($rows) ?: [] as $post) {
 		$posts[$post->getUid()] = $post;
 	}
 
 	return $posts;
 }
 
-/** Thread uids that survive the deleted-thread filter. */
-function visibleThreadUids(PDO $pdo): array {
-	$sql = 'SELECT t.thread_uid FROM `' . THREADS . '` t WHERE 1=1'
-		. excludeDeletedThreadsCondition(DELETED);
+/**
+ * Thread uids that survive the deleted-thread filter.
+ *
+ * @return string[]
+ */
+function visibleThreadUids(): array {
+	// threads t without a deleted OP
+	$query = qb(THREADS, 't')->select('t.thread_uid');
+	postVisibility::whereThreadVisible($query, DELETED);
 
-	return array_column($pdo->query($sql)->fetchAll(), 'thread_uid');
+	return $query->pluck();
 }
 
 // ---------------------------------------------------------------------------
@@ -398,15 +444,15 @@ testCase('a post keeps every delete and restore in its history', function () use
 echo "\n\033[1mpost visibility\033[0m\n";
 
 testCase('an undeleted post is visible', function () use ($pdo) {
-	assertVisible(visiblePostUids($pdo, 'T1'), 2, 'plain reply');
+	assertVisible(visiblePostUids('T1'), 2, 'plain reply');
 });
 
 testCase('a deleted post is hidden', function () use ($pdo) {
-	assertHidden(visiblePostUids($pdo, 'T1'), 3, 'post with an open deletion');
+	assertHidden(visiblePostUids('T1'), 3, 'post with an open deletion');
 });
 
 testCase('a deleted post carries its deleter\'s role, and a stub keeps only its place', function () use ($pdo) {
-	$post = mergedPosts($pdo, 'T1')[3];
+	$post = mergedPosts('T1')[3];
 	assertSameValue(userRole::LEV_MODERATOR, $post->getDeletedByRole(), 'deleted by the mod account');
 
 	$post->stubAs('staff');
@@ -417,29 +463,29 @@ testCase('a deleted post carries its deleter\'s role, and a stub keeps only its 
 });
 
 testCase('a restored post is visible again', function () use ($pdo) {
-	assertVisible(visiblePostUids($pdo, 'T1'), 4, 'deleted then restored');
+	assertVisible(visiblePostUids('T1'), 4, 'deleted then restored');
 });
 
 testCase('a post deleted, restored, then deleted again is hidden', function () use ($pdo) {
-	assertHidden(visiblePostUids($pdo, 'T1'), 5, 'three history rows, newest open');
+	assertHidden(visiblePostUids('T1'), 5, 'three history rows, newest open');
 });
 
 testCase('deleting an attachment of an already deleted post does not un-hide it', function () use ($pdo) {
 	// The regression. Under "newest row wins" the attachment-level row shadowed the post-level one
 	// and the deleted post reappeared publicly.
-	assertHidden(visiblePostUids($pdo, 'T1'), 6, 'post deleted, then its file deleted');
+	assertHidden(visiblePostUids('T1'), 6, 'post deleted, then its file deleted');
 });
 
 testCase('deleting only an attachment leaves the post visible', function () use ($pdo) {
-	assertVisible(visiblePostUids($pdo, 'T1'), 7, 'attachment-level deletion only');
+	assertVisible(visiblePostUids('T1'), 7, 'attachment-level deletion only');
 });
 
 testCase('a post deleted by proxy is hidden', function () use ($pdo) {
-	assertHidden(visiblePostUids($pdo, 'T1'), 8, 'proxy deletion');
+	assertHidden(visiblePostUids('T1'), 8, 'proxy deletion');
 });
 
 testCase('the admin view shows every post regardless of deletion', function () use ($pdo) {
-	$uids = visiblePostUids($pdo, 'T1', true);
+	$uids = visiblePostUids('T1', true);
 
 	foreach ([1, 2, 3, 4, 5, 6, 7, 8] as $uid) {
 		assertVisible($uids, $uid, 'viewDeleted should hide nothing');
@@ -449,13 +495,14 @@ testCase('the admin view shows every post regardless of deletion', function () u
 echo "\n\033[1mattachment-level state\033[0m\n";
 
 testCase('an attachment-level deletion is reported separately from a post-level one', function () use ($pdo) {
-	$sql = 'SELECT p.post_uid, '
-		. openDeletionExistsCondition(DELETED, 'p.post_uid') . ' AS post_deleted, '
-		. openFileDeletionExistsCondition(DELETED, 'p.post_uid') . ' AS file_deleted '
-		. 'FROM `' . POSTS . '` p WHERE p.post_uid IN (3, 6, 7)';
+	// both predicates as columns
+	$query = qb(POSTS, 'p')->select('p.post_uid');
+	$query->selectAs(postVisibility::openDeletionExists($query, DELETED, 'p.post_uid'), 'post_deleted')
+		->selectAs(postVisibility::openFileDeletionExists($query, DELETED, 'p.post_uid'), 'file_deleted')
+		->whereIn('p.post_uid', [3, 6, 7]);
 
 	$state = [];
-	foreach ($pdo->query($sql)->fetchAll() as $row) {
+	foreach ($query->get() as $row) {
 		$state[(int) $row['post_uid']] = [(int) $row['post_deleted'], (int) $row['file_deleted']];
 	}
 
@@ -467,7 +514,7 @@ testCase('an attachment-level deletion is reported separately from a post-level 
 echo "\n\033[1mposts with several files\033[0m\n";
 
 testCase('each file carries its own deletion state', function () use ($pdo) {
-	$post = mergedPosts($pdo, 'T4')[12];
+	$post = mergedPosts('T4')[12];
 	$attachments = $post->getAttachments();
 
 	assertSameValue([120, 121, 122], array_keys($attachments), 'all three files come back');
@@ -489,7 +536,7 @@ testCase('each file carries its own deletion state', function () use ($pdo) {
 testCase('a file-only deletion is not a deleted post', function () use ($pdo) {
 	// canRenderButton() reads this: the post menu must not offer a Deletion submenu here, or it
 	// would act on the file's entry as though the whole post were deleted
-	$post = mergedPosts($pdo, 'T4')[12];
+	$post = mergedPosts('T4')[12];
 
 	assertSameValue(1, $post->getOpenFlag(), 'the joined row is an open deletion');
 	assertSameValue(true, $post->isFileOnlyDeleted(), 'but a file-only one');
@@ -497,7 +544,7 @@ testCase('a file-only deletion is not a deleted post', function () use ($pdo) {
 });
 
 testCase('a post-level deletion covers every file without naming one', function () use ($pdo) {
-	$post = mergedPosts($pdo, 'T4')[13];
+	$post = mergedPosts('T4')[13];
 	$attachments = $post->getAttachments();
 
 	assertSameValue(true, $post->isDeleted(), 'the post is deleted outright');
@@ -515,7 +562,7 @@ testCase('a post-level deletion covers every file without naming one', function 
 echo "\n\033[1mthread visibility\033[0m\n";
 
 testCase('a thread whose OP is deleted disappears', function () use ($pdo) {
-	$threads = visibleThreadUids($pdo);
+	$threads = visibleThreadUids();
 
 	if (in_array('T2', $threads, true)) {
 		throw new RuntimeException('T2 has a deleted OP and should not be listed');
@@ -523,7 +570,7 @@ testCase('a thread whose OP is deleted disappears', function () use ($pdo) {
 });
 
 testCase('a thread whose OP merely lost a file survives', function () use ($pdo) {
-	$threads = visibleThreadUids($pdo);
+	$threads = visibleThreadUids();
 
 	if (!in_array('T3', $threads, true)) {
 		throw new RuntimeException('T3 only had an attachment deleted and should still be listed');
@@ -535,11 +582,13 @@ echo "\n\033[1mreply numbering\033[0m\n";
 testCase('objective position numbers only the replies that are rendered', function () use ($pdo) {
 	// Pagination slices on this ordinal, so it has to agree with visiblePostUids(): replies 2 and 7
 	// are visible, 3/4/5/6/8 vary. Positions must be gapless over the visible set.
-	$sql = 'SELECT p.post_uid, ' . objectivePositionSubquery(POSTS, DELETED, 'p', false) . ' AS pos
-		FROM `' . POSTS . '` p WHERE p.thread_uid = \'T1\' ORDER BY p.post_uid';
+	$query = qb(POSTS, 'p')->select('p.post_uid');
+	$query->selectAs(postVisibility::objectivePosition($query, POSTS, DELETED, 'p', false), 'pos')
+		->where('p.thread_uid', 'T1')
+		->orderBy('p.post_uid');
 
 	$positions = [];
-	foreach ($pdo->query($sql)->fetchAll() as $row) {
+	foreach ($query->get() as $row) {
 		$positions[(int) $row['post_uid']] = (int) $row['pos'];
 	}
 

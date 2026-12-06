@@ -26,6 +26,13 @@ final class commentMarker {
 	private const STRIP_PATTERN = '/\[\[koko:[a-z][a-z0-9_]*:(?:[A-Za-z0-9,.:_+\- \x00-\x08\x0B-\x1F\x7F]|\xC2[\x80-\x84\x86-\x9F]|\xEF\xB7[\x90-\x9F])*\]\]/';
 
 	/**
+	 * Removal passes before giving up on nested input. Deleting a marker can join the text either
+	 * side into a new one ("[[koko:" + marker + "dice:..]]"), so removal repeats until stable;
+	 * input still changing after this many passes is only an attack, and gets flattened instead.
+	 */
+	private const MAX_STRIP_PASSES = 8;
+
+	/**
 	 * Build a marker for the given kind.
 	 *
 	 * @param string $kind    Marker kind, e.g. 'dice'.
@@ -44,7 +51,8 @@ final class commentMarker {
 	 * @param string $text Text to strip.
 	 */
 	public static function strip(string $text): string {
-		return (string)preg_replace(self::STRIP_PATTERN, '', $text);
+		// Repeat plain removal until no marker is left
+		return self::untilStable($text, fn(string $pass): string => (string)preg_replace(self::STRIP_PATTERN, '', $pass));
 	}
 
 	/**
@@ -58,10 +66,22 @@ final class commentMarker {
 	 * @return string The edited text with unknown markers removed.
 	 */
 	public static function retainOriginal(string $text, string $original): string {
-		// How many times each original marker may still be used
+		// How many times each original marker may be used
 		$allowance = self::countMarkers($original);
 
-		// One pass over every marker-shaped token, strict or smuggled
+		// Repeat until every marker left is one the original allows
+		return self::untilStable($text, fn(string $pass): string => self::retainPass($pass, $allowance));
+	}
+
+	/**
+	 * One pass of retainOriginal(), spending a fresh copy of the allowance.
+	 *
+	 * @param string $text Edited text.
+	 * @param array<string, int> $allowance Original marker => occurrences.
+	 * @return string The text with markers beyond the allowance removed.
+	 */
+	private static function retainPass(string $text, array $allowance): string {
+		// Every marker-shaped token, strict or smuggled
 		return (string)preg_replace_callback(
 			self::STRIP_PATTERN,
 			function (array $m) use (&$allowance): string {
@@ -69,6 +89,43 @@ final class commentMarker {
 			},
 			$text
 		);
+	}
+
+	/**
+	 * Apply a removal pass until the text stops changing.
+	 *
+	 * Removing a marker can join its neighbours into a new one, so one pass is never enough.
+	 * Each pass that changes the text shortens it; past MAX_STRIP_PASSES the text is flattened.
+	 *
+	 * @param string $text Text to clean.
+	 * @param callable $pass fn(string): string, one removal pass.
+	 * @return string Text on which the pass changes nothing.
+	 */
+	private static function untilStable(string $text, callable $pass): string {
+		// Bounded passes, stopping once one changes nothing
+		for ($i = 0; $i < self::MAX_STRIP_PASSES; $i++) {
+			$next = $pass($text);
+
+			if ($next === $text) {
+				return $text;
+			}
+
+			$text = $next;
+		}
+
+		// Still nesting: no marker survives without a "[["
+		return self::flattenBrackets($text);
+	}
+
+	/**
+	 * Collapse every run of "[" into one, so no marker can remain or be formed.
+	 *
+	 * @param string $text Text to flatten.
+	 * @return string The text with no "[[" in it.
+	 */
+	private static function flattenBrackets(string $text): string {
+		// Runs are maximal, so the result cannot contain two adjacent brackets
+		return (string)preg_replace('/\[{2,}/', '[', $text);
 	}
 
 	/**

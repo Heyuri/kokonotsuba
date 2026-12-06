@@ -61,7 +61,7 @@ page controller; `install.php` installer, deleted after use; `autoload.php`; `pa
 | `config/` | `configService`, `configRepository`, `configSchema`, `siteSettings`, legacy config importers |
 | `containers/` | `appContainer`, `moduleEngineContext` (`boardDiContainer`, `routeDiContainer` are unused) |
 | `cookie/` | `cookieService`, `cookieDomain` |
-| `database/` | `baseRepository`, `databaseConnection`, `transactionManager`, `SqlExpression`, repository traits |
+| `database/` | `baseRepository`, `databaseConnection`, `transactionManager`, repository traits, `query/` (builder), `filter/` (filter rules) |
 | `debug/`, `profiler/` | `requestMetrics`, `requestProfiler`; `excimerProfiler` |
 | `error/` | `BoardException`, `softErrorHandler` (error page and exit) |
 | `file/` | Uploads: `fileFromUpload`, `file`, `postFileUploadController`, `thumbnail` |
@@ -121,9 +121,10 @@ page controller; `install.php` installer, deleted after use; `autoload.php`; `pa
 ## Posting pipeline (`routes/registRoute.php`)
 
 Inside one `transactionManager->run()`: `postValidator->registValidate()` (referer, UA, POST),
-gather input, thread sanity check, `handleFileUpload()` (validate files, plan thumbs),
-`validateAndCleanPostContent()` (spam check, **`RegistBegin`** where adminBan/antiFlood/antiSpam
-run their `banCheckpoint::POST` checks, length checks, cleanup), filters, metadata (time, password
+gather input, thread sanity check, **`RegistGate`** (adminBan, antiFlood, readOnly, lockDown: refuse
+before any upload is read), `handleFileUpload()` (`uploadPrecheck` size/type before exiftool or ffmpeg,
+then validate files, plan thumbs), `validateAndCleanPostContent()` (spam check, **`RegistBegin`** where
+antiSpam and the file bans run, length checks, cleanup), filters, metadata (time, password
 hash, number), duplicate-file check, sage/age, **`RegistBeforeCommit`**, `postService->addPostToThread()`
 (returns the uid), **`RegistPostInserted`**, attachments, action log, **`RegistAfterCommit`**, quote
 links, prune. After commit: cookies, files written to disk, **`AttachmentsAfterInsert`**, webhook.

@@ -8,6 +8,7 @@ use Kokonotsuba\module_classes\traits\listeners\ModuleHeaderListenerTrait;
 use Kokonotsuba\module_classes\traits\listeners\RegistBeforeCommitListenerTrait;
 use Kokonotsuba\post\commentMarker;
 use Kokonotsuba\post\Post;
+use function Puchiko\html\replaceInTextNodes;
 use function Puchiko\strings\sanitizeStr;
 
 class moduleMain extends abstractModuleMain {
@@ -63,14 +64,40 @@ class moduleMain extends abstractModuleMain {
 	 * @return void
 	 */
 	private function onRenderComment(string &$com, ?Post $post = null, bool $isThreadView = false): void {
-		// Apply each filter in $FILTERS array to user's comment
+		// one text-only pass per filter, so no filter sees the tags an earlier one inserted
 		foreach ($this->FILTERS as $filterin => $filterout) {
-			// apply filter
-			$com = preg_replace($filterin, $filterout, $com);
+			$com = $this->applyFilter((string)$filterin, (string)$filterout, $com);
 		}
 
 		// Swap the colored word markers for their spans
 		$com = commentMarker::expand($com, self::MARKER_KIND, [$this, 'renderColorMarker']);
+	}
+
+	/**
+	 * Apply one FILTERS pattern to the comment's text, never to its tags or attributes.
+	 *
+	 * @param string $pattern The filter regex.
+	 * @param string $replacement Its replacement HTML.
+	 * @param string $com Comment HTML.
+	 * @return string The filtered comment.
+	 */
+	private function applyFilter(string $pattern, string $replacement, string $com): string {
+		// on an engine error keep the text rather than blanking it
+		return replaceInTextNodes($com, fn(string $text): string =>
+			preg_replace($pattern, $replacement, $text) ?? $this->logFilterFailure($pattern, $text));
+	}
+
+	/**
+	 * Log a filter that failed on a comment, and hand the comment back unfiltered.
+	 *
+	 * @param string $pattern The failing FILTERS pattern.
+	 * @param string $com The comment it failed on.
+	 * @return string The comment, unchanged.
+	 */
+	private function logFilterFailure(string $pattern, string $com): string {
+		error_log('wordFilter: ' . $pattern . ' failed (' . preg_last_error_msg() . ')');
+
+		return $com;
 	}
 
 	/**

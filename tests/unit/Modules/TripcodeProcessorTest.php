@@ -36,6 +36,35 @@ final class TripcodeProcessorTest extends TestCase {
 		$this->assertStringContains('◇', $name);
 	}
 
+	public function testLookalikeTripSymbolsAreFlagged(): void {
+		$proc = $this->makeProcessor();
+		$lookalikes = ['Bob ⬥AbCdEfGhIj', '⯁x', '❑x', '⧫x', '◈x', '☆x', '✦x', '🔶x', '＃＃ Admin'];
+
+		foreach ($lookalikes as $typed) {
+			$name = $typed; $trip = ''; $secure = ''; $capcode = '';
+			$proc->apply($name, $trip, $secure, $capcode, userRole::LEV_USER);
+			$this->assertStringContains('(fraudster)', $name, "not flagged: {$typed}");
+		}
+	}
+
+	public function testBidiAndZeroWidthCharactersAreStripped(): void {
+		$proc = $this->makeProcessor();
+		$name = "Bob\u{202E}evil\u{200B}"; $trip = ''; $secure = ''; $capcode = '';
+
+		$proc->apply($name, $trip, $secure, $capcode, userRole::LEV_USER);
+
+		$this->assertSame('Bobevil', $name);
+	}
+
+	public function testOrdinaryNameIsLeftAlone(): void {
+		$proc = $this->makeProcessor();
+		$name = '名無しさん'; $trip = ''; $secure = ''; $capcode = '';
+
+		$proc->apply($name, $trip, $secure, $capcode, userRole::LEV_USER);
+
+		$this->assertSame('名無しさん', $name);
+	}
+
 	public function testStaffCapcodeAppliedWhenRoleSufficient(): void {
 		$proc = $this->makeProcessor();
 		$name = 'Boss'; $trip = ''; $secure = 'ADMINKEY'; $capcode = '';

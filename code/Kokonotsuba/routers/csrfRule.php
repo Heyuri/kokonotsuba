@@ -14,4 +14,7 @@ enum csrfRule {
 
 	/** GET is refused with a 405; the POST must carry a valid token. */
 	case POST_ONLY;
+
+	/** Cached forms that cannot carry a token: any POST must come from this site (sameOriginGuard). */
+	case SAME_ORIGIN;
 }

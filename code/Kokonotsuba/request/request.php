@@ -4,7 +4,7 @@ namespace Kokonotsuba\request;
 
 use Kokonotsuba\ip\IPAddress;
 
-use function Puchiko\request\absoluteUrl as resolveAbsoluteUrl;
+use function Puchiko\request\rootRelativeUrl as resolveRootRelativeUrl;
 
 class request {
 	private array $get;
@@ -274,22 +274,18 @@ class request {
 	}
 
 	/**
-	 * Resolve a possibly relative URL against this request's origin.
+	 * Resolve a document-relative URL to a root-relative one against this request's script.
 	 *
-	 * WEBSITE_URL and STATIC_URL may be relative, which only works while the document holding
-	 * the URL is served over HTTP from the expected directory. Use this wherever a real URL is
-	 * required: Location headers, iframe documents, markup baked into a static rebuild.
+	 * WEBSITE_URL and STATIC_URL may be relative, which only resolves from the expected
+	 * directory. Use this wherever the URL must work from any page: Location headers, iframe
+	 * documents, markup baked into a static rebuild. It never adds a host, so a forged Host
+	 * header cannot end up in cached output.
 	 *
 	 * @param string $url URL that may be absolute, protocol-relative, root-relative or relative.
-	 * @return string Absolute URL.
+	 * @return string Absolute, protocol-relative or root-relative URL.
 	 */
-	public function absoluteUrl(string $url): string {
-		return resolveAbsoluteUrl(
-			$url,
-			$this->isHttps() ? 'https' : 'http',
-			$this->getHttpHost(),
-			(string) $this->getServer('SCRIPT_NAME', '')
-		);
+	public function rootRelativeUrl(string $url): string {
+		return resolveRootRelativeUrl($url, (string) $this->getServer('SCRIPT_NAME', ''));
 	}
 
 	/**

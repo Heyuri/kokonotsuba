@@ -2,14 +2,17 @@
 
 namespace Kokonotsuba\post;
 
-use function Kokonotsuba\libraries\openDeletionExistsCondition;
-
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
+use Kokonotsuba\database\query\basePostQuery;
+use Kokonotsuba\database\query\conditionGroup;
+use Kokonotsuba\database\query\postQueryTables;
+use Kokonotsuba\database\query\postVisibility;
+use Kokonotsuba\database\query\queryBuilder;
+use Kokonotsuba\database\query\sql;
+use Kokonotsuba\database\query\sqlExpr;
 
-use function Kokonotsuba\libraries\getBasePostQuery;
 use function Kokonotsuba\libraries\mergeMultiplePostRows;
-use function Kokonotsuba\libraries\pdoPlaceholdersForIn;
 
 /** Repository for full-text post search queries. */
 class postSearchRepository extends baseRepository {
@@ -29,31 +32,21 @@ class postSearchRepository extends baseRepository {
 		self::validateTableNames($threadTable, $deletedPostsTable, $fileTable, $soudaneTable, $noteTable, $accountTable);
 	}
 	
-	private function buildParamters(array $fields, array $boardUids): array {
-		// initialize parameters array
-		$params = [];
+	/** Columns each search field matches: full-text unless listed in EXACT_FIELDS. */
+	private const FIELD_COLUMNS = [
+		'com'       => 'p.com',
+		'name'      => 'p.name',
+		'email'     => 'p.email',
+		'sub'       => 'p.sub',
+		'no'        => 'p.no',
+		'tag'       => 'p.tag',
+	];
 
-		// set the parameter for each field
-		foreach ($fields as $field => $value) {
-			// set the parameter for each field
-			$params[":{$field}"] = $value;
-		}
+	/** Fields compared by equality rather than MATCH. */
+	private const EXACT_FIELDS = ['no', 'tag'];
 
-		// duplicate general param for the file_name UNION branch
-		if (isset($fields['general'])) {
-			$params[':general_file'] = $fields['general'];
-		}
-
-		// then build board UIDs parameter if any (board UIDs may be an array)
-		if (!empty($boardUids)) {
-			foreach($boardUids as $index => $boardUid) {
-				$params[":board_{$index}"] = (int)$boardUid;
-			}
-		}
-
-		// set the keyword parameter for LIKE searches
-		return $params;
-	}
+	/** Thread columns a thread search may sort by. */
+	private const THREAD_ORDERS = ['last_bump_time', 'last_reply_time', 'thread_created_time'];
 
 	/**
 	 * Fetch a paginated list of posts matching the given full-text search fields.
@@ -71,14 +64,16 @@ class postSearchRepository extends baseRepository {
 			return $this->fetchGeneralSearch($fields, $boardUids, $openingPostsOnly, $limit, $offset);
 		}
 
-		$params = $this->buildParamters($fields, $boardUids);
-
 		// Phase 1: find matching post UIDs with a lightweight query (no soudane/notes/account JOINs)
-		$uidQuery = $this->buildLightweightSearchQuery('SELECT DISTINCT p.post_uid', $fields, $boardUids, $openingPostsOnly);
-		$uidQuery .= " ORDER BY p.root DESC, p.post_uid DESC";
-		$this->paginate($uidQuery, $params, $limit, $offset);
+		$postUids = $this->lightweightSearch($fields, $boardUids, $openingPostsOnly)
+			->distinct()
+			->select('p.post_uid')
+			->orderBy('p.root', 'DESC')
+			->orderBy('p.post_uid', 'DESC')
+			->limit($limit, $offset)
+			->pluck();
 
-		$postUids = $this->queryFlatColumn($uidQuery, $params);
+		// nothing matched
 		if (empty($postUids)) {
 			return false;
 		}
@@ -95,61 +90,74 @@ class postSearchRepository extends baseRepository {
 	 * @return int Total matching post count.
 	 */
 	public function countPostsByFullText(array $fields, array $boardUids, bool $openingPostsOnly): int {
-		// For general search, run two fast counts and merge
+		// general search counts the distinct hits of its FULLTEXT union
 		if (isset($fields['general'])) {
 			return $this->countGeneralSearch($fields, $boardUids, $openingPostsOnly);
 		}
 
-		$params = $this->buildParamters($fields, $boardUids);
-		$countQuery = $this->buildLightweightSearchQuery('SELECT COUNT(DISTINCT p.post_uid)', $fields, $boardUids, $openingPostsOnly);
-
-		return (int) ($this->queryColumn($countQuery, $params) ?? 0);
+		// distinct matching posts
+		return (int) $this->lightweightSearch($fields, $boardUids, $openingPostsOnly)
+			->select(sql::countDistinct('p.post_uid'))
+			->value();
 	}
 
 	/**
 	 * Thread UIDs whose opening post matches the search, in thread order.
 	 *
 	 * @param array   $fields         Compiled search fields; 'general' is not supported here.
+	 * @param array   $boardUids      Board UIDs to restrict the search to.
 	 * @param string  $threadOrder    Thread column to sort by, newest first.
+	 * @param int     $limit          Maximum number of results.
+	 * @param int     $offset         Pagination offset.
 	 * @param ?string $excludeThread  Thread left out of the results.
 	 * @return string[]
 	 */
 	public function fetchMatchingThreadUids(array $fields, array $boardUids, string $threadOrder, int $limit, int $offset, ?string $excludeThread = null): array {
 		// only whitelisted columns reach the ORDER BY
-		$allowedOrders = ['last_bump_time', 'last_reply_time', 'thread_created_time'];
-		$threadOrder = in_array($threadOrder, $allowedOrders, true) ? $threadOrder : 'last_bump_time';
+		$threadOrder = in_array($threadOrder, self::THREAD_ORDERS, true) ? $threadOrder : 'last_bump_time';
 
-		$params = $this->buildParamters($fields, $boardUids);
-		$query = $this->buildThreadMatchQuery('SELECT t.thread_uid', $fields, $boardUids, $excludeThread, $params);
-		$query .= " ORDER BY t.{$threadOrder} DESC, t.thread_uid DESC";
-		$this->paginate($query, $params, $limit, $offset);
-
-		return $this->queryFlatColumn($query, $params);
+		// one page of thread uids, newest first
+		return $this->threadMatchQuery($fields, $boardUids, $excludeThread)
+			->select('t.thread_uid')
+			->orderBy("t.{$threadOrder}", 'DESC')
+			->orderBy('t.thread_uid', 'DESC')
+			->limit($limit, $offset)
+			->pluck();
 	}
 
-	/** Count of the threads fetchMatchingThreadUids() pages through. */
+	/**
+	 * Count of the threads fetchMatchingThreadUids() pages through.
+	 *
+	 * @param array   $fields        Compiled search fields.
+	 * @param array   $boardUids     Board UIDs to restrict the search to.
+	 * @param ?string $excludeThread Thread left out of the count.
+	 * @return int
+	 */
 	public function countMatchingThreads(array $fields, array $boardUids, ?string $excludeThread = null): int {
-		$params = $this->buildParamters($fields, $boardUids);
-		$query = $this->buildThreadMatchQuery('SELECT COUNT(*)', $fields, $boardUids, $excludeThread, $params);
-
-		return (int) ($this->queryColumn($query, $params) ?? 0);
+		// every matching thread
+		return (int) $this->threadMatchQuery($fields, $boardUids, $excludeThread)
+			->select(sql::count())
+			->value();
 	}
 
-	/** Opening posts matching the fields, joined to their live thread row. */
-	private function buildThreadMatchQuery(string $select, array $fields, array $boardUids, ?string $excludeThread, array &$params): string {
-		$query = "{$select} FROM {$this->table} p"
-			. " INNER JOIN {$this->threadTable} t ON t.thread_uid = p.thread_uid"
-			. " WHERE NOT " . openDeletionExistsCondition($this->deletedPostsTable, 'p.post_uid');
+	/**
+	 * Opening posts matching the fields, joined to their live thread row.
+	 *
+	 * @param array   $fields        Compiled search fields.
+	 * @param array   $boardUids     Board UIDs to restrict the search to.
+	 * @param ?string $excludeThread Thread left out.
+	 * @return queryBuilder
+	 */
+	private function threadMatchQuery(array $fields, array $boardUids, ?string $excludeThread): queryBuilder {
+		// visible posts joined to their thread
+		$query = $this->visiblePosts()->join($this->threadTable, 't', 't.thread_uid', '=', 'p.thread_uid');
 
 		// opening posts only, so each thread appears once
-		$searchClause = $this->buildSearchClause($fields, $boardUids, true);
-		if ($searchClause !== '') {
-			$query .= " AND {$searchClause}";
-		}
+		$this->applySearchFields($query, $fields, $boardUids, true);
 
+		// leave one thread out
 		if ($excludeThread !== null) {
-			$query .= " AND t.thread_uid <> :exclude_thread";
-			$params[':exclude_thread'] = $excludeThread;
+			$query->where('t.thread_uid', '<>', $excludeThread);
 		}
 
 		return $query;
@@ -158,16 +166,24 @@ class postSearchRepository extends baseRepository {
 	/**
 	 * Fetch general search results by running two independent FULLTEXT queries
 	 * (post columns + file name) via UNION in SQL with pagination.
+	 *
+	 * @param array $fields           Search fields including 'general'.
+	 * @param array $boardUids        Board UIDs to restrict the search to.
+	 * @param bool  $openingPostsOnly If true, only OP posts.
+	 * @param int   $limit            Maximum number of results.
+	 * @param int   $offset           Pagination offset.
+	 * @return array|false
 	 */
 	private function fetchGeneralSearch(array $fields, array $boardUids, bool $openingPostsOnly, int $limit, int $offset): false|array {
-		$result = $this->buildGeneralSearchUnion($fields, $boardUids, $openingPostsOnly);
-		$unionQuery = $result['query'];
-		$params = $result['params'];
+		// one page of hits, newest first
+		$postUids = $this->fromDerived($this->generalSearchUnion($fields, $boardUids, $openingPostsOnly), 'search_hits')
+			->select('post_uid')
+			->orderBy('root', 'DESC')
+			->orderBy('post_uid', 'DESC')
+			->limit($limit, $offset)
+			->pluck();
 
-		$query = "SELECT post_uid FROM ({$unionQuery}) AS search_hits ORDER BY root DESC, post_uid DESC";
-		$this->paginate($query, $params, $limit, $offset);
-
-		$postUids = $this->queryFlatColumn($query, $params);
+		// nothing matched
 		if (empty($postUids)) {
 			return false;
 		}
@@ -177,237 +193,95 @@ class postSearchRepository extends baseRepository {
 
 	/**
 	 * Count general search results via UNION of two FULLTEXT queries.
+	 *
+	 * @param array $fields           Search fields including 'general'.
+	 * @param array $boardUids        Board UIDs to restrict the search to.
+	 * @param bool  $openingPostsOnly If true, only OP posts.
+	 * @return int
 	 */
 	private function countGeneralSearch(array $fields, array $boardUids, bool $openingPostsOnly): int {
-		$result = $this->buildGeneralSearchUnion($fields, $boardUids, $openingPostsOnly);
-
-		$query = "SELECT COUNT(*) FROM ({$result['query']}) AS search_hits";
-
-		return (int) ($this->queryColumn($query, $result['params']) ?? 0);
+		// every distinct hit
+		return (int) $this->fromDerived($this->generalSearchUnion($fields, $boardUids, $openingPostsOnly), 'search_hits')
+			->select(sql::count())
+			->value();
 	}
 
 	/**
-	 * Build a UNION of two FULLTEXT queries for general search.
+	 * UNION of two FULLTEXT queries for general search.
 	 *
 	 * Query 1: MATCH(name, email, sub, com) on the posts table (uses ft_general index)
 	 * Query 2: MATCH(file_name) on the files table (uses ft_file_name index)
 	 *
-	 * Uses separate parameter names per branch to avoid PDO named-param conflicts.
-	 *
-	 * @return array{query: string, params: array}
+	 * @param array $fields           Search fields including 'general'.
+	 * @param array $boardUids        Board UIDs to restrict the search to.
+	 * @param bool  $openingPostsOnly If true, only OP posts.
+	 * @return sqlExpr
 	 */
-	private function buildGeneralSearchUnion(array $fields, array $boardUids, bool $openingPostsOnly): array {
+	private function generalSearchUnion(array $fields, array $boardUids, bool $openingPostsOnly): sqlExpr {
 		$nonGeneralFields = array_diff_key($fields, ['general' => true]);
 
-		$deletedExclusion = 'NOT ' . openDeletionExistsCondition($this->deletedPostsTable, 'p.post_uid');
-
-		// Build extra clauses for non-general fields (board filter, opening posts, etc.)
-		// We need two copies with different param names for UNION branches
-		$extraClause1 = $this->buildSearchClauseWithSuffix($nonGeneralFields, $boardUids, $openingPostsOnly, '');
-		$extraClause2 = $this->buildSearchClauseWithSuffix($nonGeneralFields, $boardUids, $openingPostsOnly, '_b');
-
-		// Params for branch 1 (post text columns)
-		$params1 = [':general' => $fields['general']];
-		foreach ($nonGeneralFields as $field => $value) {
-			$params1[":{$field}"] = $value;
-		}
-		if (!empty($boardUids)) {
-			foreach ($boardUids as $index => $boardUid) {
-				$params1[":board_{$index}"] = (int) $boardUid;
-			}
-		}
-
-		// Params for branch 2 (file names) — suffixed to avoid conflicts
-		$params2 = [':general_file' => $fields['general']];
-		foreach ($nonGeneralFields as $field => $value) {
-			$params2[":{$field}_b"] = $value;
-		}
-		if (!empty($boardUids)) {
-			foreach ($boardUids as $index => $boardUid) {
-				$params2[":board_{$index}_b"] = (int) $boardUid;
-			}
-		}
+		$general = (string) $fields['general'];
 
 		// Query 1: composite FULLTEXT on post columns
-		$postWhere = [$deletedExclusion, "MATCH(p.name, p.email, p.sub, p.com) AGAINST (:general IN BOOLEAN MODE)"];
-		if ($extraClause1 !== '') {
-			$postWhere[] = $extraClause1;
-		}
-		$postQuery = "SELECT p.post_uid, p.root FROM {$this->table} p";
-		if (isset($nonGeneralFields['file_name'])) {
-			$postQuery .= " INNER JOIN {$this->fileTable} f ON f.post_uid = p.post_uid";
-		}
-		$postQuery .= " WHERE " . implode(' AND ', $postWhere);
+		$postQuery = $this->visiblePosts()
+			->select('p.post_uid', 'p.root')
+			->whereExpr(sql::match(['p.name', 'p.email', 'p.sub', 'p.com'], $general));
 
 		// Query 2: file_name FULLTEXT
-		$fileWhere = [$deletedExclusion, "MATCH(f.file_name) AGAINST (:general_file IN BOOLEAN MODE)"];
-		if ($extraClause2 !== '') {
-			$fileWhere[] = $extraClause2;
-		}
-		$fileQuery = "SELECT p.post_uid, p.root FROM {$this->table} p"
-			. " INNER JOIN {$this->fileTable} f ON f.post_uid = p.post_uid"
-			. " WHERE " . implode(' AND ', $fileWhere);
+		$fileQuery = $this->visiblePosts()
+			->select('p.post_uid', 'p.root')
+			->join($this->fileTable, 'f', 'f.post_uid', '=', 'p.post_uid')
+			->whereExpr(sql::match(['f.file_name'], $general));
 
-		$unionQuery = "({$postQuery}) UNION ({$fileQuery})";
+		// the remaining filters apply to both branches
+		$this->applySearchFields($postQuery, $nonGeneralFields, $boardUids, $openingPostsOnly);
+		$this->applySearchFields($fileQuery, $nonGeneralFields, $boardUids, $openingPostsOnly);
 
-		return [
-			'query' => $unionQuery,
-			'params' => array_merge($params1, $params2),
-		];
+		return sql::union($postQuery, $fileQuery);
 	}
 
 	/**
-	 * Build a search clause with an optional parameter name suffix.
-	 * Used to generate two copies of the same WHERE filters with different param names for UNION branches.
+	 * Lightweight search query for non-general fields.
+	 *
+	 * @param array $fields           Search fields.
+	 * @param array $boardUids        Board UIDs to restrict the search to.
+	 * @param bool  $openingPostsOnly If true, only OP posts.
+	 * @return queryBuilder
 	 */
-	private function buildSearchClauseWithSuffix(array $fields, array $boardUids, bool $openingPostsOnly, string $suffix): string {
-		$clauses = [];
-
-		$fieldColumns = [
-			'com'       => 'p.com',
-			'name'      => 'p.name',
-			'email'     => 'p.email',
-			'sub'       => 'p.sub',
-			'no'        => 'p.no',
-			'file_name' => 'f.file_name',
-			'tag'       => 'p.tag',
-		];
-
-		foreach ($fields as $field => $value) {
-			if (!isset($fieldColumns[$field])) continue;
-			$columns = (array) $fieldColumns[$field];
-			$subClauses = [];
-			foreach ($columns as $column) {
-				if ($field === 'no' || $field === 'tag') {
-					$subClauses[] = "{$column} = :{$field}{$suffix}";
-				} else {
-					$subClauses[] = "MATCH({$column}) AGAINST (:{$field}{$suffix} IN BOOLEAN MODE)";
-				}
-			}
-
-			$clauses[] = '(' . implode(' OR ', $subClauses) . ')';
-		}
-
-		// A pasted tripcode in the Name field matches the stored tripcode /
-		// secure tripcode columns by exact equality. Kept as its own clause (never
-		// OR-ed alongside a MATCH()) so the optimizer can index_merge the two
-		// tripcode indexes instead of falling back to a full table scan.
-		if (isset($fields['name_tripcode'])) {
-			$clauses[] = "(p.tripcode = :name_tripcode{$suffix} OR p.secure_tripcode = :name_tripcode{$suffix})";
-		}
-
-		// Half-open date range over the (UTC) post timestamp, served by idx_post_root.
-		if (isset($fields['root_after'])) {
-			$clauses[] = "(p.root >= :root_after{$suffix})";
-		}
-
-		if (isset($fields['root_before'])) {
-			$clauses[] = "(p.root < :root_before{$suffix})";
-		}
-
-		if (!empty($boardUids)) {
-			$boardClauses = [];
-			foreach (array_keys($boardUids) as $index) {
-				$boardClauses[] = "p.boardUID = :board_{$index}{$suffix}";
-			}
-			$clauses[] = '(' . implode(' OR ', $boardClauses) . ')';
-		}
-
-		if ($openingPostsOnly) {
-			$clauses[] = '(p.is_op = 1)';
-		}
-
-		return implode(' AND ', $clauses);
+	private function lightweightSearch(array $fields, array $boardUids, bool $openingPostsOnly): queryBuilder {
+		return $this->applySearchFields($this->visiblePosts(), $fields, $boardUids, $openingPostsOnly);
 	}
 
 	/**
-	 * Load full post data (with attachments, votes, notes) for the given UIDs.
+	 * Posts aliased p that have no open post-level deletion.
+	 *
+	 * @return queryBuilder
 	 */
-	private function loadFullPostData(array $postUids): false|array {
-		$fullQuery = getBasePostQuery($this->table, $this->deletedPostsTable, $this->fileTable, $this->threadTable, $this->soudaneTable, $this->noteTable, $this->accountTable, false, false, $this->countryFlagTable, $this->displayIpTable);
-		$inClause = pdoPlaceholdersForIn($postUids);
-		$fullQuery .= " WHERE p.post_uid IN {$inClause}";
-		$fullQuery .= " ORDER BY p.root DESC, p.post_uid DESC";
+	private function visiblePosts(): queryBuilder {
+		$query = $this->from($this->table, 'p');
 
-		$postsResults = $this->queryAll($fullQuery, $postUids);
-
-		return mergeMultiplePostRows($postsResults);
-	}
-
-	/**
-	 * Build a lightweight search query for non-general fields.
-	 * Only JOINs the files table when searching by filename.
-	 */
-	private function buildLightweightSearchQuery(string $select, array $fields, array $boardUids, bool $openingPostsOnly): string {
-		$needsFileJoin = isset($fields['file_name']);
-
-		$query = "{$select} FROM {$this->table} p";
-
-		if ($needsFileJoin) {
-			$query .= " LEFT JOIN {$this->fileTable} f ON f.post_uid = p.post_uid";
-		}
-
-		$searchClause = $this->buildSearchClause($fields, $boardUids, $openingPostsOnly);
-
-		$whereParts = [
-			'NOT ' . openDeletionExistsCondition($this->deletedPostsTable, 'p.post_uid')
-		];
-
-		if ($searchClause !== '') {
-			$whereParts[] = $searchClause;
-		}
-
-		$query .= " WHERE " . implode(' AND ', $whereParts);
+		// no open deletion row keyed on the post
+		postVisibility::whereVisible($query, $query, $this->deletedPostsTable, 'p.post_uid');
 
 		return $query;
 	}
 
-	private function buildSearchClause(array $fields, array $boardUids, bool $openingPostsOnly): string {
-		// init caluses
-		$clauses = [];
+	/**
+	 * Narrow a post query by the search fields, board scopes and OP flag.
+	 *
+	 * @param queryBuilder $query            Query on posts aliased p.
+	 * @param array        $fields           Search fields; unknown keys are ignored.
+	 * @param array        $boardUids        Board UIDs to restrict the search to.
+	 * @param bool         $openingPostsOnly If true, only OP posts.
+	 * @return queryBuilder
+	 */
+	private function applySearchFields(queryBuilder $query, array $fields, array $boardUids, bool $openingPostsOnly): queryBuilder {
+		// per-column matches
+		$this->applyFieldMatches($query, $fields);
 
-		// map of searchable columns
-		// (the post timestamp is not here: it is range-compared below, not full-text matched)
-		$fieldColumns = [
-			'com'       => 'p.com',
-			'name'      => 'p.name',
-			'email'     => 'p.email',
-			'sub'       => 'p.sub',
-			'no'        => 'p.no',
-			'file_name' => 'f.file_name',
-			'tag'       => 'p.tag',
-		];
-
-		// get the keys
-		$fieldKeys = array_keys($fields);
-
-		// build fulltext clauses
-		foreach ($fieldKeys as $field) {
-			// skip unknown fields
-			if (!isset($fieldColumns[$field])) continue;
-
-			// build sub-clauses for this field
-			$columns = (array)$fieldColumns[$field];
-			
-			// build sub-clauses
-			$subClauses = [];
-
-			// build MATCH AGAINST for each column
-			foreach ($columns as $column) {
-				// if its a post number or tag search, use equality
-				if ($field === 'no' || $field === 'tag') {
-					$subClauses[] = "$column = :{$field}";
-					continue;
-				}
-
-				// use boolean mode for fulltext search
-				$subClauses[] = "MATCH($column) AGAINST (:{$field} IN BOOLEAN MODE)";
-			}
-
-			$combineMethod = ' OR ';
-
-			// add to main clauses
-			$clauses[] = '(' . implode($combineMethod, $subClauses) . ')';
+		// file names live on the file rows, matched by subquery so no join is needed
+		if (isset($fields['file_name'])) {
+			$query->whereIn('p.post_uid', $this->fileNameMatches((string) $fields['file_name']));
 		}
 
 		// A pasted tripcode in the Name field matches the stored tripcode /
@@ -415,44 +289,111 @@ class postSearchRepository extends baseRepository {
 		// OR-ed alongside a MATCH()) so the optimizer can index_merge the two
 		// tripcode indexes instead of falling back to a full table scan.
 		if (isset($fields['name_tripcode'])) {
-			$clauses[] = '(p.tripcode = :name_tripcode OR p.secure_tripcode = :name_tripcode)';
+			$query->whereExpr($this->tripcodeMatches($fields['name_tripcode']));
 		}
 
-		// build the date range clause (if any)
-		// the range is half-open — inclusive lower bound, exclusive upper bound — and
+		// the range is half-open - inclusive lower bound, exclusive upper bound - and
 		// compares against the UTC timestamp column, which idx_post_root covers
 		if (isset($fields['root_after'])) {
-			$clauses[] = '(p.root >= :root_after)';
+			$query->where('p.root', '>=', $fields['root_after']);
 		}
 
 		if (isset($fields['root_before'])) {
-			$clauses[] = '(p.root < :root_before)';
+			$query->where('p.root', '<', $fields['root_before']);
 		}
 
-		// build boardUID clause (if any)
+		// board scopes
 		if (!empty($boardUids)) {
-			// build boardUID sub-clauses
-			$boardClauses = [];
-
-			// get board keys
-			$boardKeys = array_keys($boardUids);
-
-			// build clause for each board UID
-			foreach ($boardKeys as $index) {
-				// use parameterized board UID
-				$boardClauses[] = "p.boardUID = :board_{$index}";
-			}
-			// combine board clauses with OR
-			$clauses[] = '(' . implode(' OR ', $boardClauses) . ')';
+			$query->whereIn('p.boardUID', array_map('intval', array_values($boardUids)));
 		}
 
-		// build opening posts filter clause
 		// if onlyOpeningPosts is true then only OPs will be fetched
-		if($openingPostsOnly === true) {
-			$clauses[] = '(p.is_op = 1)';
+		if ($openingPostsOnly) {
+			$query->where('p.is_op', 1);
 		}
 
-		// combine all clauses with AND by default
-		return implode(' AND ', $clauses);
+		return $query;
+	}
+
+	/**
+	 * One condition per searchable field: equality for post numbers and tags, MATCH otherwise.
+	 *
+	 * @param queryBuilder $query  Query to narrow.
+	 * @param array        $fields Search fields; unknown keys are skipped.
+	 * @return void
+	 */
+	private function applyFieldMatches(queryBuilder $query, array $fields): void {
+		// only fields that map to a column
+		$searchable = array_intersect_key($fields, self::FIELD_COLUMNS);
+
+		foreach ($searchable as $field => $value) {
+			$this->applyFieldMatch($query, self::FIELD_COLUMNS[$field], in_array($field, self::EXACT_FIELDS, true), $value);
+		}
+	}
+
+	/**
+	 * Narrow by one field.
+	 *
+	 * @param queryBuilder $query  Query to narrow.
+	 * @param string       $column Column reference.
+	 * @param bool         $exact  Equality instead of MATCH.
+	 * @param mixed        $value  Search value.
+	 * @return void
+	 */
+	private function applyFieldMatch(queryBuilder $query, string $column, bool $exact, mixed $value): void {
+		// post number or tag: equality
+		if ($exact) {
+			$query->where($column, $value);
+
+			return;
+		}
+
+		// use boolean mode for fulltext search
+		$query->whereExpr(sql::match([$column], (string) $value));
+	}
+
+	/**
+	 * Post uids owning a file whose name matches, for a file name search.
+	 *
+	 * @param string $value Boolean full-text search string.
+	 * @return queryBuilder Subquery selecting post_uid.
+	 */
+	private function fileNameMatches(string $value): queryBuilder {
+		// uncorrelated, so the ft_file_name index runs once
+		return $this->from($this->fileTable, 'fn')
+			->select('fn.post_uid')
+			->whereExpr(sql::match(['fn.file_name'], $value));
+	}
+
+	/**
+	 * Tripcode or secure tripcode equal to the value.
+	 *
+	 * @param mixed $tripcode Tripcode searched for.
+	 * @return conditionGroup
+	 */
+	private function tripcodeMatches(mixed $tripcode): conditionGroup {
+		// either stored tripcode column
+		return (new conditionGroup())
+			->where('p.tripcode', $tripcode)
+			->orWhere('p.secure_tripcode', $tripcode);
+	}
+
+	/**
+	 * Load full post data (with attachments, votes, notes) for the given UIDs.
+	 *
+	 * @param array $postUids Post uids.
+	 * @return array|false Merged posts, or false if none.
+	 */
+	private function loadFullPostData(array $postUids): false|array {
+		$tables = new postQueryTables($this->table, $this->deletedPostsTable, $this->fileTable, $this->threadTable, $this->soudaneTable, $this->noteTable, $this->accountTable, $this->countryFlagTable, $this->displayIpTable);
+
+		// full rows of the matches, newest first
+		$postsResults = basePostQuery::postCentric($this->selectWithoutTable(), $tables)
+			->whereIn('p.post_uid', array_values($postUids))
+			->orderBy('p.root', 'DESC')
+			->orderBy('p.post_uid', 'DESC')
+			->get();
+
+		return mergeMultiplePostRows($postsResults);
 	}
 }

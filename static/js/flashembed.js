@@ -46,13 +46,12 @@ function openFlashEmbedWindow(file, name, extension, w, h) {
 		swfWindow.style.resize  = "both";
 		swfWindow.style.overflow = "hidden";
 
-		swfWindow.innerHTML = `
-			<div id="swf-embed-header" style="cursor: move;">
-				<img src="${closebuttan}" id="closeButton" style="float: right; cursor: pointer;">
-				<div id="embed-swf-details">${name}, ${w}x${h} <a href="${file}" download="${name}.${extension}" id="downloadButton"><div class="download"></div></a></div>
-			</div>
-			<div id="ruffleContainer" style="width: 100%; height: calc(100% - 20px); position: relative;"></div>
-		`;
+		// build the window from DOM nodes so the file name is never parsed as HTML
+		swfWindow.appendChild(buildEmbedHeader(file, name, extension, w, h));
+		const ruffleContainer = document.createElement("div");
+		ruffleContainer.id = "ruffleContainer";
+		ruffleContainer.style.cssText = "width: 100%; height: calc(100% - 20px); position: relative;";
+		swfWindow.appendChild(ruffleContainer);
 
 		document.body.appendChild(swfWindow);
 
@@ -243,31 +242,51 @@ function disableButtonActionsDuringDrag(button, action, threshold = 20) {
 	};
 }
 
-// fix filenames with apostrophes in inline onclick
+/**
+ * Build the draggable header of the embed window with text nodes only.
+ * @param {string} file URL of the swf
+ * @param {string} name file name shown to the user
+ * @param {string} extension file extension
+ * @param {number} w width
+ * @param {number} h height
+ * @returns {HTMLDivElement}
+ */
+function buildEmbedHeader(file, name, extension, w, h) {
+	const header = document.createElement("div");
+	header.id = "swf-embed-header";
+	header.style.cursor = "move";
+
+	// close button
+	const closeButton = document.createElement("img");
+	closeButton.src = closebuttan;
+	closeButton.id = "closeButton";
+	closeButton.style.cssText = "float: right; cursor: pointer;";
+	header.appendChild(closeButton);
+
+	// name, size and download link
+	const details = document.createElement("div");
+	details.id = "embed-swf-details";
+	details.textContent = `${name}, ${w}x${h} `;
+	const download = document.createElement("a");
+	download.href = file;
+	download.download = `${name}.${extension}`;
+	download.id = "downloadButton";
+	const downloadIcon = document.createElement("div");
+	downloadIcon.className = "download";
+	download.appendChild(downloadIcon);
+	details.appendChild(download);
+	header.appendChild(details);
+
+	return header;
+}
+
+// open the embed window from the data attributes of each Embed link
 window.addEventListener("DOMContentLoaded", () => {
-	// Find every <a class="flashboardEmbedText" onclick="openFlashEmbedWindow('…','…','…',w,h)">
 	const embedLinks = document.querySelectorAll(".flashboardEmbedText");
 	embedLinks.forEach((el) => {
-		const rawOnclick = el.getAttribute("onclick");
-		if (!rawOnclick) return;
-
-		// Match: openFlashEmbedWindow('FILE_URL', 'ESCAPED_FILE_NAME', 'EXTENSION', WIDTH, HEIGHT)
-		const re = /openFlashEmbedWindow\(\s*'(.+?)'\s*,\s*'(.+?)'\s*,\s*'(.+?)'\s*,\s*(\d+)\s*,\s*(\d+)\s*\)/;
-		const match = rawOnclick.match(re);
-		if (!match) return;
-
-		let [_, fileUrl, rawName, ext, w, h] = match;
-
-		// Decode any HTML‐escaped apostrophes (&#039;) into actual apostrophes
-		const decodedName = rawName.replace(/&#039;/g, "'");
-
-		// Remove the broken inline onclick
-		el.removeAttribute("onclick");
-
-		// Add a proper click handler that calls openFlashEmbedWindow(...) with the correct arguments
 		el.addEventListener("click", (evt) => {
 			evt.preventDefault();
-			openFlashEmbedWindow(fileUrl, decodedName, ext, parseInt(w, 10), parseInt(h, 10));
+			openFlashEmbedWindow(el.getAttribute("href"), el.dataset.name || "", el.dataset.ext || "", parseInt(el.dataset.width, 10), parseInt(el.dataset.height, 10));
 		});
 	});
 });

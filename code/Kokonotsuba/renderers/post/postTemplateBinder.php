@@ -101,7 +101,6 @@ final class postTemplateBinder {
 			'{$RECENT_REPLIES}' => $ctx->threadMode ? $this->elements->generateRecentRepliesButton($ctx->crossLink, $ctx->threadResno, $ctx->replyCount) : '',
 			'{$REPLYNUM}' => $ctx->replyCount,
 			'{$FILE_NAME}' => sanitizeStr($fileName),
-			'{$ESCAPED_FILE_NAME}' => str_replace("'", "\\'", sanitizeStr($fileName)),
 			'{$EXTENSION}' => sanitizeStr((string)($file['fileExtension'] ?? '')),
 			'{$FILE_SIZE}' => isset($file['fileSize']) ? formatFileSize($file['fileSize']) : '',
 			'{$FILE_WIDTH}' => $file['fileWidth'] ?? 0,

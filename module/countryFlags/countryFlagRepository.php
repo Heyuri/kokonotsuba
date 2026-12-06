@@ -12,7 +12,7 @@ class countryFlagRepository extends baseRepository {
 	}
 
 	public function insertFlag(int $postUid, string $countryCode): void {
-		$query = "INSERT IGNORE INTO {$this->table} (post_uid, country) VALUES (:post_uid, :country)";
-		$this->query($query, [':post_uid' => $postUid, ':country' => $countryCode]);
+		// first flag per post wins
+		$this->from()->ignore()->insert(['post_uid' => $postUid, 'country' => $countryCode]);
 	}
 }

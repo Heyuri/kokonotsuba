@@ -293,3 +293,30 @@ function closeUnclosedTags(string $html): string {
 
 	return $html;
 }
+
+/**
+ * Apply a replacement to the text between tags only, never to tags or their attributes.
+ *
+ * One split over the HTML: odd pieces are tags and pass through untouched, so a replacement
+ * that inserts markup cannot land inside an attribute value.
+ *
+ * @param string $html The HTML to transform
+ * @param callable(string): string $replace Called with each run of text, returns its replacement
+ * @return string The HTML with only its text runs replaced
+ */
+function replaceInTextNodes(string $html, callable $replace): string {
+	// tags are captured delimiters, so they sit at the odd indexes
+	$pieces = preg_split('/(<[^>]*>)/', $html, -1, PREG_SPLIT_DELIM_CAPTURE);
+
+	// a regex engine failure leaves the HTML as it was
+	if ($pieces === false) {
+		return $html;
+	}
+
+	// replace the text runs, keep the tags
+	foreach ($pieces as $index => $piece) {
+		$pieces[$index] = ($index % 2 === 0 && $piece !== '') ? $replace($piece) : $piece;
+	}
+
+	return implode('', $pieces);
+}

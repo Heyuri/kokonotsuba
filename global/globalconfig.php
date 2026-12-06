@@ -271,4 +271,5 @@ $config = [
 ];
 
 // Site-specific values from global/siteSettings.php win over the defaults above.
-return array_replace($config, $siteSettings);
+// Secrets still at the public defaults are replaced by values generated once for this install.
+return Kokonotsuba\config\generatedSecrets::fill(array_replace($config, $siteSettings), __DIR__.'/generatedSecrets.php');

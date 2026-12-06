@@ -9,11 +9,10 @@ namespace Kokonotsuba\file;
 use Kokonotsuba\post\helper\thumbnailCreator;
 use Kokonotsuba\error\BoardException;
 
-use function Kokonotsuba\libraries\_T;
 use function Kokonotsuba\libraries\getMedianTime;
 use function Kokonotsuba\libraries\createVideoThumbnail;
 use function Kokonotsuba\libraries\isVideo;
-use function Puchiko\strings\sanitizeStr;
+use function Puchiko\deleteFileAtShutdown;
 
 class postFileUploadController {
 	// config
@@ -100,8 +99,10 @@ class postFileUploadController {
 		$mimeType = $this->file->getMimeType();
 		$upfileStatus = $this->file->getFileStatus();
 
-		$this->validateFileSize($fileSize);
-		$this->validateFileExtentionAndMimeType($fileExtention, $mimeType);
+		// size and type, the same checks run on the raw upload
+		$precheck = new uploadPrecheck($this->config);
+		$precheck->assertSizeAllowed($fileSize);
+		$precheck->assertTypeAllowed($fileExtention, $mimeType);
 		$this->validateFileUploadStatus($upfileStatus);
 		$this->validateThumbnail($fileExtention, $mimeType);
 	}
@@ -113,6 +114,9 @@ class postFileUploadController {
 		// Build thumbnail output path
 		$formatSuffix = $this->config['THUMB_SETTING']['Format'];
 		$thumbnailPath = $videoPath . '_thumbnail.' . $formatSuffix;
+
+		// the frame is only an intermediate: remove it however the request ends
+		deleteFileAtShutdown($thumbnailPath);
 
 		// get the halfway timestamp of the video
 		$medianDuration = getMedianTime($videoPath);
@@ -143,51 +147,6 @@ class postFileUploadController {
 		}
 	}
 
-
-	private function validateFileExtentionAndMimeType(string $fileExtention, string $mimeType): void {
-		$ext = strtolower(ltrim($fileExtention, '.'));
-
-		// Check if the extension is allowed
-		if (!array_key_exists($ext, $this->config['ALLOW_UPLOAD_EXT'])) {
-			throw new BoardException(_T('regist_upload_notsupport', ...$this->describeFileType($ext, $mimeType)));
-		}
-
-		// Check if the MIME type matches one of those configured for the extension
-		if (!in_array(strtolower(trim($mimeType)), $this->allowedMimeTypesFor($ext), true)) {
-			throw new BoardException(_T('regist_upload_notsupport', ...$this->describeFileType($ext, $mimeType)));
-		}
-	}
-
-	// Mime types accepted for an extension - comma separated if it has more than one
-	private function allowedMimeTypesFor(string $ext): array {
-		$allowed = $this->config['ALLOW_UPLOAD_EXT'][$ext];
-		$allowed = is_array($allowed) ? $allowed : explode(',', (string)$allowed);
-
-		$allowed = array_map(static fn($mimeType) => strtolower(trim((string)$mimeType)), $allowed);
-
-		return array_filter($allowed, static fn($mimeType) => $mimeType !== '');
-	}
-
-	// Extension and mime type shown in the rejection error - escaped, they come from the upload
-	private function describeFileType(string $fileExtention, string $mimeType): array {
-		$describe = static function (string $value): string {
-			$value = trim($value);
-
-			if ($value === '') {
-				return '?';
-			}
-
-			return sanitizeStr(mb_substr($value, 0, 32));
-		};
-
-		return [$describe($fileExtention), $describe($mimeType)];
-	}
-
-	private function validateFileSize(int $fileSize): void {
-		if ($fileSize > $this->config['MAX_KB'] * 1024) {
-			throw new BoardException(_T('regist_upload_exceedcustom'));
-		}
-	}
 
 	private function validateFileUploadStatus(int $upfileStatus): void {
 		switch($upfileStatus){

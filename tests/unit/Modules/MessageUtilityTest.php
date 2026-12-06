@@ -94,4 +94,38 @@ final class MessageUtilityTest extends TestCase {
 		$u->loginUser('##supersecure');
 		$this->assertStringContains('★', $u->getUsertripCode());
 	}
+
+	public function testParseNameFlagsFakeTripInSenderName(): void {
+		$parsed = $this->make()->parseName('Bob ⬥AbCdEfGhIj');
+
+		$this->assertStringContains('(fraudster)', $parsed['name']);
+	}
+
+	public function testParseNameStripsBidiControls(): void {
+		$parsed = $this->make()->parseName("Bob\u{202E}lol");
+
+		$this->assertSame('Boblol', $parsed['name']);
+	}
+
+	public function testPostTripcodeReplacesFormLogin(): void {
+		$u = $this->make();
+		$u->loginUser('#forcedbyattacker');
+		$forced = $u->getUsertripCode();
+
+		// the user then posts with their own trip
+		$u->loginFromPostTripcode('OwnTrip123', '');
+
+		$this->assertSame('◆OwnTrip123', $u->getUsertripCode());
+		$this->assertNotSame($forced, $u->getUsertripCode());
+	}
+
+	public function testPostWithoutTripcodeKeepsIdentity(): void {
+		$u = $this->make();
+		$u->loginUser('#mine');
+		$before = $u->getUsertripCode();
+
+		$u->loginFromPostTripcode('', '');
+
+		$this->assertSame($before, $u->getUsertripCode());
+	}
 }

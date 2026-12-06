@@ -119,6 +119,10 @@ const kkStore = (function () {
 	function lsSet(key, val) { try { localStorage.setItem(key, val); } catch (e) {} }
 	function lsRemove(key) { try { localStorage.removeItem(key); } catch (e) {} }
 
+	// A hub value as a string, or null; any sibling subdomain can write the hub,
+	// so non-string values are dropped instead of being coerced into the mirror.
+	function hubString(val) { return typeof val === 'string' ? val : null; }
+
 	/* Echo suppression.
 	 *
 	 * When STATIC_URL shares the board's origin, our own hub iframe sees a native
@@ -272,7 +276,7 @@ const kkStore = (function () {
 					else post({ __kkstore: 1, type: 'remove', key: k });
 					return;
 				}
-				if (Object.prototype.hasOwnProperty.call(data, k) && data[k] !== null) {
+				if (Object.prototype.hasOwnProperty.call(data, k) && hubString(data[k]) !== null) {
 					// Adopt the hub's value into the local mirror.
 					lsSet(k, data[k]);
 				} else {
@@ -285,7 +289,10 @@ const kkStore = (function () {
 			settle();
 			keys.forEach(fireChange);
 		} else if (d.type === 'change' && isShared(d.key)) {
-			var incoming = (d.value === null || d.value === undefined) ? null : d.value;
+			// A removal is null; any other non-string value is malformed and ignored
+			var isRemoval = d.value === null || d.value === undefined;
+			if (!isRemoval && hubString(d.value) === null) return;
+			var incoming = isRemoval ? null : d.value;
 			// Recognize (and consume) the echo of our own write. The hub confirms every
 			// accepted write back to its writer, so this echo marks where our write landed
 			// in the hub's ordered change stream.

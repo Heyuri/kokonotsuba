@@ -98,8 +98,10 @@ class boardRepository extends baseRepository {
 	 */
 	public function getAllRegularBoards() {
 		return $this->cacheMethodResult(__METHOD__, function () {
-			$query = "SELECT * FROM {$this->table} WHERE board_uid > 0";
-			return $this->queryAllAsClass($query, [], '\Kokonotsuba\board\boardData');
+			// every board but the system board
+			return $this->from()
+				->where('board_uid', '>', 0)
+				->getAs(boardData::class);
 		});
 	}
 
@@ -110,8 +112,11 @@ class boardRepository extends baseRepository {
 	 */
 	public function getAllRegularBoardUIDs() {
 		return $this->cacheMethodResult(__METHOD__, function () {
-			$query = "SELECT board_uid FROM {$this->table} WHERE board_uid > 0";
-			return $this->queryAllAsClass($query, [], '\Kokonotsuba\board\boardData');
+			// uids of every board but the system board
+			return $this->from()
+				->select('board_uid')
+				->where('board_uid', '>', 0)
+				->getAs(boardData::class);
 		});
 	}
 
@@ -122,7 +127,8 @@ class boardRepository extends baseRepository {
 	 */
 	public function getAllBoardUIDs() {
 		return $this->cacheMethodResult(__METHOD__, function () {
-			return $this->queryFlatColumn("SELECT board_uid FROM {$this->table}");
+			// every board's uid
+			return $this->from()->select('board_uid')->pluck();
 		});
 	}
 
@@ -227,9 +233,9 @@ class boardRepository extends baseRepository {
 	 */
 	public function isIdentifierTaken(string $identifier, int $exceptUid = 0): bool {
 		// any other row with this identifier
-		return (bool) $this->queryColumn(
-			"SELECT 1 FROM {$this->table} WHERE board_identifier = :identifier AND board_uid <> :except LIMIT 1",
-			[':identifier' => $identifier, ':except' => $exceptUid]
-		);
+		return $this->from()
+			->where('board_identifier', $identifier)
+			->where('board_uid', '<>', $exceptUid)
+			->exists();
 	}
 }

@@ -4,6 +4,8 @@ namespace Kokonotsuba\Modules\banner;
 
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
+use Kokonotsuba\database\query\queryBuilder;
+use Kokonotsuba\database\query\sql;
 
 class bannerRepository extends baseRepository {
 	public function __construct(
@@ -15,15 +17,28 @@ class bannerRepository extends baseRepository {
 
 	/** Approved and active banners of one preset. */
 	public function getApprovedActivePaginated(string $preset, int $limit, int $offset = 0): array {
-		$query = "SELECT * FROM {$this->table} WHERE preset = :preset AND is_active = 1 AND is_approved = 1 ORDER BY date_submitted DESC";
-		$params = [':preset' => $preset];
-		$this->paginate($query, $params, $limit, $offset);
+		// one page, newest first
+		return $this->approvedActive($preset)
+			->orderBy('date_submitted', 'DESC')
+			->limit($limit, $offset)
+			->getAs(bannerEntry::class);
+	}
 
-		return $this->queryAllAsClass($query, $params, bannerEntry::class);
+	/**
+	 * Builder over one preset's approved and active banners.
+	 *
+	 * @param string $preset Preset name.
+	 * @return queryBuilder
+	 */
+	private function approvedActive(string $preset): queryBuilder {
+		return $this->from()
+			->where('preset', $preset)
+			->where('is_active', 1)
+			->where('is_approved', 1);
 	}
 
 	public function countApprovedActive(string $preset): int {
-		return $this->count('preset = :preset AND is_active = 1 AND is_approved = 1', [':preset' => $preset]);
+		return $this->approvedActive($preset)->count();
 	}
 
 	public function hasApprovedActive(string $preset): bool {
@@ -35,29 +50,46 @@ class bannerRepository extends baseRepository {
 	 * the staff alerts widget's Banners row. Every preset counts towards it.
 	 */
 	public function countPending(): int {
-		return $this->count('is_approved = 0');
+		return $this->from()->where('is_approved', 0)->count();
 	}
 
 	/** Every banner, or only one preset's when $preset is given. */
 	public function getAllPaginated(?string $preset, int $limit, int $offset = 0): array {
-		$where = $preset === null ? '' : ' WHERE preset = :preset';
-		$params = $preset === null ? [] : [':preset' => $preset];
-
-		$query = "SELECT * FROM {$this->table}{$where} ORDER BY date_submitted DESC";
-		$this->paginate($query, $params, $limit, $offset);
-
-		return $this->queryAllAsClass($query, $params, bannerEntry::class);
+		// one page, newest first
+		return $this->inPreset($preset)
+			->orderBy('date_submitted', 'DESC')
+			->limit($limit, $offset)
+			->getAs(bannerEntry::class);
 	}
 
 	public function countAll(?string $preset): int {
-		return $preset === null
-			? $this->count()
-			: $this->count('preset = :preset', [':preset' => $preset]);
+		return $this->inPreset($preset)->count();
+	}
+
+	/**
+	 * Every banner, or only one preset's when $preset is given.
+	 *
+	 * @param string|null $preset Preset name, or null for all.
+	 * @return queryBuilder
+	 */
+	private function inPreset(?string $preset): queryBuilder {
+		// every banner
+		$query = $this->from();
+
+		// narrow to the preset
+		if ($preset !== null) {
+			$query->where('preset', $preset);
+		}
+
+		return $query;
 	}
 
 	public function getRandomActive(string $preset): ?bannerEntry {
-		$query = "SELECT * FROM {$this->table} WHERE preset = :preset AND is_active = 1 AND is_approved = 1 ORDER BY RAND() LIMIT 1";
-		$result = $this->queryAsClass($query, [':preset' => $preset], bannerEntry::class);
+		// one approved and active banner picked at random
+		$result = $this->approvedActive($preset)
+			->orderBy(sql::fn('RAND'))
+			->limit(1)
+			->firstAs(bannerEntry::class);
 
 		return $result ?: null;
 	}
@@ -105,8 +137,14 @@ class bannerRepository extends baseRepository {
 
 	/** Last submission this address made towards one preset, for the flood check. */
 	public function getLastSubmissionTimeForIp(string $preset, string $ip): ?string {
-		$query = "SELECT date_submitted FROM {$this->table} WHERE preset = :preset AND ip_address = :ip ORDER BY date_submitted DESC LIMIT 1";
-		$result = $this->queryValue($query, [':preset' => $preset, ':ip' => $ip]);
+		// newest submission from this address
+		$result = $this->from()
+			->select('date_submitted')
+			->where('preset', $preset)
+			->where('ip_address', $ip)
+			->orderBy('date_submitted', 'DESC')
+			->limit(1)
+			->value();
 
 		return $result !== false && $result !== null ? (string) $result : null;
 	}

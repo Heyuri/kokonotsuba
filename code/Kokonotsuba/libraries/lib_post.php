@@ -17,14 +17,11 @@ use Kokonotsuba\request\request;
 use Kokonotsuba\thumb\imageProbe;
 use Kokonotsuba\userRole;
 
+use function Puchiko\commandTimeoutPrefix;
+use function Puchiko\ffmpegInputGuard;
 use function Puchiko\getVideoDimensions;
 use function Puchiko\removeGpsDataFromJpeg;
 use function Puchiko\strings\getswfsize;
-
-/* Catch impersonators and modify name to display such */
-function catchFraudsters(&$name) {
-	if (preg_match('/[◆♦★]/u', $name)) $name .= " (fraudster)";
-}
 
 /** The board with this uid, from the request's board registry. */
 function searchBoardArrayForBoard(int $targetBoardUID): ?board {
@@ -90,16 +87,16 @@ function getUserFileFromRequest(string $tempFilename, string $fileName, int $fil
 	// get timestamp in ms
 	$timeInMillisecond = (int) ($request->getRequestTimeFloat() * 1000);
 
-	// remove EXIF if jpeg AND exiftool available
-	if (isJpegExtension($extension) && isExiftoolAvailable()) {
+	// detect mime type
+	$mimeType = detectMimeType($tempFilename);
+
+	// strip GPS tags from a real JPEG, never from whatever else was named .jpg
+	if (isJpegExtension($extension) && $mimeType === 'image/jpeg' && isExiftoolAvailable()) {
 		removeGpsDataFromJpeg($tempFilename);
 	}
 
 	// get filename without extension
 	$fileName = pathinfo($fileName, PATHINFO_FILENAME);
-
-	// detect mime type
-	$mimeType = detectMimeType($tempFilename);
 
 	// get file size
 	$fileSize = filesize($tempFilename);
@@ -169,7 +166,7 @@ function isExiftoolAvailable(): bool {
 
 function getMedianTime($videoPath) {
 	// Escape the path to prevent command injection
-	$cmd = "ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 " . escapeshellarg($videoPath);
+	$cmd = "ffprobe -v error " . ffmpegInputGuard() . " -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 " . escapeshellarg($videoPath);
 	
 	// Execute the command and capture output
 	$duration = (float)exec($cmd);
@@ -198,7 +195,8 @@ function createVideoThumbnail(string $videoPath, string $outputImagePath, string
     $escapedTimestamp = escapeshellarg($timestamp);
 
     // Build the command without -f for format unless really necessary
-    $cmd = "ffmpeg -y -ss {$escapedTimestamp} -i {$escapedVideo} -vframes 1 {$escapedOutput} 2>&1";
+    // bounded in time and to one thread
+    $cmd = commandTimeoutPrefix(20) . "ffmpeg -y -threads 1 " . ffmpegInputGuard() . " -ss {$escapedTimestamp} -i {$escapedVideo} -vframes 1 {$escapedOutput} 2>&1";
 
     // Execute and capture output
     exec($cmd, $output, $returnCode);

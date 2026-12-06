@@ -171,7 +171,9 @@ const kktwch = { name: "KK Thread watcher",
 			var meta = document.querySelector('meta[name="threadWatcherMaxOwnPosts"]');
 			var max = meta ? parseInt(meta.content, 10) : NaN;
 			if (!(max > 0)) max = 300;
+			// Only "board_no" keys of sane length survive; the list is shared across subdomains
 			return Object.keys(data)
+				.filter(kktwch.isOwnPostKey)
 				.sort(function (a, b) { return (data[b] || 0) - (data[a] || 0); })
 				.slice(0, max)
 				.map(function (key) {
@@ -180,6 +182,11 @@ const kktwch = { name: "KK Thread watcher",
 		} catch (e) {
 			return [];
 		}
+	},
+
+	// True for an own-post key in posting.js's "board_no" form with sane lengths.
+	isOwnPostKey: function (key) {
+		return /^\d{1,10}_\d{1,12}$/.test(key);
 	},
 
 	// True if the given board UID + post number is one of the user's own posts.
@@ -1282,7 +1289,7 @@ const kktwch = { name: "KK Thread watcher",
 						// corrects an entry watched where the link on the page was relative
 						// (e.g. a cross-subdomain thread on the overboard, whose href the
 						// browser resolved against the board being read at the time).
-						if (typeof info.url === 'string' && info.url !== '') {
+						if (kktwch.safeUrl(info.url)) {
 							entry.url = info.url;
 						}
 						if (typeof info.label === 'string' && info.label !== '') {
@@ -1559,7 +1566,8 @@ const kktwch = { name: "KK Thread watcher",
 	// (post elements have id "p{boardId}_{no}") so reading resumes where it left off.
 	// Otherwise link to the thread as captured at watch time.
 	buildThreadUrl: function (entry) {
-		var base = entry.url || '#';
+		// Stored urls can be planted by a sibling subdomain, so only http(s) is used
+		var base = kktwch.safeUrl(entry.url) || '#';
 		if (base === '#' || !entry.boardId) return base;
 
 		var anchorNo = null;
@@ -1574,6 +1582,28 @@ const kktwch = { name: "KK Thread watcher",
 		var hashIdx = base.indexOf('#');
 		if (hashIdx !== -1) base = base.slice(0, hashIdx);
 		return base + '#p' + entry.boardId + '_' + anchorNo;
+	},
+
+	// Return the url when it resolves to http: or https:, otherwise null.
+	// Guards every stored or fetched url before it becomes an href or a navigation.
+	safeUrl: function (value) {
+		// Only non-empty strings can be urls
+		if (typeof value !== 'string' || value === '') return null;
+
+		// Resolve against the page and check the scheme
+		try {
+			var protocol = new URL(value, location.href).protocol;
+			return (protocol === 'http:' || protocol === 'https:') ? value : null;
+		} catch (e) {
+			return null;
+		}
+	},
+
+	// Navigate to a url only when it passes safeUrl.
+	navigateSafe: function (value) {
+		// Drop anything that is not http(s)
+		var url = kktwch.safeUrl(value);
+		if (url) window.location.href = url;
 	},
 
 	// Max characters for a client-side label fallback; read from the server-emitted meta
@@ -1672,7 +1702,7 @@ const kktwch = { name: "KK Thread watcher",
 			});
 			notif.onclick = function () {
 				window.focus();
-				if (item.url) window.location.href = item.url;
+				kktwch.navigateSafe(item.url);
 				notif.close();
 			};
 		} catch (e) {}
@@ -1700,7 +1730,7 @@ const kktwch = { name: "KK Thread watcher",
 			});
 			notif.onclick = function () {
 				window.focus();
-				if (latest.url) window.location.href = latest.url;
+				kktwch.navigateSafe(latest.url);
 				notif.close();
 			};
 		} catch (e) {}
@@ -1730,7 +1760,7 @@ const kktwch = { name: "KK Thread watcher",
 
 					notif.onclick = function () {
 						window.focus();
-						if (entry.url) {
+						if (kktwch.safeUrl(entry.url)) {
 							window.location.href = kktwch.buildThreadUrl(entry);
 						}
 						notif.close();
@@ -2010,6 +2040,7 @@ const kktwch = { name: "KK Thread watcher",
 			// Fill in the link. When there are unread replies and we know the first one,
 			// anchor the link directly to it so clicking jumps to where reading resumes.
 			var link = row.querySelector('.threadWatcherLink');
+			// buildThreadUrl falls back to '#' for an unsafe stored url
 			link.href = kktwch.buildThreadUrl(entry);
 			link.textContent = displayName;
 			link.title = displayName;

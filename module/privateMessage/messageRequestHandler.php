@@ -3,9 +3,11 @@
 namespace Kokonotsuba\Modules\privateMessage;
 
 use Kokonotsuba\error\BoardException;
+use Kokonotsuba\ip\ipAnonymizer;
 use Kokonotsuba\request\request;
 
 use function Kokonotsuba\libraries\_T;
+use function Kokonotsuba\libraries\requirePostWithCsrf;
 use function Puchiko\json\sendJsonResponse;
 use function Puchiko\request\redirect;
 use function Puchiko\strings\strlenUnicode;
@@ -19,6 +21,8 @@ class messageRequestHandler {
         private request $request,
         private int $inputMax = 100,
         private int $messagesPerPage = 20,
+        private int $sendLimit = 10,
+        private int $sendLimitWindow = 600,
     ) {}
 
 	public function handleInboxPage(string $prefillRecipient = ''): void {
@@ -66,8 +70,8 @@ class messageRequestHandler {
 			throw new BoardException(_T('pm_message_not_found'), 404);
 		}
 
-		// only sender or recipient can view
-		if ($message['sender_tripcode'] !== $tripCode && $message['recipient_tripcode'] !== $tripCode) {
+		// only a party who has not deleted it can view
+		if (!messageRepository::isVisibleTo($message, $tripCode)) {
 			throw new BoardException(_T('pm_no_conversation'), 403);
 		}
 
@@ -117,14 +121,35 @@ class messageRequestHandler {
 			throw new BoardException(_T('pm_login_required'), 403);
 		}
 
+		$ipAddress = (string) $this->request->userIp();
+
+		$this->assertUnderSendLimit($senderTripCode, $ipAddress);
+
 		$parsed = $this->messageUtility->parseName($rawName);
 		$displayName = $parsed['name'];
 
-		$ipAddress = (string) $this->request->userIp();
 		$this->messageService->sendMessage($senderTripCode, $recipient, $displayName, $subject, $body, $ipAddress);
 
 		redirect($this->messageUtility->getModulePageURL());
 		exit();
+	}
+
+	/**
+	 * Refuse a message once the trip or the address has hit the send limit.
+	 *
+	 * @param string $senderTripCode Sender trip key.
+	 * @param string $ipAddress Sender address.
+	 * @return void
+	 * @throws BoardException 429 when over the limit.
+	 */
+	private function assertUnderSendLimit(string $senderTripCode, string $ipAddress): void {
+		// a lookup keyed on an address matches its anonymized form too
+		$ipForms = ipAnonymizer::fromSettings()->storedForms($ipAddress);
+
+		$isOver = $this->messageService->isOverSendLimit($senderTripCode, $ipForms, $this->sendLimit, $this->sendLimitWindow);
+		if ($isOver) {
+			throw new BoardException(_T('pm_send_limit_reached'), 429);
+		}
 	}
 
 	private function handleDeleteMessages(): void {
@@ -173,7 +198,15 @@ class messageRequestHandler {
 		exit;
 	}
 
+	/**
+	 * Dispatch a POST from one of the PM forms. Every action changes state, so each needs the CSRF token.
+	 *
+	 * @return void
+	 */
 	public function handlePostRequest(): void {
+		// refuse a forged form before anything is read from it
+		requirePostWithCsrf($this->request);
+
 		$action = $this->request->getParameter('action', 'POST') ?? '';
 		$tripAuthorized = $this->messageUtility->isLoggedIn();
 

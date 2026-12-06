@@ -5,6 +5,7 @@ namespace Kokonotsuba\migrations;
 use InvalidArgumentException;
 use Kokonotsuba\database\databaseConnection;
 use Kokonotsuba\database\ValidatesIdentifiersTrait;
+use Kokonotsuba\database\query\liveSchemaProvider;
 
 /**
  * Executes migration SQL, expanding {LOGICAL_TABLE} placeholders against the canonical table
@@ -65,6 +66,9 @@ class sqlRunner {
 
 		if (!$this->dryRun) {
 			$this->databaseConnection->execute($expanded, $params);
+
+			// the statement may have changed columns: the builder rereads them on next use
+			liveSchemaProvider::forget();
 		}
 	}
 

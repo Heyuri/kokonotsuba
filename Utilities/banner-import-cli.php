@@ -39,7 +39,7 @@ require $rootDir.'/module/banner/bannerPresetRegistry.php';
 require $rootDir.'/module/banner/bannerEntry.php';
 require $rootDir.'/module/banner/bannerRepository.php';
 require $rootDir.'/module/banner/bannerService.php';
-require $rootDir.'/module/banner/bannerLib.php';
+require_once $rootDir.'/module/banner/bannerLib.php';
 require $rootDir.'/module/banner/bannerImporter.php';
 
 $argumentList = array_slice($argv, 1);

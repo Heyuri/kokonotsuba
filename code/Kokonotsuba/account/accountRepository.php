@@ -4,7 +4,7 @@ namespace Kokonotsuba\account;
 
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
-use Kokonotsuba\database\SqlExpression;
+use Kokonotsuba\database\query\sql;
 
 /** Repository for staff account records. */
 class accountRepository extends baseRepository {
@@ -67,7 +67,7 @@ class accountRepository extends baseRepository {
 			'username' => $username,
 			'role' => $role,
 			'password_hash' => $passwordHash,
-			'date_added' => SqlExpression::now(),
+			'date_added' => sql::now(),
 		]);
 	}
 
@@ -78,7 +78,7 @@ class accountRepository extends baseRepository {
 	 * @return void
 	 */
 	public function updateLastLoginByID($id) {
-		$this->updateWhere(['last_login' => SqlExpression::now()], 'id', $id);
+		$this->updateWhere(['last_login' => sql::now()], 'id', $id);
 	}
 	
 	/**
@@ -112,6 +112,6 @@ class accountRepository extends baseRepository {
 	 * @return void
 	 */
 	public function incrementAccountActionRecordByID($id) {
-		$this->updateWhere(['number_of_actions' => SqlExpression::increment('number_of_actions')], 'id', $id);
+		$this->updateWhere(['number_of_actions' => sql::increment('number_of_actions')], 'id', $id);
 	}
 }

@@ -20,13 +20,16 @@ class loginAttemptService {
 	/**
 	 * Seconds the caller must wait before this login may be tried, 0 when it may proceed.
 	 *
-	 * @param string $username Username as typed.
-	 * @param string $ip       Client IP.
+	 * @param string   $username  Username as typed.
+	 * @param string   $ip        Client IP.
+	 * @param int|null $accountId Account the username resolved to, so every spelling the database
+	 *                            folds onto it shares one counter; null when there is none.
 	 * @return int
 	 */
-	public function getLockoutSeconds(string $username, string $ip): int {
-		$byUsername = $this->loginAttemptRepository->failureStatsForUsername(
+	public function getLockoutSeconds(string $username, string $ip, ?int $accountId = null): int {
+		$byUsername = $this->loginAttemptRepository->failureStatsForAccount(
 			$username,
+			$accountId,
 			$this->usernamePolicy->getWindowSeconds()
 		);
 		$byIp = $this->loginAttemptRepository->failureStatsForIp(
@@ -54,16 +57,19 @@ class loginAttemptService {
 	}
 
 	/**
-	 * Retire the failures a successful login clears, and prune the ledger's tail.
+	 * Retire the failures a successful login clears (those against the account that got in, not
+	 * the IP's failures against other accounts), and prune the ledger's tail.
 	 * The rows stay behind unnotified so the account holder is still warned about them.
 	 *
-	 * @param string $username Username as typed.
-	 * @param string $ip       Client IP.
+	 * @param string $username  Username as typed.
+	 * @param int    $accountId Account that authenticated.
 	 * @return void
 	 */
-	public function recordSuccess(string $username, string $ip): void {
-		$this->loginAttemptRepository->clearCountedForUsername($username);
-		$this->loginAttemptRepository->clearCountedForIp($ip);
+	public function recordSuccess(string $username, int $accountId): void {
+		// the account's failures stop counting
+		$this->loginAttemptRepository->clearCountedForLogin($username, $accountId);
+
+		// old rows go
 		$this->loginAttemptRepository->pruneOlderThan($this->retentionDays);
 	}
 

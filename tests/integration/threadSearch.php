@@ -25,11 +25,16 @@ require_once $root . '/code/Kokonotsuba/libraries/lib_database.php';
 require_once $root . '/code/Kokonotsuba/libraries/lib_query.php';
 
 use Kokonotsuba\database\databaseConnection;
+use Kokonotsuba\database\filter\postFilters;
+use Kokonotsuba\database\query\liveSchemaProvider;
+use Kokonotsuba\database\query\queryBuilder;
 use Kokonotsuba\migrations\migrationLedger;
 use Kokonotsuba\migrations\migrationRunner;
 use Kokonotsuba\migrations\schemaInspector;
 use Kokonotsuba\post\postSearchRepository;
 use Kokonotsuba\post\postSearchService;
+use Kokonotsuba\thread\postRedirectRepository;
+use Kokonotsuba\thread\threadRepository;
 
 $passed = 0;
 $failed = [];
@@ -105,7 +110,7 @@ $pdo->exec('SET FOREIGN_KEY_CHECKS = 1');
 
 $pdo->exec(
 	"INSERT INTO `{$tableNames['BOARD_TABLE']}` (board_uid, board_identifier, board_title, storage_directory_name, listed)
-	 VALUES (1, 'a', 'Board A', 'a', 1)"
+	 VALUES (1, 'a', 'Board A', 'a', 1), (2, 'b', 'Board B', 'b', 1)"
 );
 
 $insertThread = $pdo->prepare(
@@ -185,6 +190,128 @@ testCase('a reply number finds nothing', function () use ($search) {
 testCase('a subject match is searched', function () use ($search) {
 	$result = $search->searchThreads([], ['sub' => 'pets'], [1], 'last_bump_time', 1, 10);
 	assertSameValue(['t-a'], $result['thread_uids'], 'thread uids');
+});
+
+testCase('board list keys never reach the SQL', function () use ($search) {
+	// hostile keys, values naming a board that does not exist
+	$boardUids = ['B' => 99, 'B) OR (1=1' => 99];
+
+	// both search paths must stay limited to board 99
+	$threads = $search->searchThreads([], ['com' => 'cats'], $boardUids, 'last_bump_time', 1, 10);
+	assertSameValue(0, $threads['total'], 'thread total');
+	$posts = $search->searchPosts([], ['com' => 'cats'], $boardUids, false);
+	assertSameValue(0, (int)($posts['total_posts'] ?? 0), 'post total');
+});
+
+echo "\nnative prepares: statements that once reused a placeholder\n";
+
+$t = static fn(string $key): string => $tableNames[$key];
+
+testCase('tripcode search binds each comparison separately', function () use ($search) {
+	// general branch (UNION) and the plain branch
+	$search->searchPosts([], ['general' => 'cats', 'name_tripcode' => 'abc'], [1], false);
+	$search->searchPosts([], ['name_tripcode' => 'abc'], [1], false);
+	assertSameValue(true, true, 'ran');
+});
+
+testCase('bumpThread runs', function () use ($databaseConnection, $t) {
+	$threads = new threadRepository($databaseConnection, $t('POST_TABLE'), $t('THREAD_TABLE'), $t('THREAD_THEMES_TABLE'), $t('DELETED_POSTS_TABLE'), $t('FILE_TABLE'), $t('ACCOUNT_TABLE'), $t('SOUDANE_TABLE'), $t('NOTE_TABLE'), $t('COUNTRY_FLAG_TABLE'), $t('DISPLAY_IP_TABLE'), $t('REPORT_TABLE'));
+	$threads->bumpThread('t-a');
+	assertSameValue(true, true, 'ran');
+});
+
+testCase('addRedirect runs', function () use ($databaseConnection, $t) {
+	(new postRedirectRepository($databaseConnection, $t('THREAD_REDIRECT_TABLE'), $t('THREAD_TABLE')))->addRedirect(1, 2, 't-a');
+
+	// the subquery filled in the OP number
+	assertSameValue(100, (int)$databaseConnection->fetchValue("SELECT post_op_number FROM `{$t('THREAD_REDIRECT_TABLE')}` WHERE thread_uid = 't-a'"), 'op number');
+});
+
+testCase('the tripcode post filter runs', function () use ($databaseConnection, $t) {
+	// the post filter rules on a builder over the posts table
+	$query = new queryBuilder($databaseConnection, new liveSchemaProvider($databaseConnection), $t('POST_TABLE'));
+	postFilters::rules()->apply($query, ['tripcode' => 'abc']);
+	assertSameValue(0, $query->count(), 'count');
+});
+
+echo "\nprivilege escalation through search (board[] keys)\n";
+
+$accountTable = $tableNames['ACCOUNT_TABLE'];
+$pdo->exec("INSERT INTO `{$accountTable}` (username, role, password_hash) VALUES ('pen', 25, 'x')");
+
+// read pen's role straight from the table
+$penRole = static fn(): int => (int)$pdo->query("SELECT role FROM `{$accountTable}` WHERE username = 'pen'")->fetchColumn();
+
+// the reported payload: close the board group, stack an UPDATE, reopen so the LIMIT tail still parses
+$escalationKey = "B); UPDATE {$accountTable} SET role=100 WHERE username=0x70656e; SELECT 1 FROM {$tableNames['POST_TABLE']} WHERE (1";
+$escalationBoards = ['B' => 1, $escalationKey => 1];
+
+testCase('raw PDO with stacked statements really escalates (proves the payload)', function () use ($pdo, $penRole, $tableNames, $escalationBoards) {
+	// rebuild the old vulnerable shape: keys spliced into placeholder names
+	$clauses = [];
+	$params = [];
+	foreach ($escalationBoards as $key => $uid) {
+		$clauses[] = "p.boardUID = :board_{$key}";
+		$params[":board_{$key}"] = $uid;
+	}
+	$sql = "SELECT p.post_uid FROM `{$tableNames['POST_TABLE']}` p WHERE (" . implode(' OR ', $clauses) . ") LIMIT :_limit OFFSET :_offset";
+	$params[':_limit'] = 10;
+	$params[':_offset'] = 0;
+
+	// run every statement of the batch, ints bound as ints like the app does
+	try {
+		$stmt = $pdo->prepare($sql);
+		foreach ($params as $name => $value) {
+			$stmt->bindValue($name, $value, PDO::PARAM_INT);
+		}
+		$stmt->execute();
+		do { $stmt->fetchAll(); } while ($stmt->nextRowset());
+
+		assertSameValue(100, $penRole(), 'role after raw PDO');
+	} finally {
+		// put pen back for the real checks
+		$pdo->exec("UPDATE `{$tableNames['ACCOUNT_TABLE']}` SET role = 25 WHERE username = 'pen'");
+	}
+});
+
+testCase('post search with the payload leaves the role alone', function () use ($search, $penRole, $escalationBoards) {
+	$search->searchPosts([], ['com' => 'cats'], $escalationBoards, false);
+	assertSameValue(25, $penRole(), 'role after post search');
+});
+
+testCase('thread search with the payload leaves the role alone', function () use ($search, $penRole, $escalationBoards) {
+	$search->searchThreads([], ['com' => 'cats'], $escalationBoards, 'last_bump_time', 1, 10);
+	assertSameValue(25, $penRole(), 'role after thread search');
+});
+
+testCase('a repository that forgets to renumber is still refused', function () use ($databaseConnection, $penRole, $tableNames, $escalationKey) {
+	$sql = "SELECT 1 FROM `{$tableNames['POST_TABLE']}` p WHERE (p.boardUID = :board_{$escalationKey})";
+
+	// the name guard rejects it before prepare
+	$refused = false;
+	try {
+		$databaseConnection->fetchAllAsArray($sql, [":board_{$escalationKey}" => 1]);
+	} catch (InvalidArgumentException $e) {
+		$refused = true;
+	}
+
+	assertSameValue(true, $refused, 'refused');
+	assertSameValue(25, $penRole(), 'role');
+});
+
+testCase('stacked statements are off even with clean parameter names', function () use ($databaseConnection, $penRole, $tableNames) {
+	$sql = "SELECT 1; UPDATE `{$tableNames['ACCOUNT_TABLE']}` SET role = 100 WHERE username = 'pen'";
+
+	// the server sees one statement and rejects the syntax
+	$failedToRun = false;
+	try {
+		$databaseConnection->execute($sql);
+	} catch (PDOException $e) {
+		$failedToRun = true;
+	}
+
+	assertSameValue(true, $failedToRun, 'stacked query refused');
+	assertSameValue(25, $penRole(), 'role');
 });
 
 echo "\n";
