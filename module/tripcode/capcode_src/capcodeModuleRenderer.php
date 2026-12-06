@@ -2,6 +2,8 @@
 
 namespace Kokonotsuba\Modules\tripcode;
 
+use Kokonotsuba\post\textFormat;
+
 use Kokonotsuba\board\board;
 use Kokonotsuba\error\BoardException;
 use Kokonotsuba\capcode_backend\capcodeService;
@@ -158,7 +160,9 @@ class capcodeModuleRenderer {
 			'',
 			'',
 			$capcodeKey,
-			''
+			'',
+			false,
+			textFormat::LEGACY_HTML
 		);
 
 		// return the name html
@@ -287,7 +291,8 @@ class capcodeModuleRenderer {
 			$secureTripcode,
 			'',
 			'',
-			false
+			false,
+			textFormat::LEGACY_HTML
 		);
 
 		// return preview

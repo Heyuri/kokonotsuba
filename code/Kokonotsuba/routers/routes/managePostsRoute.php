@@ -102,6 +102,9 @@ class managePostsRoute implements route {
 			return;
 		}
 
+		// managing posts lets staff see the list; deleting from it takes the delete role too
+		$this->softErrorHandler->handleAuthError($this->config['AuthLevels']['CAN_DELETE_POST']);
+
 		$onlyDeleteImages = !empty($this->request->getParameter('onlyimgdel', 'POST'));
 		$this->deletePostsFromCheckboxes($postUidsFromCheckbox, $onlyDeleteImages, $context['accountId']);
 	}

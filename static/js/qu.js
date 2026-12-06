@@ -1,6 +1,24 @@
 /* LOL HEYURI
  */
 
+/**
+ * Escape a raw text node value so it matches the serialized outerHTML around it.
+ * @param {string} text raw text
+ * @returns {string} escaped text
+ */
+function escapeSelectText(text) {
+	return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+/**
+ * Turn the tag-stripped selection back into plain text in an inert document.
+ * @param {string} html stripped selection markup
+ * @returns {string} plain text
+ */
+function decodeSelectText(html) {
+	return new DOMParser().parseFromString(html, "text/html").body.textContent || "";
+}
+
 function getSelectTxt() {
 	var selectStr = "", selection;
 	if (document.selection) { //for IE8
@@ -15,7 +33,7 @@ function getSelectTxt() {
 					selectStr += els[i].outerHTML;
 				}
 				if (els[i].nodeType == 3) {
-					selectStr += els[i].nodeValue;
+					selectStr += escapeSelectText(els[i].nodeValue);
 				}
 			}
 			selectStr = selectStr.replace(/<br>|<blockquote>/ig, "\n");
@@ -25,6 +43,7 @@ function getSelectTxt() {
 			selectStr = selectStr.replace(/ +(\n|$)/gm, "$1");
 			selectStr = selectStr.replace(/\n+/gm, '\n');
 			selectStr = selectStr.replace(/^\n/gm, '');
+			selectStr = decodeSelectText(selectStr);
 		} else {
 			selectStr = selection.toString().replace(/^ */gm, '').replace(/^\n\n/gm, '');
 		}
@@ -130,8 +149,16 @@ const kkqu = {
 			selpop.style.left = x+"px";
 			selpop.style.top = (y-25)+"px";
 		}
-		selpop.innerHTML = '<a class="linkjs" href="javascript:kkqu.selwrite();">Quote</a>'+
-			'<div id="slptmp">'+txt+'</div>';
+		// build with DOM nodes so the selected text is never parsed as HTML
+		var quoteLink = $doc.createElement("a");
+		quoteLink.className = "linkjs";
+		quoteLink.href = "javascript:kkqu.selwrite();";
+		quoteLink.textContent = "Quote";
+		selpop.appendChild(quoteLink);
+		var selTmp = $doc.createElement("div");
+		selTmp.id = "slptmp";
+		selTmp.textContent = txt;
+		selpop.appendChild(selTmp);
 		$doc.body.appendChild(selpop);
 	},
 	selwrite: function () {

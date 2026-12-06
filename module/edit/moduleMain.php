@@ -200,6 +200,11 @@ class moduleMain extends abstractModuleMain {
 			return;
 		}
 
+		// legacy posts cannot be edited, so they get no entry
+		if ($this->isLegacyPost($post)) {
+			return;
+		}
+
 		$widgetArray[] = $this->buildWidgetEntry($this->getStaffEditUrl($post->getUid()), self::WIDGET_ACTION, _T('edit_own_post'), '', [], postMenu::GROUP_EDIT);
 	}
 
@@ -478,7 +483,10 @@ class moduleMain extends abstractModuleMain {
 				'tag' => $request->getParameter('tag', 'POST'),
 			], static fn($value) => $value !== null);
 
+			// a raw-HTML comment is drawn as markup, so only raw-HTML staff may rewrite it
 			if (isset($fields['com'])) {
+				$this->assertMayEditRawComment($post);
+
 				$fields['com'] = editPostFields::editableTextToComment((string)$fields['com'], $post->getTextFormat(), $post->getComment());
 			}
 
@@ -764,7 +772,22 @@ class moduleMain extends abstractModuleMain {
 
 		validatePostInput($post, false);
 
+		// legacy posts hold stored HTML that an edit would save unescaped, so nobody edits them
+		if ($this->isLegacyPost($post)) {
+			$this->fail(_T('edit_own_notplaintext'), 403);
+		}
+
 		return $post;
+	}
+
+	/**
+	 * Whether a post predates plain-text storage and so cannot be edited.
+	 *
+	 * @param Post $post The post to check.
+	 * @return bool True for a LEGACY_HTML post.
+	 */
+	private function isLegacyPost(Post $post): bool {
+		return $post->getTextFormat() === textFormat::LEGACY_HTML;
 	}
 
 	/**
@@ -772,6 +795,27 @@ class moduleMain extends abstractModuleMain {
 	 */
 	private function getStaffEditUrl(int $postUid): string {
 		return $this->getModulePageURL(['postUid' => $postUid], false, true);
+	}
+
+	/**
+	 * Refuse a comment edit on a RAW_HTML post to staff below CAN_RAW_HTML: the comment is drawn
+	 * unescaped, so editing it is writing raw HTML, which is otherwise that role's alone.
+	 *
+	 * @param Post $post The post being edited.
+	 * @return void
+	 */
+	private function assertMayEditRawComment(Post $post): void {
+		// plain-text comments are escaped when drawn
+		if ($post->getTextFormat() !== textFormat::RAW_HTML) {
+			return;
+		}
+
+		// the role the rawHtml module posts with
+		$rawHtmlRole = $this->getConfig('AuthLevels.CAN_RAW_HTML', userRole::LEV_ADMIN);
+
+		if (!getRoleLevelFromSession()->isAtLeast($rawHtmlRole)) {
+			$this->fail(_T('edit_raw_html_role'), 403);
+		}
 	}
 
 	/**

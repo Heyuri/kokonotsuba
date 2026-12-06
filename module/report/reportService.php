@@ -34,6 +34,16 @@ class reportService {
 		return $this->reportRepository->insertReport($postUid, $boardUid, $ip, $reason);
 	}
 
+	/**
+	 * How many still-pending reports an IP has filed.
+	 *
+	 * @param string $ip Reporter IP address.
+	 * @return int
+	 */
+	public function countOpenReportsFromIp(string $ip): int {
+		return count($this->reportRepository->getPendingReportIdsForIp($ip));
+	}
+
 	/** Whether this IP already has an open report on the post. */
 	public function hasOpenReport(int $postUid, string $ip): bool {
 		return $this->reportRepository->hasPendingReportFromIp($postUid, $ip);

@@ -17,6 +17,7 @@ use function Puchiko\request\redirect;
 class deletedPostActionHandler {
 	public function __construct(
 		private userRole $requiredRoleActionForModAll,
+		private userRole $requiredRoleForDeleteRestoredRecord,
 		private deletedPostsService $deletedPostsService,
 		private deletedPostUtility $deletedPostUtility,
 		private string $restoredIndexUrl,
@@ -193,8 +194,13 @@ class deletedPostActionHandler {
 		// if it's a delete record action - then delete the record directly from the database
 		// this is only intended for restore records
 		else if ($action === 'deleteRecord') {
-			// delete the row, the post remains intact
-			$this->deletedPostsService->removeEntry($deletedPostId);
+			// the same role the record list shows the button to
+			if (!$roleLevel->isAtLeast($this->requiredRoleForDeleteRestoredRecord)) {
+				throw new BoardException("Invalid action");
+			}
+
+			// delete the row of a restored post, logged; an open record is refused
+			$this->deletedPostsService->removeClosedEntry($deletedPostId);
 
 			return ['action' => 'deleteRecord', 'message' => 'Record deleted', 'redirect' => $this->restoredIndexUrl];
 		}

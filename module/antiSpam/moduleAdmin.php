@@ -18,6 +18,8 @@ use function Kokonotsuba\libraries\getCsrfHiddenInput;
 use function Kokonotsuba\libraries\generateModerateButton;
 use function Kokonotsuba\libraries\html\drawPager;
 use function Puchiko\json\renderJsonErrorPage;
+use function Puchiko\regex\isValidRegex;
+use function Puchiko\regex\wrapRegexBody;
 use function Puchiko\json\sendJsonResponse;
 use function Puchiko\request\redirect;
 use function Puchiko\strings\sanitizeStr;
@@ -153,6 +155,9 @@ class moduleAdmin extends abstractModuleAdmin {
 			redirect($this->moduleUrl);
 		}
 
+		// a regex must compile before it is stored
+		$this->assertRegexCompiles($fields);
+
 		// get the current staff's user id
 		$createdBy = $this->moduleContext->currentUserId;
 
@@ -220,6 +225,9 @@ class moduleAdmin extends abstractModuleAdmin {
 		// normalize and validate input for update
 		$fields = $this->normalizeSpamRuleInput($this->moduleContext->request->allPost(), true);
 
+		// a regex must compile before it is stored
+		$this->assertRegexCompiles($fields);
+
 		$this->moduleContext->transactionManager->run(function() use ($entryId, $fields) {
 			// modify entry
 			$this->antiSpamService->modifyEntry($entryId, $fields);
@@ -227,6 +235,32 @@ class moduleAdmin extends abstractModuleAdmin {
 
 		// redirect to the entry
 		redirect($this->getEntryUrl($entryId));
+	}
+
+	/**
+	 * Refuse a regex rule whose pattern does not compile, so a typo never reaches the posting
+	 * path. Fields without both a pattern and the regex type are left to the other checks.
+	 *
+	 * @param array $fields Normalized rule fields.
+	 * @return void
+	 * @throws BoardException When the pattern is not a valid regex.
+	 */
+	private function assertRegexCompiles(array $fields): void {
+		// only regex rules with a pattern in this submission
+		if (($fields['matchType'] ?? '') !== 'regex' || !isset($fields['pattern'])) {
+			return;
+		}
+
+		if (isValidRegex(wrapRegexBody($fields['pattern']))) {
+			return;
+		}
+
+		// the filter window shows the reason instead of following a redirect
+		if ($this->moduleContext->request->isAjax()) {
+			renderJsonErrorPage('The regex pattern does not compile.');
+		}
+
+		throw new BoardException('The regex pattern does not compile.');
 	}
 
 	private function normalizeSpamRuleInput(array $post, bool $isUpdate = false): array {

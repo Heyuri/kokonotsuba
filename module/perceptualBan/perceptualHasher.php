@@ -2,6 +2,12 @@
 
 namespace Kokonotsuba\Modules\perceptualBan;
 
+use Kokonotsuba\thumb\decodeBudget;
+
+use function Puchiko\commandTimeoutPrefix;
+use function Puchiko\deleteFileAtShutdown;
+use function Puchiko\ffmpegInputGuard;
+
 class perceptualHasher {
 	private const HASH_SIZE = 8;
 	private const RESIZE_WIDTH = 9; // 9 wide for 8 horizontal differences
@@ -134,20 +140,23 @@ class perceptualHasher {
 		}
 
 		// get duration via ffprobe
-		$cmd = "ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 " . escapeshellarg($filePath);
+		$cmd = commandTimeoutPrefix(10) . "ffprobe -v error " . ffmpegInputGuard() . " -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 " . escapeshellarg($filePath);
 		$duration = (float) exec($cmd);
 
 		$timestamp = ($duration > 0.1) ? $duration / 3 + 1 : 0;
 
 		$formattedTimestamp = gmdate("H:i:s", (int) $timestamp) . '.' . str_pad((string) (((int) ($timestamp * 1000)) % 1000), 3, '0', STR_PAD_LEFT);
 
-		// extract frame to temp file
-		$tmpFile = tempnam(sys_get_temp_dir(), 'phash_anim_') . '.jpg';
+		// extract frame to temp file; tempnam's own empty file is removed with it
+		$tmpBase = tempnam(sys_get_temp_dir(), 'phash_anim_');
+		$tmpFile = $tmpBase . '.jpg';
+		deleteFileAtShutdown($tmpBase);
+		deleteFileAtShutdown($tmpFile);
 		$escapedFile = escapeshellarg($filePath);
 		$escapedOutput = escapeshellarg($tmpFile);
 		$escapedTimestamp = escapeshellarg($formattedTimestamp);
 
-		$cmd = "ffmpeg -y -ss {$escapedTimestamp} -i {$escapedFile} -vframes 1 {$escapedOutput} 2>&1";
+		$cmd = commandTimeoutPrefix(20) . "ffmpeg -y -threads 1 " . ffmpegInputGuard() . " -ss {$escapedTimestamp} -i {$escapedFile} -vframes 1 {$escapedOutput} 2>&1";
 		exec($cmd, $output, $returnCode);
 
 		if ($returnCode !== 0 || !file_exists($tmpFile)) {
@@ -170,6 +179,11 @@ class perceptualHasher {
 	 * @return string|null 16-character hex hash, or null if it can't be processed
 	 */
 	private function computeHashFromGifFirstFrame(string $gifPath): ?string {
+		// the canvas is decoded and copied whole, so it has to fit memory first
+		if (!decodeBudget::imageFits($gifPath)) {
+			return null;
+		}
+
 		$source = @imagecreatefromgif($gifPath);
 		if (!$source) {
 			return null;
@@ -200,6 +214,11 @@ class perceptualHasher {
 
 		$imageInfo = @getimagesize($filePath);
 		if ($imageInfo === false) {
+			return null;
+		}
+
+		// refuse what would not fit memory_limit, or a JPEG built to make the decoder loop
+		if (!decodeBudget::imageFits($filePath) || !decodeBudget::jpegScansFit($filePath)) {
 			return null;
 		}
 

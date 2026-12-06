@@ -36,9 +36,7 @@ return [
 	'supportPre' => boolField('config_label_modules.bbCode.supportPre', true, ''),
 	'supportQuote' => boolField('config_label_modules.bbCode.supportQuote', true, ''),
 	'supportRuby' => boolField('config_label_modules.bbCode.supportRuby', true, ''),
-	'supportURL' => boolField('config_label_modules.bbCode.supportURL', false, ''),
 	'supportEmail' => boolField('config_label_modules.bbCode.supportEmail', false, ''),
-	'supportImg' => boolField('config_label_modules.bbCode.supportImg', false, ''),
 	'supportScroll' => boolField('config_label_modules.bbCode.supportScroll', true, ''),
 	'supportKao' => boolField('config_label_modules.bbCode.supportKao', true, ''),
 ];

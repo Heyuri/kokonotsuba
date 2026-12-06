@@ -4,9 +4,10 @@ namespace Kokonotsuba\Modules\threadMod;
 
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
-
-use function Kokonotsuba\libraries\openDeletionExistsCondition;
-use function Kokonotsuba\libraries\pdoPlaceholdersForIn;
+use Kokonotsuba\database\query\conditionGroup;
+use Kokonotsuba\database\query\postVisibility;
+use Kokonotsuba\database\query\queryBuilder;
+use Kokonotsuba\database\query\sql;
 
 /**
  * The thread_mods table, plus the two post-table reads the module needs (OP deletions are a flag
@@ -38,20 +39,33 @@ final class threadModRepository extends baseRepository {
 			return null;
 		}
 
-		$row = $this->queryOne(
-			"SELECT * FROM {$this->table} WHERE thread_uid = :thread_uid AND visitor_token_hash = :hash AND revoked_at IS NULL",
-			[':thread_uid' => $threadUid, ':hash' => $tokenHash]
-		);
+		// this browser's live row on the thread
+		$row = $this->liveGrants()
+			->where('thread_uid', $threadUid)
+			->where('visitor_token_hash', $tokenHash)
+			->first();
 
 		return $row ?: null;
 	}
 
+	/**
+	 * Builder over the grants that have not been revoked.
+	 *
+	 * @return queryBuilder
+	 */
+	private function liveGrants(): queryBuilder {
+		// revoked_at IS NULL
+		return $this->from()->whereNull('revoked_at');
+	}
+
 	/** The owner row written by a transfer, or null when the OP post still says who owns it. */
 	public function findActiveOwner(string $threadUid): ?array {
-		$row = $this->queryOne(
-			"SELECT * FROM {$this->table} WHERE thread_uid = :thread_uid AND role = :role AND revoked_at IS NULL LIMIT 1",
-			[':thread_uid' => $threadUid, ':role' => threadRole::OWNER->value]
-		);
+		// first live owner row
+		$row = $this->liveGrants()
+			->where('thread_uid', $threadUid)
+			->where('role', threadRole::OWNER->value)
+			->limit(1)
+			->first();
 
 		return $row ?: null;
 	}
@@ -62,14 +76,20 @@ final class threadModRepository extends baseRepository {
 	 * @return array<int, array>
 	 */
 	public function listActive(string $threadUid): array {
-		return $this->queryAll(
-			"SELECT m.*, p.no AS granted_from_no, p.boardUID AS granted_from_board
-				FROM {$this->table} m
-				LEFT JOIN {$this->postTable} p ON p.post_uid = m.granted_from_post_uid
-				WHERE m.thread_uid = :thread_uid AND m.revoked_at IS NULL
-				ORDER BY m.role DESC, m.granted_at ASC",
-			[':thread_uid' => $threadUid]
-		);
+		// grant rows with the source post's number and board
+		$query = $this->from($this->table, 'm')
+			->select('m.*')
+			->selectAs('p.no', 'granted_from_no')
+			->selectAs('p.boardUID', 'granted_from_board')
+			->leftJoin($this->postTable, 'p', 'p.post_uid', '=', 'm.granted_from_post_uid');
+
+		// live ones, owners first
+		return $query
+			->where('m.thread_uid', $threadUid)
+			->whereNull('m.revoked_at')
+			->orderBy('m.role', 'DESC')
+			->orderBy('m.granted_at', 'ASC')
+			->get();
 	}
 
 	/**
@@ -85,12 +105,12 @@ final class threadModRepository extends baseRepository {
 			return [];
 		}
 
-		$placeholders = pdoPlaceholdersForIn($threadUids);
-		$rows = $this->queryAll(
-			"SELECT thread_uid, role FROM {$this->table}
-				WHERE visitor_token_hash = ? AND revoked_at IS NULL AND thread_uid IN $placeholders",
-			array_merge([$tokenHash], $threadUids)
-		);
+		// this browser's live rows on the listed threads
+		$rows = $this->liveGrants()
+			->select('thread_uid', 'role')
+			->where('visitor_token_hash', $tokenHash)
+			->whereIn('thread_uid', $threadUids)
+			->get();
 
 		$roles = [];
 		foreach ($rows as $row) {
@@ -102,54 +122,74 @@ final class threadModRepository extends baseRepository {
 
 	/** Write or reopen a grant. One row per thread and browser, so a re-grant updates in place. */
 	public function grant(string $threadUid, string $tokenHash, threadRole $role, ?int $fromPostUid, string $byHash): void {
-		$this->query(
-			"INSERT INTO {$this->table}
-				(thread_uid, visitor_token_hash, role, granted_from_post_uid, granted_by_hash, granted_at)
-				VALUES (:thread_uid, :hash, :role, :from_post, :by_hash, :now)
-				ON DUPLICATE KEY UPDATE
-					role = VALUES(role),
-					granted_from_post_uid = VALUES(granted_from_post_uid),
-					granted_by_hash = VALUES(granted_by_hash),
-					granted_at = VALUES(granted_at),
-					revoked_at = NULL, revoked_by_hash = NULL, revoked_by_account = NULL",
-			[
-				':thread_uid' => $threadUid,
-				':hash' => $tokenHash,
-				':role' => $role->value,
-				':from_post' => $fromPostUid,
-				':by_hash' => $byHash === '' ? null : $byHash,
-				':now' => self::now(),
-			]
-		);
+		// insert, or reopen the existing row in place
+		$this->from()
+			->onDuplicate($this->regrantAssignments())
+			->insert([
+				'thread_uid' => $threadUid,
+				'visitor_token_hash' => $tokenHash,
+				'role' => $role->value,
+				'granted_from_post_uid' => $fromPostUid,
+				'granted_by_hash' => $byHash === '' ? null : $byHash,
+				'granted_at' => self::now(),
+			]);
+	}
+
+	/**
+	 * ON DUPLICATE KEY assignments for a re-grant: take the new grant and clear the revocation.
+	 *
+	 * @return array Column => value or expression.
+	 */
+	private function regrantAssignments(): array {
+		// new grant fields, revocation wiped
+		return [
+			'role' => sql::inserted('role'),
+			'granted_from_post_uid' => sql::inserted('granted_from_post_uid'),
+			'granted_by_hash' => sql::inserted('granted_by_hash'),
+			'granted_at' => sql::inserted('granted_at'),
+			'revoked_at' => null,
+			'revoked_by_hash' => null,
+			'revoked_by_account' => null,
+		];
 	}
 
 	/** Write a browser's token onto a post that has none; false when it already had one. */
 	public function stampTokenIfMissing(int $postUid, string $tokenHash): bool {
-		return $this->queryAffected(
-			"UPDATE {$this->postTable} SET visitor_token_hash = :hash
-				WHERE post_uid = :post_uid AND (visitor_token_hash IS NULL OR visitor_token_hash = '')",
-			[':hash' => $tokenHash, ':post_uid' => $postUid]
-		) > 0;
+		// only a post with no token yet
+		$affected = $this->from($this->postTable)
+			->where('post_uid', $postUid)
+			->whereGroup($this->tokenMissing(...))
+			->update(['visitor_token_hash' => $tokenHash]);
+
+		return $affected > 0;
+	}
+
+	/**
+	 * Condition: the post's visitor token is NULL or empty.
+	 *
+	 * @param conditionGroup $group Group to fill.
+	 * @return void
+	 */
+	private function tokenMissing(conditionGroup $group): void {
+		// NULL or ''
+		$group->whereNull('visitor_token_hash')->orWhere('visitor_token_hash', '');
 	}
 
 	/** @return int Rows closed, 0 when there was no live grant. */
 	public function revoke(string $threadUid, string $tokenHash, ?string $byHash, ?int $byAccount): int {
-		return $this->queryAffected(
-			"UPDATE {$this->table}
-				SET revoked_at = :now, revoked_by_hash = :by_hash, revoked_by_account = :by_account
-				WHERE thread_uid = :thread_uid AND visitor_token_hash = :hash AND revoked_at IS NULL",
-			[':now' => self::now(), ':by_hash' => $byHash, ':by_account' => $byAccount, ':thread_uid' => $threadUid, ':hash' => $tokenHash]
-		);
+		// close this browser's live row
+		return $this->liveGrants()
+			->where('thread_uid', $threadUid)
+			->where('visitor_token_hash', $tokenHash)
+			->update(['revoked_at' => self::now(), 'revoked_by_hash' => $byHash, 'revoked_by_account' => $byAccount]);
 	}
 
 	/** Close every live grant on a thread, owner rows included. */
 	public function revokeAll(string $threadUid, ?int $byAccount): int {
-		return $this->queryAffected(
-			"UPDATE {$this->table}
-				SET revoked_at = :now, revoked_by_account = :by_account
-				WHERE thread_uid = :thread_uid AND revoked_at IS NULL",
-			[':now' => self::now(), ':by_account' => $byAccount, ':thread_uid' => $threadUid]
-		);
+		// close every live row on the thread
+		return $this->liveGrants()
+			->where('thread_uid', $threadUid)
+			->update(['revoked_at' => self::now(), 'revoked_by_account' => $byAccount]);
 	}
 
 	/**
@@ -165,29 +205,42 @@ final class threadModRepository extends baseRepository {
 			return [];
 		}
 
-		$placeholders = pdoPlaceholdersForIn($threadUids);
-		$uids = $this->queryFlatColumn(
-			"SELECT thread_uid FROM {$this->table} WHERE role = ? AND revoked_at IS NULL AND thread_uid IN $placeholders",
-			array_merge([threadRole::OWNER->value], $threadUids)
-		);
+		// listed threads holding a live owner row
+		$uids = $this->liveGrants()
+			->select('thread_uid')
+			->where('role', threadRole::OWNER->value)
+			->whereIn('thread_uid', $threadUids)
+			->pluck();
 
 		return array_fill_keys(array_map('strval', $uids), true);
 	}
 
 	/** On a transfer the previous owner row, if any, becomes an ordinary mod row. */
 	public function demoteOwner(string $threadUid): void {
-		$this->query(
-			"UPDATE {$this->table} SET role = :mod WHERE thread_uid = :thread_uid AND role = :owner AND revoked_at IS NULL",
-			[':mod' => threadRole::MOD->value, ':thread_uid' => $threadUid, ':owner' => threadRole::OWNER->value]
-		);
+		// live owner row becomes a mod row
+		$this->liveGrants()
+			->where('thread_uid', $threadUid)
+			->where('role', threadRole::OWNER->value)
+			->update(['role' => threadRole::MOD->value]);
 	}
 
 	/** How many posts in a thread currently carry an OP deletion. */
 	public function countOpDeletions(string $threadUid): int {
-		return (int)$this->queryValue(
-			"SELECT COUNT(*) FROM {$this->postTable} WHERE thread_uid = :thread_uid AND status LIKE :flag",
-			[':thread_uid' => $threadUid, ':flag' => '%\_' . threadModService::DELETED_FLAG . ':%']
-		);
+		// flagged posts in the thread
+		return $this->opDeletedPosts($threadUid)->count();
+	}
+
+	/**
+	 * Builder over the thread's posts whose status carries the OP deletion flag.
+	 *
+	 * @param string $threadUid Thread uid.
+	 * @return queryBuilder
+	 */
+	private function opDeletedPosts(string $threadUid): queryBuilder {
+		// status LIKE '%\_flag:%'
+		return $this->from($this->postTable)
+			->where('thread_uid', $threadUid)
+			->where('status', 'LIKE', '%\_' . threadModService::DELETED_FLAG . ':%');
 	}
 
 	/**
@@ -196,23 +249,24 @@ final class threadModRepository extends baseRepository {
 	 * @return array<int, array{post_uid: int, no: int, status: string}>
 	 */
 	public function listReplies(string $threadUid): array {
-		$visible = $this->deletedPostsTable !== ''
-			? ' AND NOT ' . openDeletionExistsCondition($this->deletedPostsTable, 'p.post_uid')
-			: '';
+		// replies of the thread, oldest first
+		$query = $this->from($this->postTable, 'p')
+			->select('p.post_uid', 'p.no', 'p.status')
+			->where('p.thread_uid', $threadUid)
+			->where('p.is_op', 0)
+			->orderBy('p.post_uid', 'ASC');
 
-		return $this->queryAll(
-			"SELECT p.post_uid, p.no, p.status FROM {$this->postTable} p
-				WHERE p.thread_uid = :thread_uid AND p.is_op = 0{$visible}
-				ORDER BY p.post_uid ASC",
-			[':thread_uid' => $threadUid]
-		);
+		// leave out deleted replies when the deletion table is known
+		if ($this->deletedPostsTable !== '') {
+			postVisibility::whereVisible($query, $query, $this->deletedPostsTable, 'p.post_uid');
+		}
+
+		return $query->get();
 	}
 
 	/** @return int[] */
 	public function opDeletedPostUids(string $threadUid): array {
-		return array_map('intval', $this->queryFlatColumn(
-			"SELECT post_uid FROM {$this->postTable} WHERE thread_uid = :thread_uid AND status LIKE :flag",
-			[':thread_uid' => $threadUid, ':flag' => '%\_' . threadModService::DELETED_FLAG . ':%']
-		));
+		// flagged post uids as ints
+		return array_map('intval', $this->opDeletedPosts($threadUid)->select('post_uid')->pluck());
 	}
 }

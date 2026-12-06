@@ -5,6 +5,8 @@ namespace Kokonotsuba\Modules\nameRandomizer;
 use Kokonotsuba\module_classes\abstractModuleMain;
 use Kokonotsuba\module_classes\traits\listeners\RegistBeginListenerTrait;
 
+use function Puchiko\session\ensureSession;
+
 class moduleMain extends abstractModuleMain {
 	use RegistBeginListenerTrait;
 
@@ -38,7 +40,8 @@ class moduleMain extends abstractModuleMain {
 		$nameIndex = $this->getOrCreateSessionIndex();
 
 		$registInfo['name'] = $this->names[$nameIndex];
-		$registInfo['tripcode'] = empty($registInfo['capcode']) ? $this->generateTripcode($nameIndex) : '';
+		// no trip: a shared made-up trip would let everyone with this name act as one identity (PMs)
+		$registInfo['tripcode'] = '';
 		$registInfo['secure_tripcode'] = '';
 		$registInfo['tripcode_input'] = '';
 		$registInfo['secure_tripcode_input'] = '';
@@ -47,6 +50,9 @@ class moduleMain extends abstractModuleMain {
 	private function getOrCreateSessionIndex(): int {
 		$sessionKey = 'name_randomizer_id';
 		$max = count($this->names);
+
+		// claims are keyed on the session id, so a session has to exist
+		ensureSession();
 		$sessionId = session_id();
 
 		$fp = fopen($this->claimsFile, 'c+');
@@ -124,11 +130,5 @@ class moduleMain extends abstractModuleMain {
 			$_SESSION[$sessionKey] = random_int(0, $max - 1);
 		}
 		return $_SESSION[$sessionKey];
-	}
-
-	private function generateTripcode(int $nameIndex): string {
-		$salt = $this->getConfig('TRIPSALT', '');
-		$raw = hash('sha256', 'name_randomizer_' . $nameIndex . '_' . $salt);
-		return substr(base64_encode(hex2bin($raw)), 0, 10);
 	}
 }

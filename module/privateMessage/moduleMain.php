@@ -109,7 +109,9 @@ class moduleMain extends abstractModuleMain {
 			$this->messageUtility,
 			$this->moduleContext->request,
 			$this->getConfig('COMM_MAX', 4000),
-			$this->getConfig('PM_MESSAGES_PER_PAGE', 20)
+			$this->getConfig('PM_MESSAGES_PER_PAGE', 20),
+			(int) $this->getModuleConfig('SEND_LIMIT', 10),
+			(int) $this->getModuleConfig('SEND_LIMIT_WINDOW', 600)
 		);
 
 		// browser notifications for unread PMs
@@ -138,10 +140,6 @@ class moduleMain extends abstractModuleMain {
 	 * strips or rewrites tripcodes is respected.
 	 */
 	private function onPostInserted(int $postUid, string $ip): void {
-		if (!$this->messageUtility->canAdoptPostTripcode()) {
-			return;
-		}
-
 		$post = $this->moduleContext->postRepository->getPostByUid($postUid);
 		if ($post === false) {
 			return;

@@ -9,7 +9,7 @@
 	<!--&IF($META_DESCRIPTION,'<meta name="description" content="{$META_DESCRIPTION}">','<meta name="description" content="{$PAGE_TITLE}">')-->
 	<meta name="robots" content="follow,archive">
 	<link rel="shortcut icon" href="{$STATIC_URL}image/favicon.png">
-	<link rel="stylesheet" href="{$STATIC_URL}css/globalBase.css?v=15">
+	<link rel="stylesheet" href="{$STATIC_URL}css/globalBase.css?v=16">
 	<!--&IF($MODULE_STYLESHEETS_HTML,'{$MODULE_STYLESHEETS_HTML}','')-->
 	<link rel="stylesheet" href="{$STATIC_URL}css/kokoimg/base.css?v=142">
 	{$BOARD_STYLESHEETS}

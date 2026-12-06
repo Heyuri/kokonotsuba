@@ -4,6 +4,7 @@ namespace Kokonotsuba\thread;
 
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
+use Kokonotsuba\database\query\queryBuilder;
 
 /** Repository for thread redirect records (used after a thread is moved to another board). */
 class postRedirectRepository extends baseRepository {
@@ -30,16 +31,25 @@ class postRedirectRepository extends baseRepository {
 
 		$this->deleteWhere('thread_uid', $thread_uid);
 
-		$insertQuery = "INSERT INTO {$this->table} (original_board_uid, new_board_uid, thread_uid, post_op_number) 
-						VALUES(:original_board_uid, :new_board_uid, :thread_uid, 
-						(SELECT post_op_number FROM {$this->threadTable} WHERE thread_uid = :thread_uid))";
-		$params = [
-			':original_board_uid' => intval($original_board_uid),
-			':new_board_uid' => intval($new_board_uid),
-			':thread_uid' => strval($thread_uid),
-		];
+		// insert the redirect, copying the OP number from the thread row
+		$this->from()->insert([
+			'original_board_uid' => $original_board_uid,
+			'new_board_uid' => $new_board_uid,
+			'thread_uid' => $thread_uid,
+			'post_op_number' => $this->threadOpNumberSubquery($thread_uid),
+		]);
+	}
 
-		$this->query($insertQuery, $params);
+	/**
+	 * Scalar subquery for a thread's OP post number.
+	 *
+	 * @param string $thread_uid Thread UID.
+	 * @return queryBuilder
+	 */
+	private function threadOpNumberSubquery(string $thread_uid): queryBuilder {
+		return $this->from($this->threadTable)
+			->select('post_op_number')
+			->where('thread_uid', $thread_uid);
 	}
 
 	/**
@@ -80,13 +90,11 @@ class postRedirectRepository extends baseRepository {
 	 * @return threadRedirect|null Null if no matching redirect found.
 	 */
 	public function getRedirectByBoardAndPostOpNumber(int $board_uid, int $post_op_number): ?threadRedirect {
-		$query = "SELECT * FROM {$this->table} WHERE original_board_uid = :board_uid AND post_op_number = :post_op_number";
-	
-		$result = $this->queryAsClass(
-			$query,
-			[':board_uid' => $board_uid, ':post_op_number' => $post_op_number],
-			'Kokonotsuba\thread\threadRedirect'
-		);
+		// first redirect for that board and OP number
+		$result = $this->from()
+			->where('original_board_uid', $board_uid)
+			->where('post_op_number', $post_op_number)
+			->firstAs('Kokonotsuba\thread\threadRedirect');
 
 		return $result !== false ? $result : null;
 	}

@@ -341,9 +341,9 @@ class attachmentRenderer {
 		$truncated .= $fullStop . $ext;
 		$fname .= $fullStop . $ext;
 
-		// Escape single quotes for JavaScript
-		$fnameJS = str_replace('&#039;', '\\&#039;', sanitizeStr($fname));
-		$truncatedJS = str_replace('&#039;', '\\&#039;', sanitizeStr($truncated));
+		// complete JS string literals, escaped again for the attribute they sit in
+		$fnameJS = $this->jsStringAttribute($fname);
+		$truncatedJS = $this->jsStringAttribute($truncated);
 
 		return $this->templateEngine->ParseBlock('ATTACHMENT_BAR', [
 			'{$IMG_FILENAME_LABEL}' => _T('img_filename'),
@@ -353,6 +353,20 @@ class attachmentRenderer {
 			'{$TRUNCATED}' => sanitizeStr($truncated),
 			'{$FNAME}' => sanitizeStr($fname),
 		]);
+	}
+
+	/**
+	 * A value as a JS string literal for an inline handler attribute: json_encode makes the
+	 * literal (backslashes and quotes included), sanitizeStr makes it safe inside the attribute.
+	 *
+	 * @param string $value Text to embed.
+	 * @return string Quoted literal, HTML-escaped.
+	 */
+	private function jsStringAttribute(string $value): string {
+		// invalid UTF-8 would make json_encode fail, so it is substituted
+		$literal = json_encode($value, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP | JSON_INVALID_UTF8_SUBSTITUTE);
+
+		return sanitizeStr((string)$literal);
 	}
 
 	public function generateImageUrl(

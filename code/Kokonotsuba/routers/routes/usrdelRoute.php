@@ -21,6 +21,9 @@ use function Kokonotsuba\libraries\rebuildBoardsFromPosts;
 use function Puchiko\request\redirect;
 
 class usrdelRoute implements route {
+	/** Posts one request may select: each costs a bcrypt check. */
+	private const MAX_POSTS_PER_REQUEST = 20;
+
 	public function __construct(
 		private readonly array $config,
 		private readonly actionLoggerService $actionLoggerService,
@@ -47,8 +50,11 @@ class usrdelRoute implements route {
 		// IDs of posts to be deleted
 		$postUidsForDeletion = $this->collectPostUidsForDeletion();
 
-		// make sure all post uids slated for deletion are integers
-		$postUidsForDeletion = array_map('intval', $postUidsForDeletion);
+		// make sure all post uids slated for deletion are integers, each once
+		$postUidsForDeletion = array_values(array_unique(array_map('intval', $postUidsForDeletion)));
+
+		// refuse an oversized selection before any post is loaded or hash checked
+		$this->assertSelectionWithinLimit($postUidsForDeletion);
 
 		// the account ID, for post deletion-related meta data for staff deletions
 		// users will just have a null ID
@@ -125,6 +131,19 @@ class usrdelRoute implements route {
 		return $postUidsForDeletion;
 	}
 
+	/**
+	 * Refuse a request selecting more posts than one request may check.
+	 *
+	 * @param int[] $postUids Selected post uids.
+	 * @return void
+	 * @throws BoardException When too many are selected.
+	 */
+	private function assertSelectionWithinLimit(array $postUids): void {
+		if (count($postUids) > self::MAX_POSTS_PER_REQUEST) {
+			throw new BoardException(_T('del_too_many_selected', self::MAX_POSTS_PER_REQUEST), 413);
+		}
+	}
+
 	private function validatePostRestoreLimit(Post $post): void {
 		// staff are not subject to this restriction
 		if ($this->postPolicy->canStaffDelete()) {
@@ -162,45 +181,68 @@ class usrdelRoute implements route {
 		array &$authenticatedPostData
 	): void {
 
-		// Loop through each post and authenticate whether it can be deleted by the user
-		foreach ($posts as $post) {
-			// Get the post password hash
-			$postPasswordHash = $post->getPassword() ?? '';
+		// every password first, stopping at the first miss: nothing about a post is revealed
+		// to someone who cannot delete it, and a wrong password costs one hash check
+		$this->assertCanDeleteAll($posts, $password);
 
-			// check if the post is too old to delete
+		// only now the per-post rules, for posts the visitor has proven are theirs
+		foreach ($posts as $post) {
 			$this->validatePostDeletionTimeLimit($post);
 
-			// check if the post has been restored too many times to be user-deleted
 			$this->validatePostRestoreLimit($post);
+		}
 
-			// Determine whether the user can delete the post
-			$canUserDelete = $this->postPolicy->canDeletePost(
-				$postPasswordHash, 
-				$password,
-			);
+		// all checks passed
+		$postWasDeleted = count($posts) > 0;
 
-			// If the post can be deleted, proceed
-			if ($canUserDelete) {
-				// Mark that at least one post was successfully authenticated for deletion
-				$postWasDeleted = true;
-			
-				// Add the post data to the authenticated post data array (for potential attachment deletion)
-				$authenticatedPostData[] = $post;
+		// collect and log each post
+		foreach ($posts as $post) {
+			$this->recordAuthenticatedPost($post, $onlyImgDel, $authenticatedDeletedPostUids, $authenticatedPostData);
+		}
+	}
 
-				// Add the post UID to the authenticated deletion UIDs array (to delete the post itself)
-				$authenticatedDeletedPostUids[] = (int)$post->getUid();
-
-				// Get the board of this post
-				$board = searchBoardArrayForBoard($post->getBoardUID());
-
-				// Log the action (whether it's just the file or the entire post deletion)
-				$this->actionLoggerService->logAction(
-					"Deleted post No." . $post->getNumber() . ($onlyImgDel ? ' (file only)' : ''), 
-					$board->getBoardUID(),
-					$onlyImgDel ? actionType::POST_FILE_DELETE : actionType::POST_DELETE
-				);
+	/**
+	 * Throw the generic wrong-password error unless the password opens every selected post.
+	 *
+	 * @param Post[] $posts Selected posts.
+	 * @param string $password Supplied password.
+	 * @return void
+	 * @throws BoardException On the first post it does not open.
+	 */
+	private function assertCanDeleteAll(array $posts, string $password): void {
+		foreach ($posts as $post) {
+			// staff pass without a hash check
+			if (!$this->postPolicy->canDeletePost($post->getPassword() ?? '', $password)) {
+				throw new BoardException(_T('del_wrongpwornotfound'));
 			}
 		}
+	}
+
+	/**
+	 * Add one authenticated post to the deletion lists and log it.
+	 *
+	 * @param Post $post Post to delete.
+	 * @param bool $onlyImgDel Whether only its files go.
+	 * @param int[] &$authenticatedDeletedPostUids Uids to delete.
+	 * @param Post[] &$authenticatedPostData Posts to delete.
+	 * @return void
+	 */
+	private function recordAuthenticatedPost(Post $post, bool $onlyImgDel, array &$authenticatedDeletedPostUids, array &$authenticatedPostData): void {
+		// the post itself, for attachment deletion
+		$authenticatedPostData[] = $post;
+
+		// its uid, for deleting the post
+		$authenticatedDeletedPostUids[] = (int)$post->getUid();
+
+		// the board it is on
+		$board = searchBoardArrayForBoard($post->getBoardUID());
+
+		// log the file-only or whole-post deletion
+		$this->actionLoggerService->logAction(
+			"Deleted post No." . $post->getNumber() . ($onlyImgDel ? ' (file only)' : ''),
+			$board->getBoardUID(),
+			$onlyImgDel ? actionType::POST_FILE_DELETE : actionType::POST_DELETE
+		);
 	}
 	
 	private function handlePostDeletion(

@@ -4,6 +4,8 @@ namespace Koko\Tests\Unit\Modules;
 
 use Koko\Tests\Framework\TestCase;
 use Kokonotsuba\database\transactionManager;
+use Kokonotsuba\database\query\compileContext;
+use Kokonotsuba\database\query\sqlBinder;
 use Kokonotsuba\Modules\anonIp\anonIpService;
 use Kokonotsuba\Modules\anonIp\anonIpRepository;
 use Kokonotsuba\Modules\anonIp\anonIpTarget;
@@ -182,9 +184,11 @@ final class AnonIpServiceTest extends TestCase {
 		}
 
 		// A ban's pattern is what enforces it, so an enforceable ban must never be touched.
-		$this->assertStringContains('is_wildcard = 0', $byKey['bans']->guardSql);
-		$this->assertStringContains('revoked_at IS NOT NULL', $byKey['bans']->guardSql);
-		$this->assertSame('2026-01-01 00:00:00', $byKey['bans']->guardParams[':ban_now']);
+		$binder = new sqlBinder();
+		$guard = $byKey['bans']->guard->compile(compileContext::shapeOnly($binder));
+		$this->assertStringContains('(`is_wildcard` = :p', $guard);
+		$this->assertStringContains('(`revoked_at` IS NOT NULL)', $guard);
+		$this->assertSame(['2026-01-01 00:00:00'], array_values(array_filter($binder->params(), 'is_string')));
 
 		// The public display fragment is blanked, not replaced by a hash on the page.
 		$this->assertSame(anonIpTarget::MODE_CLEAR, $byKey['displayIp']->mode);

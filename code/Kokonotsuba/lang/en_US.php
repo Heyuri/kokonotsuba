@@ -16,6 +16,7 @@ $language['error_invalid_thread_id']    = 'Invalid thread ID supplied to system'
 $language['error_post_not_found']       = 'That post could not be found.';
 $language['invalid_request_method']     = 'Invalid request method.';
 $language['csrf_failed']                = 'Your session token is missing or expired. Reload the page and try again.';
+$language['cross_site_request_refused'] = 'This request came from another site and was refused. Post from the board page itself.';
 $language['invalid_action']             = 'Invalid action.';
 $language['page_not_found']				= 'Sorry, the page you requested is not found.';
 $language['thread_not_found']			= 'Thread not found!';
@@ -47,6 +48,8 @@ $language['regist_ipfiltered']			= 'Your connection is refused. Reason: %1$s';
 $language['regist_wordfiltered']		= 'Banned words is found, cannot submit.';
 $language['regist_upload_exceedphp']	= 'Upload failed.<br>File size exceeds server limitation.';
 $language['regist_upload_exceedcustom']	= 'Upload failed.<br>File size exceeds limitation.';
+$language['regist_upload_too_many_pixels']	= 'Upload failed.<br>The image is too large to process (more than %s pixels).';
+$language['regist_upload_bad_image']	= 'Upload failed.<br>The image could not be processed.';
 $language['regist_upload_incompelete']	= 'Upload failed.<br>Incomplete upload. Please retry.';
 $language['regist_upload_direrror']		= 'Upload failed.<br>Wrong setting of upload temporary directory. Please contact the system administrator.';
 $language['regist_upload_noimg']		= 'New threads require an image!';
@@ -89,6 +92,7 @@ $language['regist_thread_too_old']		= 'This thread is too old to recieve replies
 $language['regist_redirect']			= '%1$s Redirecting... <p>If your browser don\'t redirect for you, please click: <a href="%2$s">Return</a></p>';
 $language['del_notchecked']				= 'Nothing selected for deletion. Please go back and select again.';
 $language['del_wrongpwornotfound']		= 'No such post or wrong password.';
+$language['del_too_many_selected']	= 'Too many posts selected. Delete at most %s at a time.';
 $language['del_success']				= 'Post deleted successfully';
 $language['del_timeexceeded']			= 'Post is too old to delete';
 $language['del_restored_locked']		= 'This post can no longer be deleted';
@@ -328,6 +332,7 @@ $language['edit_own_wrongpassword'] = 'No such post or wrong password.';
 $language['edit_own_timeexceeded'] = 'This post is too old to edit.';
 $language['edit_own_disabled'] = 'Editing your own posts is not available on this board.';
 $language['edit_own_notplaintext'] = 'This post is too old to be edited.';
+$language['edit_raw_html_role'] = 'This post\'s comment is raw HTML; only staff who may post raw HTML can edit it.';
 $language['edit_attachments'] = 'Attachments';
 $language['edit_attachments_description'] = 'Tick a file to drop it. Dropped files go to the deleted posts viewer, not the bin.';
 $language['edit_attachments_none'] = 'This post has no attachments.';
@@ -383,6 +388,7 @@ $language['pm_recipient_label'] = 'Recipient';
 $language['pm_recipient_placeholder'] = '◆tripcode or ★tripcode';
 $language['pm_post_button_title'] = 'Send a private message to this tripcode';
 $language['pm_logged_in_as'] = 'Logged in as %s';
+$language['pm_send_limit_reached'] = 'You are sending private messages too quickly. Wait a few minutes and try again.';
 $language['pm_logout_btn'] = 'Logout';
 $language['pm_direction_sent'] = 'To';
 $language['pm_direction_received'] = 'From';
@@ -809,6 +815,7 @@ $language['config_desc_REPLIES_PER_PAGE'] = 'Replies shown (excluding OP) per th
 $language['config_desc_PAGE_DEF'] = 'How many threads per index page.';
 $language['config_desc_ADMIN_PAGE_DEF'] = 'How many replies per page in the admin panel.';
 $language['config_desc_RE_DEF'] = 'Replies shown per thread on the index.';
+$language['config_desc_STICKY_RE_DEF'] = 'Replies shown per sticky thread on the index. Never more than the normal amount.';
 $language['config_desc_RE_PAGE_DEF'] = 'Replies shown on the thread page.';
 $language['config_desc_MAX_RES'] = 'How many replies before a thread is auto-saged.';
 $language['config_desc_MAX_THREAD_AMOUNT'] = 'Threads beyond this are pruned oldest-first.';
@@ -1028,6 +1035,8 @@ $language['config_desc_modules.postStats.MAX_BARS'] = 'Most bars a chart may dra
 
 // module/privateMessage/config.php
 $language['config_desc_modules.privateMessage.APPEND_TRIP_PM_BUTTON_TO_POST'] = 'Show a private-message button next to tripcoded posts.';
+$language['config_desc_modules.privateMessage.SEND_LIMIT'] = 'Most private messages one IP address or one tripcode may send within the window. 0 turns the limit off.';
+$language['config_desc_modules.privateMessage.SEND_LIMIT_WINDOW'] = 'Length of the send-limit window, in seconds.';
 
 // module/readOnly/config.php
 $language['config_desc_modules.readOnly.ALLOW_REPLY'] = 'Allow replies but disallow new threads when the board is read-only.';
@@ -1082,6 +1091,7 @@ $language['config_label_REPLIES_PER_PAGE'] = 'Replies per thread page';
 $language['config_label_PAGE_DEF'] = 'Threads per page';
 $language['config_label_ADMIN_PAGE_DEF'] = 'Admin replies per page';
 $language['config_label_RE_DEF'] = 'Replies shown on index';
+$language['config_label_STICKY_RE_DEF'] = 'Sticky replies shown on index';
 $language['config_label_RE_PAGE_DEF'] = 'Replies shown on thread';
 $language['config_label_MAX_RES'] = 'Replies before auto-sage';
 $language['config_label_MAX_THREAD_AMOUNT'] = 'Max threads per board';
@@ -1294,9 +1304,7 @@ $language['config_label_modules.bbCode.supportFontSize'] = 'Font size';
 $language['config_label_modules.bbCode.supportPre'] = 'Pre';
 $language['config_label_modules.bbCode.supportQuote'] = 'Quote';
 $language['config_label_modules.bbCode.supportRuby'] = 'Ruby';
-$language['config_label_modules.bbCode.supportURL'] = 'URL';
 $language['config_label_modules.bbCode.supportEmail'] = 'Email';
-$language['config_label_modules.bbCode.supportImg'] = 'Img';
 $language['config_label_modules.bbCode.supportScroll'] = 'Scroll';
 $language['config_label_modules.bbCode.supportKao'] = 'Kao';
 
@@ -1395,6 +1403,8 @@ $language['config_label_modules.postStats.MAX_BARS'] = 'Maximum chart bars';
 
 // module/privateMessage/config.php
 $language['config_label_modules.privateMessage.APPEND_TRIP_PM_BUTTON_TO_POST'] = 'Append PM button to posts';
+$language['config_label_modules.privateMessage.SEND_LIMIT'] = 'Send limit';
+$language['config_label_modules.privateMessage.SEND_LIMIT_WINDOW'] = 'Send limit window (seconds)';
 
 // module/readOnly/config.php
 $language['config_label_modules.readOnly.ALLOW_REPLY'] = 'Allow replies when read-only';
@@ -1472,6 +1482,7 @@ $language['report_notification_title'] = 'New post report';
 $language['report_error_banned'] = 'You are banned and cannot report posts.';
 $language['report_error_post_not_found'] = 'That post could not be found.';
 $language['report_error_already_reported'] = 'You have already reported this post';
+$language['report_error_too_many_open'] = 'You have too many open reports. Please wait for staff to handle them.';
 $language['report_error_reason_too_long'] = 'Your reason is too long. The limit is %1$s characters';
 $language['report_error_not_found'] = 'Report not found!';
 $language['report_error_unknown_action'] = 'Unknown report action';

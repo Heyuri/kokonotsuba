@@ -30,7 +30,8 @@ class threadService {
 		private fileService $fileService,
 		private threadExtrasService $threadExtrasService,
 	) {
-		$this->allowedOrderFields = ['post_op_number', 'post_op_post_uid', 'last_bump_time', 'last_reply_time', 'thread_created_time', 'insert_id', 'post_uid', 'number_of_posts'];
+		// the repository's list, so a field accepted here is never refused there
+		$this->allowedOrderFields = threadRepository::ORDER_FIELDS;
 	}
 
 

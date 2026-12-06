@@ -4,9 +4,12 @@ namespace Kokonotsuba\quote_link;
 
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
-
-use function Kokonotsuba\libraries\excludeDeletedThreadsCondition;
-use function Kokonotsuba\libraries\openDeletionExistsCondition;
+use Kokonotsuba\database\query\conditionGroup;
+use Kokonotsuba\database\query\existsExpr;
+use Kokonotsuba\database\query\nullCheckExpr;
+use Kokonotsuba\database\query\postVisibility;
+use Kokonotsuba\database\query\queryBuilder;
+use Kokonotsuba\database\query\sql;
 
 /**
  * Finds the posts a text or file name quote could refer to: visible posts of one thread that
@@ -59,85 +62,145 @@ class textQuoteRepository extends baseRepository {
 		$window = max(1, $window);
 		$limit = max(1, $limit);
 
-		$notDeleted = 'NOT ' . openDeletionExistsCondition($this->deletedPostsTable, 'p.post_uid');
-		$liveThread = excludeDeletedThreadsCondition($this->deletedPostsTable);
+		// replies in range, always
+		$branches = [$this->replyBranch($threadUid, $beforeUid, $needles, $window, $limit)];
 
-		[$replyLike, $params] = $this->holdsAnyNeedle($needles, 'r');
-		$params[':thread_uid'] = $threadUid;
-		$params[':before_uid'] = $beforeUid;
-
-		$branches = ["
-			(SELECT p.post_uid, p.is_op, p.com, p.text_format, NULL AS file_name, NULL AS file_ext
-			 FROM (
-				SELECT w.post_uid
-				FROM {$this->table} w
-				WHERE w.thread_uid = :thread_uid AND w.is_op = 0 AND w.post_uid < :before_uid
-				  AND {$this->quotingPostExists(':thread_uid_guard', ':before_uid_guard')}
-				ORDER BY w.post_uid DESC
-				LIMIT {$window}
-			 ) recent
-			 INNER JOIN {$this->table} p ON p.post_uid = recent.post_uid
-			 INNER JOIN {$this->threadTable} t ON t.thread_uid = p.thread_uid
-			 WHERE ({$replyLike}) AND {$notDeleted} {$liveThread}
-			 ORDER BY p.post_uid DESC
-			 LIMIT {$limit})"];
-
-		$params[':thread_uid_guard'] = $threadUid;
-		$params[':before_uid_guard'] = $beforeUid;
-
+		// the thread's opening post
 		if ($withOpeningPost) {
-			[$openingLike, $openingParams] = $this->holdsAnyNeedle($needles, 'o');
-			$params += $openingParams;
-			$params[':thread_uid_op'] = $threadUid;
-			$params[':thread_uid_op_guard'] = $threadUid;
-			$params[':before_uid_op_guard'] = $beforeUid;
-
-			$branches[] = "
-			(SELECT p.post_uid, p.is_op, p.com, p.text_format, NULL AS file_name, NULL AS file_ext
-			 FROM {$this->table} p
-			 INNER JOIN {$this->threadTable} t ON t.thread_uid = p.thread_uid
-			 WHERE p.thread_uid = :thread_uid_op AND p.is_op = 1 AND ({$openingLike})
-			   AND {$this->quotingPostExists(':thread_uid_op_guard', ':before_uid_op_guard')}
-			   {$liveThread}
-			 LIMIT 1)";
+			$branches[] = $this->openingPostBranch($threadUid, $beforeUid, $needles);
 		}
 
+		// posts carrying a file of that name
 		if ($fileName !== null) {
-			$params[':thread_uid_file'] = $threadUid;
-			$params[':before_uid_file'] = $beforeUid;
-			$params[':file_name'] = $fileName[0];
-			$params[':file_ext'] = $fileName[1];
-			$params[':file_ext_dotted'] = '.' . $fileName[1];
-			$params[':thread_uid_file_guard'] = $threadUid;
-			$params[':before_uid_file_guard'] = $beforeUid;
-
-			$branches[] = "
-			(SELECT p.post_uid, p.is_op, p.com, p.text_format, f.file_name, f.file_ext
-			 FROM {$this->table} p
-			 INNER JOIN {$this->threadTable} t ON t.thread_uid = p.thread_uid
-			 INNER JOIN {$this->fileTable} f ON f.post_uid = p.post_uid
-			 WHERE p.thread_uid = :thread_uid_file
-			   AND (p.is_op = 1 OR p.post_uid < :before_uid_file)
-			   AND p.post_uid <> :before_uid_file
-			   AND f.file_name = :file_name
-			   AND f.file_ext IN (:file_ext, :file_ext_dotted)
-			   AND f.is_hidden = 0
-			   AND {$this->quotingPostExists(':thread_uid_file_guard', ':before_uid_file_guard')}
-			   AND {$notDeleted} {$liveThread}
-			 ORDER BY p.is_op ASC, p.post_uid DESC
-			 LIMIT {$limit})";
+			$branches[] = $this->fileBranch($threadUid, $beforeUid, $fileName, $limit);
 		}
 
 		if (count($branches) === 1) {
-			return $this->queryAll($branches[0], $params);
+			return $branches[0]->get();
 		}
 
 		// nearest first: replies by uid, then the opening post, and a file row after the comment
 		// row of the same post, since a comment holding the text is the better answer
-		$query = 'SELECT c.* FROM (' . implode(' UNION ALL ', $branches)
-			. ') c ORDER BY c.is_op ASC, c.post_uid DESC, c.file_name IS NOT NULL ASC';
+		return $this->fromDerived(sql::unionAll(...$branches), 'c')
+			->select('c.*')
+			->orderBy('c.is_op', 'ASC')
+			->orderBy('c.post_uid', 'DESC')
+			->orderBy(new nullCheckExpr(sql::col('c.file_name'), true), 'ASC')
+			->get();
+	}
 
-		return $this->queryAll($query, $params);
+	/**
+	 * Branch of the newest $window replies before the quoting post that hold a needle.
+	 *
+	 * @param string $threadUid Thread uid.
+	 * @param int $beforeUid Quoting post uid.
+	 * @param string[] $needles Needles.
+	 * @param int $window Replies looked at.
+	 * @param int $limit Rows returned.
+	 * @return queryBuilder
+	 */
+	private function replyBranch(string $threadUid, int $beforeUid, array $needles, int $window, int $limit): queryBuilder {
+		// the window of recent replies
+		$recent = $this->from($this->table, 'w')
+			->select('w.post_uid')
+			->where('w.thread_uid', $threadUid)
+			->where('w.is_op', 0)
+			->where('w.post_uid', '<', $beforeUid)
+			->whereExpr($this->quotingPostExists($threadUid, $beforeUid))
+			->orderBy('w.post_uid', 'DESC')
+			->limit($window);
+
+		// their rows, when they hold a needle and are visible
+		$query = $this->candidateColumns($this->fromDerived($recent, 'recent'))
+			->join($this->table, 'p', 'p.post_uid', '=', 'recent.post_uid')
+			->join($this->threadTable, 't', 't.thread_uid', '=', 'p.thread_uid')
+			->whereGroup(fn(conditionGroup $group) => $this->holdsAnyNeedle($group, $needles));
+
+		return $this->whereLive($query)->orderBy('p.post_uid', 'DESC')->limit($limit);
+	}
+
+	/**
+	 * Branch of the thread's opening post when it holds a needle.
+	 *
+	 * @param string $threadUid Thread uid.
+	 * @param int $beforeUid Quoting post uid.
+	 * @param string[] $needles Needles.
+	 * @return queryBuilder
+	 */
+	private function openingPostBranch(string $threadUid, int $beforeUid, array $needles): queryBuilder {
+		$query = $this->candidateColumns($this->from($this->table, 'p'))
+			->join($this->threadTable, 't', 't.thread_uid', '=', 'p.thread_uid')
+			->where('p.thread_uid', $threadUid)
+			->where('p.is_op', 1)
+			->whereGroup(fn(conditionGroup $group) => $this->holdsAnyNeedle($group, $needles))
+			->whereExpr($this->quotingPostExists($threadUid, $beforeUid));
+
+		// the opening post only counts in a live thread
+		return postVisibility::whereThreadVisible($query, $this->deletedPostsTable)->limit(1);
+	}
+
+	/**
+	 * Branch of visible posts before the quoting post carrying a file of the quoted name.
+	 *
+	 * @param string $threadUid Thread uid.
+	 * @param int $beforeUid Quoting post uid.
+	 * @param array{0: string, 1: string} $fileName Name and extension.
+	 * @param int $limit Rows returned.
+	 * @return queryBuilder
+	 */
+	private function fileBranch(string $threadUid, int $beforeUid, array $fileName, int $limit): queryBuilder {
+		$query = $this->from($this->table, 'p')
+			->select('p.post_uid', 'p.is_op', 'p.com', 'p.text_format', 'f.file_name', 'f.file_ext')
+			->join($this->threadTable, 't', 't.thread_uid', '=', 'p.thread_uid')
+			->join($this->fileTable, 'f', 'f.post_uid', '=', 'p.post_uid')
+			->where('p.thread_uid', $threadUid);
+
+		// the opening post or an earlier reply, never the quoting post itself
+		$this->whereBeforeQuotingPost($query, $beforeUid);
+
+		// the file by name, with or without the dot, when not hidden
+		$query->where('f.file_name', $fileName[0])
+			->whereIn('f.file_ext', [$fileName[1], '.' . $fileName[1]])
+			->where('f.is_hidden', 0)
+			->whereExpr($this->quotingPostExists($threadUid, $beforeUid));
+
+		return $this->whereLive($query)->orderBy('p.is_op', 'ASC')->orderBy('p.post_uid', 'DESC')->limit($limit);
+	}
+
+	/**
+	 * Select the candidate columns of p, with NULL file columns.
+	 *
+	 * @param queryBuilder $query Query with posts aliased p.
+	 * @return queryBuilder The query.
+	 */
+	private function candidateColumns(queryBuilder $query): queryBuilder {
+		return $query->select('p.post_uid', 'p.is_op', 'p.com', 'p.text_format')
+			->selectAs(sql::keyword('NULL'), 'file_name')
+			->selectAs(sql::keyword('NULL'), 'file_ext');
+	}
+
+	/**
+	 * (p.is_op = 1 OR p.post_uid < before) AND p.post_uid <> before.
+	 *
+	 * @param queryBuilder $query Query with posts aliased p.
+	 * @param int $beforeUid Quoting post uid.
+	 * @return queryBuilder The query.
+	 */
+	private function whereBeforeQuotingPost(queryBuilder $query, int $beforeUid): queryBuilder {
+		return $query->whereGroup(fn(conditionGroup $group) => $group->where('p.is_op', 1)->orWhere('p.post_uid', '<', $beforeUid))
+			->where('p.post_uid', '<>', $beforeUid);
+	}
+
+	/**
+	 * Visible post p in a live thread t.
+	 *
+	 * @param queryBuilder $query Query with posts aliased p and threads aliased t.
+	 * @return queryBuilder The query.
+	 */
+	private function whereLive(queryBuilder $query): queryBuilder {
+		postVisibility::whereVisible($query, $query, $this->deletedPostsTable, 'p.post_uid');
+
+		return postVisibility::whereThreadVisible($query, $this->deletedPostsTable);
 	}
 
 	/**
@@ -146,26 +209,16 @@ class textQuoteRepository extends baseRepository {
 	 * @return int|null The post uid.
 	 */
 	public function findPostUidByNumber(string $threadUid, int $beforeUid, int $postNumber): ?int {
-		$query = "
-			SELECT p.post_uid
-			FROM {$this->table} p
-			INNER JOIN {$this->threadTable} t ON t.thread_uid = p.thread_uid
-			WHERE p.thread_uid = :thread_uid
-			  AND p.no = :post_number
-			  AND (p.is_op = 1 OR p.post_uid < :before_uid)
-			  AND p.post_uid <> :before_uid
-			  AND {$this->quotingPostExists(':thread_uid_guard', ':before_uid_guard')}
-			  AND NOT " . openDeletionExistsCondition($this->deletedPostsTable, 'p.post_uid') . "
-			  " . excludeDeletedThreadsCondition($this->deletedPostsTable) . "
-			LIMIT 1";
+		$query = $this->from($this->table, 'p')
+			->select('p.post_uid')
+			->join($this->threadTable, 't', 't.thread_uid', '=', 'p.thread_uid')
+			->where('p.thread_uid', $threadUid)
+			->where('p.no', $postNumber);
 
-		$postUid = $this->queryValue($query, [
-			':thread_uid' => $threadUid,
-			':post_number' => $postNumber,
-			':before_uid' => $beforeUid,
-			':thread_uid_guard' => $threadUid,
-			':before_uid_guard' => $beforeUid,
-		]);
+		// before the quoting post, which must be real
+		$this->whereBeforeQuotingPost($query, $beforeUid)->whereExpr($this->quotingPostExists($threadUid, $beforeUid));
+
+		$postUid = $this->whereLive($query)->limit(1)->value();
 
 		return $postUid ? (int)$postUid : null;
 	}
@@ -173,29 +226,40 @@ class textQuoteRepository extends baseRepository {
 	/**
 	 * The condition that makes a lookup legitimate: the post the quote was typed in exists, is
 	 * a reply of the thread it names, and so has posts before it.
+	 *
+	 * @param string $threadUid Thread uid named by the lookup.
+	 * @param int $beforeUid Quoting post uid.
+	 * @return existsExpr
 	 */
-	private function quotingPostExists(string $threadParam, string $beforeParam): string {
-		return "EXISTS (
-			SELECT 1 FROM {$this->table} q
-			WHERE q.post_uid = {$beforeParam} AND q.thread_uid = {$threadParam} AND q.is_op = 0
-		)";
+	private function quotingPostExists(string $threadUid, int $beforeUid): existsExpr {
+		$quotingPost = $this->from($this->table, 'q')
+			->select(sql::value(1))
+			->where('q.post_uid', $beforeUid)
+			->where('q.thread_uid', $threadUid)
+			->where('q.is_op', 0);
+
+		return new existsExpr($quotingPost);
 	}
 
 	/**
-	 * Byte-exact "holds this text" conditions, one per needle, OR'd together.
+	 * Byte-exact "holds this text" conditions, one per needle, OR'd together; no needles
+	 * match nothing.
 	 *
-	 * @param string[] $needles
-	 * @return array{0: string, 1: array<string, string>} The conditions and their parameters.
+	 * @param conditionGroup $group Group to fill.
+	 * @param string[] $needles Needles.
+	 * @return void
 	 */
-	private function holdsAnyNeedle(array $needles, string $prefix): array {
-		$conditions = [];
-		$params = [];
-
-		foreach (array_values($needles) as $i => $needle) {
-			$conditions[] = "CAST(p.com AS BINARY) LIKE CAST(:{$prefix}_like_{$i} AS BINARY)";
-			$params[":{$prefix}_like_{$i}"] = textQuoteMatcher::likePattern($needle);
+	private function holdsAnyNeedle(conditionGroup $group, array $needles): void {
+		// nothing to look for
+		if ($needles === []) {
+			$group->whereNever();
+			return;
 		}
 
-		return [$conditions ? implode(' OR ', $conditions) : '0', $params];
+		// CAST(p.com AS BINARY) LIKE CAST(pattern AS BINARY)
+		foreach ($needles as $needle) {
+			$pattern = sql::cast(sql::value(textQuoteMatcher::likePattern($needle)), 'BINARY');
+			$group->orWhereExpr(sql::op(sql::cast('p.com', 'BINARY'), 'LIKE', $pattern));
+		}
 	}
 }

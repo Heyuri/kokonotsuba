@@ -68,6 +68,82 @@ function pagerLinkForm(string $link, string $label): string {
 	return '<form action="' . sanitizeStr($action) . '" method="get">' . $inputs . '<button type="submit">' . sanitizeStr($label) . '</button></form>';
 }
 
+/** Pages linked on each side of the current one; the rest collapse into an ellipsis. */
+const PAGER_WINDOW = 15;
+
+/**
+ * Page numbers the pager links: the first, the last and a window around the current page,
+ * with null where a run of pages is left out. Bounded however many pages there are.
+ *
+ * @param int $currentPage Current page.
+ * @param int $totalPages Number of pages.
+ * @return array<int|null>
+ */
+function pagerPageNumbers(int $currentPage, int $totalPages): array {
+	// nothing to link
+	if ($totalPages < 1) {
+		return [];
+	}
+
+	// the window, inside 1..total
+	$from = max(1, $currentPage - PAGER_WINDOW);
+	$to = min($totalPages, $currentPage + PAGER_WINDOW);
+
+	$pages = range($from, max($from, $to));
+
+	// the first page, with a gap marker when it is not adjacent
+	if ($from > 1) {
+		array_unshift($pages, 1, ...($from > 2 ? [null] : []));
+	}
+
+	// the last page, likewise
+	if ($to < $totalPages) {
+		array_push($pages, ...($to < $totalPages - 1 ? [null, $totalPages] : [$totalPages]));
+	}
+
+	return $pages;
+}
+
+/**
+ * The numbered links between Previous and Next.
+ *
+ * @param int $currentPage Current page.
+ * @param int $totalPages Number of pages.
+ * @param callable $getLink Page number to href.
+ * @return string
+ */
+function renderPagerPageLinks(int $currentPage, int $totalPages, callable $getLink): string {
+	$html = '';
+
+	foreach (pagerPageNumbers($currentPage, $totalPages) as $page) {
+		$html .= renderPagerPageLink($page, $currentPage, $getLink);
+	}
+
+	return $html;
+}
+
+/**
+ * One numbered link, the current page as plain text, or an ellipsis for null.
+ *
+ * @param ?int $page Page number, or null for a gap.
+ * @param int $currentPage Current page.
+ * @param callable $getLink Page number to href.
+ * @return string
+ */
+function renderPagerPageLink(?int $page, int $currentPage, callable $getLink): string {
+	// a run of pages left out
+	if ($page === null) {
+		return '<span class="pagerPageGap">&hellip;</span> ';
+	}
+
+	// the page being shown
+	if ($page === $currentPage) {
+		return "<span class=\"pagerPageLink\" id=\"pagerSelectedPage\">[$page]</span> ";
+	}
+
+	return '<span class="pagerPageLink">[<a href="' . $getLink($page) . '">' . $page . '</a>]</span> ';
+}
+
 function renderPager(int $currentPage, int $totalPages, callable $getLink, ?callable $getForm = null): string {
 	$pageHTML = '<table id="pager"><tbody><tr>';
 
@@ -78,13 +154,7 @@ function renderPager(int $currentPage, int $totalPages, callable $getLink, ?call
 	}
 
 	$pageHTML .= '<td id="pagerPagesCell"><div id="pagerPagesContainer">';
-	for ($i = 1; $i <= $totalPages; $i++) {
-		if ($i == $currentPage) {
-			$pageHTML .= "<span class=\"pagerPageLink\" id=\"pagerSelectedPage\">[$i]</span> ";
-		} else {
-			$pageHTML .= '<span class="pagerPageLink">[<a href="' . $getLink($i) . '">' . $i . '</a>]</span> ';
-		}
-	}
+	$pageHTML .= renderPagerPageLinks($currentPage, $totalPages, $getLink);
 	$pageHTML .= '</div></td>';
 
 	if ($currentPage >= $totalPages) {

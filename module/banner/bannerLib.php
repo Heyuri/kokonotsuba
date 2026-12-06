@@ -5,12 +5,62 @@ namespace Kokonotsuba\Modules\banner;
 use Kokonotsuba\database\databaseConnection;
 use Kokonotsuba\database\transactionManager;
 
+use Kokonotsuba\error\BoardException;
+use Kokonotsuba\request\request;
+
 use function Kokonotsuba\libraries\_T;
+use function Puchiko\request\isHttpUrl;
 use function Puchiko\strings\sanitizeStr;
 
 /** Where uploaded banners of every preset are kept, outside the web root. */
 function getBannerStorageDir(): string {
 	return getBackendGlobalDir() . 'banners/';
+}
+
+/**
+ * The destination link a banner form submitted, for presets that take one.
+ *
+ * @param request $request Current request.
+ * @param bannerPreset $preset Preset the banner is for.
+ * @return ?string The link, or null when the preset takes none or it was left empty.
+ * @throws BoardException When the link is not an http(s) URL.
+ */
+function readSubmittedBannerLink(request $request, bannerPreset $preset): ?string {
+	// presets without links ignore the field
+	if (!$preset->usesLink) {
+		return null;
+	}
+
+	// the submitted link, trimmed
+	$link = trim((string)$request->getParameter('banner_link', 'POST', ''));
+
+	// an empty field means no link
+	if ($link === '') {
+		return null;
+	}
+
+	// only web links, so a click can never run script
+	if (!isHttpUrl($link)) {
+		throw new BoardException(_T('banner_invalid_link'));
+	}
+
+	return $link;
+}
+
+/**
+ * A stored banner link escaped for an href; '#' when there is none or it is not http(s), so a row
+ * stored before the scheme check never renders as a script link.
+ *
+ * @param ?string $link Stored link.
+ * @return string
+ */
+function bannerLinkHref(?string $link): string {
+	// nothing safe to link to
+	if ($link === null || !isHttpUrl($link)) {
+		return '#';
+	}
+
+	return sanitizeStr($link);
 }
 
 function getBannerRepository(): bannerRepository {

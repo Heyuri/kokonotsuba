@@ -8,6 +8,7 @@ use Kokonotsuba\module_classes\traits\listeners\RegistBeginListenerTrait;
 use Kokonotsuba\module_classes\traits\listeners\PostFormListenerTrait;
 
 use function Puchiko\strings\sanitizeStr;
+use function Puchiko\session\ensureSession;
 
 class moduleMain extends abstractModuleMain {
 	use RegistBeginListenerTrait;
@@ -30,7 +31,9 @@ class moduleMain extends abstractModuleMain {
 	}
 
 	private function getSessionToken(): string {
+		// mint a token, starting the session so it is kept
 		if (empty($_SESSION['csrf_token'])) {
+			ensureSession();
 			$_SESSION['csrf_token'] = bin2hex(random_bytes(32));
 		}
 		return $_SESSION['csrf_token'];

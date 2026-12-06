@@ -11,6 +11,28 @@ class exif{
 	// holds the formatted data read from the EXIF data area
 	var $exif_data = array();
 
+	// deepest sub-IFD chain followed; real files nest one level (IFD0 -> EXIF IFD)
+	private const MAX_IFD_DEPTH = 4;
+
+	// directory entries read across the whole file; real files hold a few hundred at most
+	private const MAX_TOTAL_ENTRIES = 2048;
+
+	// entries read so far, checked against MAX_TOTAL_ENTRIES
+	private int $entriesRead = 0;
+
+	// IFD offsets already read, so a pointer loop cannot revisit one
+	private array $visitedIfds = [];
+
+	/**
+	 * Parse the EXIF block of a JPEG file into $exif_data.
+	 *
+	 * @param string $file Path to the image
+	 */
+	public function __construct(string $file) {
+		// the PHP 4 style constructor below is a plain method under PHP 8, so call it
+		$this->exif($file);
+	}
+
 	// holds the number format used in the EXIF data (1 == moto, 0 == intel)
 	var $align;
 
@@ -133,7 +155,13 @@ class exif{
 		$this->CalibrationIlluminant1=$this->CalibrationIlluminant2=$this->LightSource;
 		$this->align=0;
 
-		$fp = fopen($file, "rb");
+		$fp = @fopen($file, "rb");
+
+		// unreadable file
+		if ($fp === false) {
+			return false;
+		}
+
 		$a = $this->fgetord($fp);
 		if ($a != 255 || $this->fgetord($fp) != 216) {
 			return false;
@@ -159,8 +187,17 @@ class exif{
 			$lh = $this->fgetord($fp);
 			$ll = $this->fgetord($fp);
 			$section_length = ($lh << 8) | $ll;
+
+			// a section length counts its own two bytes, so anything shorter is corrupt
+			if ($section_length < 2) {
+				fclose($fp);
+				return false;
+			}
+
 			$data = chr($lh) . chr($ll);
-			$t_data = fread($fp, $section_length - 2);
+
+			// fread() refuses a zero length, so an empty section reads nothing
+			$t_data = $section_length > 2 ? (string)fread($fp, $section_length - 2) : '';
 			$data .= $t_data;
 			switch ($section_marker) {
 				case 225:
@@ -377,14 +414,27 @@ class exif{
 	}
 
 	// reads the tags from and EXIF IFD and if correct deals with the data
-	function readEXIFDir($data, $offset_base, $exif_length) {
+	function readEXIFDir($data, $offset_base, $exif_length, $depth = 0) {
+		// refuse deep chains and directories already read (pointer loops)
+		if (!$this->mayReadIfd($offset_base, $depth)) {
+			return false;
+		}
+
 		$value_ptr = 0;
 		$sofar = 2;
 		$data_in = "";
-		$number_dir_entries = $this->getnumber($data, 0, 2, $this->align);
+
+		// never trust the declared count past the bytes actually present
+		$number_dir_entries = min($this->getnumber($data, 0, 2, $this->align), intdiv(max(strlen($data) - 2, 0), 12));
+
 		for ($i = 0;$i < $number_dir_entries;$i++) {
+			// stop once the whole-file entry budget is spent
+			if (++$this->entriesRead > self::MAX_TOTAL_ENTRIES) {
+				return false;
+			}
+
 			$sofar += 12;
-			$dir_entry = substr($data, 2 + 12 * $i);
+			$dir_entry = substr($data, 2 + 12 * $i, 12);
 			$tag = $this->getnumber($dir_entry, 0, 2, $this->align);
 			$format = $this->getnumber($dir_entry, 2, 2, $this->align);
 			$components = $this->getnumber($dir_entry, 4, 4, $this->align);
@@ -394,19 +444,46 @@ class exif{
 			$byte_count = $components * $this->format_length[$format];
 			if ($byte_count > 4) {
 				$offset_val = ($this->getnumber($dir_entry, 8, 4, $this->align)) - $offset_base;
-				if (($offset_val + $byte_count) > $exif_length) {
+
+				// the value must sit inside the EXIF block
+				if ($offset_val < 0 || ($offset_val + $byte_count) > $exif_length) {
 					return false;
 				}
-				$data_in = substr($data, $offset_val);
+
+				$data_in = substr($data, $offset_val, $byte_count);
 			} else {
 				$data_in = substr($dir_entry, 8);
 			}
 			if ($tag == 0x8769) {
 				$tmp = ($this->getnumber($data_in, 0, 4, $this->align)) - 8;
-				$this->readEXIFDir(substr($data, $tmp), $tmp + 8 , $exif_length);
+
+				// a sub-IFD pointer before the block start is corrupt
+				if ($tmp < 0) {
+					return false;
+				}
+
+				$this->readEXIFDir(substr($data, $tmp), $tmp + 8 , $exif_length, $depth + 1);
 			} else {
 				$this->dealwithtag($tag, $format, $data_in, $byte_count, $this->align);
 			}
 		}
+	}
+
+	/**
+	 * Whether a directory at this offset and depth may be read, marking it as read.
+	 *
+	 * @param int $offset Offset of the directory inside the EXIF block
+	 * @param int $depth How many sub-IFD pointers led here
+	 * @return bool False for a too deep chain or a directory already read
+	 */
+	private function mayReadIfd(int $offset, int $depth): bool {
+		// too deep, or a loop back to a directory already read
+		if ($depth > self::MAX_IFD_DEPTH || isset($this->visitedIfds[$offset])) {
+			return false;
+		}
+
+		// remember it for the loop check
+		$this->visitedIfds[$offset] = true;
+		return true;
 	}
 }

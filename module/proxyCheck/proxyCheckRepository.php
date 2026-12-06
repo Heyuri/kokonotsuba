@@ -12,8 +12,8 @@ class proxyCheckRepository extends baseRepository {
 	}
 
 	public function insertVerdict(int $postUid, proxyConnectionType $type, string $checkedAt): void {
-		$query = "INSERT IGNORE INTO {$this->table} (post_uid, connection_type, checked_at) VALUES (:post_uid, :connection_type, :checked_at)";
-		$this->query($query, [':post_uid' => $postUid, ':connection_type' => $type->value, ':checked_at' => $checkedAt]);
+		// first verdict per post wins
+		$this->from()->ignore()->insert(['post_uid' => $postUid, 'connection_type' => $type->value, 'checked_at' => $checkedAt]);
 	}
 
 	/**

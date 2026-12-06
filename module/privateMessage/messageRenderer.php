@@ -2,6 +2,8 @@
 
 namespace Kokonotsuba\Modules\privateMessage;
 
+use Kokonotsuba\post\textFormat;
+
 use Kokonotsuba\module_classes\moduleEngine;
 use Kokonotsuba\module_classes\traits\CommentHooksTrait;
 use Kokonotsuba\post\helper\postDateFormatter;
@@ -9,6 +11,7 @@ use Kokonotsuba\request\request;
 use Kokonotsuba\template\pageRenderer;
 
 use function Kokonotsuba\libraries\_T;
+use function Kokonotsuba\libraries\getCsrfHiddenInput;
 use function Kokonotsuba\libraries\html\drawPager;
 use function Kokonotsuba\libraries\html\generatePostNameHtml;
 use function Puchiko\strings\newLinesToBreakLines;
@@ -46,6 +49,7 @@ class messageRenderer {
 	public function renderLoginPage(string $modulePageUrl): void {
 		$formHtml = $this->adminPageRenderer->ParseBlock('PM_LOGIN_FORM', [
 			'{$MODULE_PAGE_URL}' => sanitizeStr($modulePageUrl),
+			'{$CSRF_TOKEN}' => getCsrfHiddenInput(),
 			'{$LOGIN_FORM_HEADING}' => _T('pm_login_page_title'),
 			'{$TRIPCODE_LOGIN_DESCRIPTION}' => _T('pm_login_description'),
 			'{$TRIPCODE_LOGIN_HASH_NOTE}' => _T('pm_tripcode_login_hash_note'),
@@ -71,7 +75,7 @@ class messageRenderer {
 			}
 		}
 
-		return generatePostNameHtml($this->moduleEngine, $name, $tripcode, $secure_tripcode, '', '');
+		return generatePostNameHtml($this->moduleEngine, $name, $tripcode, $secure_tripcode, '', '', false, textFormat::LEGACY_HTML);
 	}
 
 	public function formatPreviewComment(string $body, int $maxLength = 80): string {
@@ -85,6 +89,7 @@ class messageRenderer {
 	private function getComposeFormVariables(string $modulePageUrl, string $prefillRecipient = '', string $prefillSubject = '', string $prefillBody = ''): array {
 		return [
 			'{$MODULE_PAGE_URL}' => sanitizeStr($modulePageUrl),
+			'{$CSRF_TOKEN}' => getCsrfHiddenInput(),
 			'{$RECIPIENT_LABEL}' => _T('pm_recipient_label'),
 			'{$RECIPIENT_PLACEHOLDER}' => _T('pm_recipient_placeholder'),
 			'{$NAME_LABEL}' => _T('pm_name_label'),

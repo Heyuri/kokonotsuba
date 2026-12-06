@@ -25,6 +25,7 @@ use function Kokonotsuba\libraries\_T;
 use function Kokonotsuba\libraries\renderBasicBootstrapErrorPage;
 use function Kokonotsuba\libraries\updateAccountSession;
 use function Puchiko\json\renderJsonErrorPage;
+use function Puchiko\session\resumeSession;
 
 /**
  * The shared backend boot. Every entry point (a board's koko.php, the front page, background
@@ -54,7 +55,7 @@ final class kernel {
 		$libraries = getBackendCodeDir() . 'libraries/';
 		foreach ([
 			'lib_admin', 'lib_attachment', 'lib_common', 'lib_compatible', 'lib_database',
-			'lib_errorhandler', 'lib_external', 'lib_file', 'lib_filter', 'lib_post', 'lib_query',
+			'lib_errorhandler', 'lib_external', 'lib_file', 'lib_post', 'lib_query',
 			'lib_rebuild', 'lib_template', 'lib_tripcode',
 			'html/boardList', 'html/configForm', 'html/filterForms', 'html/formAndLayout',
 			'html/helperHtmlFunctions', 'html/massModerate', 'html/miscPartials', 'html/pagers',
@@ -125,8 +126,8 @@ final class kernel {
 		requestMetrics::begin($request->getRequestTimeFloat());
 		requestProfiler::startIfRequested($request);
 
-		self::startSession($request);
 		$cookieService = self::startCookies();
+		self::startSession($request, $cookieService);
 
 		try {
 			$db = self::connectDatabase();
@@ -191,10 +192,15 @@ final class kernel {
 	}
 
 	/**
-	 * Start the PHP session with a cookie shared by every board and the front page: path '/' and,
-	 * on a real domain, the apex domain so subdomain boards share the login too.
+	 * Configure the PHP session cookie, shared by every board and the front page: path '/' and,
+	 * on a real domain, the apex domain so subdomain boards share the login too. The session is
+	 * only resumed when the browser sent its cookie; code that writes starts it with ensureSession().
+	 *
+	 * @param request $request The current request
+	 * @param cookieService $cookieService Cookies sent with the request
+	 * @return void
 	 */
-	private static function startSession(request $request): void {
+	private static function startSession(request $request, cookieService $cookieService): void {
 		// Named after the bootstrap directory, as it always has been, so existing sessions survive.
 		session_name('kokonotsuba_session_id_' . substr(md5(getBackendDir() . 'bootstrap'), 0, 5));
 
@@ -232,7 +238,8 @@ final class kernel {
 
 		session_set_cookie_params($params);
 
-		session_start();
+		// only a returning browser takes a session; writers start one through ensureSession()
+		resumeSession($cookieService->has(session_name()));
 	}
 
 	private static function startCookies(): cookieService {

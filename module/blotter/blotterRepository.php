@@ -4,8 +4,8 @@ namespace Kokonotsuba\Modules\blotter;
 
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
-
-use function Kokonotsuba\libraries\pdoNamedPlaceholdersForIn;
+use Kokonotsuba\database\query\sql;
+use Kokonotsuba\database\query\sqlExpr;
 
 /** Repository for sitewide blotter (news) entries. */
 class blotterRepository extends baseRepository {
@@ -66,33 +66,37 @@ class blotterRepository extends baseRepository {
 			return [];
 		}
 
-		$namedIds = pdoNamedPlaceholdersForIn(array_keys($entryUpdates), 'id_');
-		$derivedRows = [];
-		$params = $namedIds['params'];
-
-		foreach (array_values($entryUpdates) as $index => $content) {
-			$idPlaceholder = explode(',', $namedIds['placeholders'])[$index];
-			$contentPlaceholder = ':content_' . $index;
-
-			$derivedRows[] = "SELECT {$idPlaceholder} AS id, {$contentPlaceholder} AS blotter_content";
-			$params[$contentPlaceholder] = $content;
-		}
-
-		$query = "
-			SELECT b.id
-			FROM {$this->table} b
-			INNER JOIN (
-				" . implode("\n\t\t\t\tUNION ALL\n\t\t\t\t", $derivedRows) . "
-			) incoming ON incoming.id = b.id
-			WHERE b.blotter_content <> incoming.blotter_content
-		";
-
-		$rows = $this->queryAll($query, $params);
+		// stored entries whose text differs from the incoming text
+		$rows = $this->from(null, 'b')
+			->select('b.id')
+			->join($this->incomingEntries($entryUpdates), 'incoming', 'incoming.id', '=', 'b.id')
+			->whereColumn('b.blotter_content', '<>', 'incoming.blotter_content')
+			->get();
 
 		return array_values(array_map(
 			static fn(array $row): int => (int) ($row['id'] ?? 0),
 			$rows
 		));
+	}
+
+	/**
+	 * The incoming entry texts as a derived table of (id, blotter_content) rows.
+	 *
+	 * @param array<int, string> $entryUpdates entry id => new content
+	 * @return sqlExpr UNION ALL of one-row selects.
+	 */
+	private function incomingEntries(array $entryUpdates): sqlExpr {
+		$selects = [];
+
+		// one constant row per incoming entry
+		foreach ($entryUpdates as $id => $content) {
+			$selects[] = $this->selectWithoutTable()
+				->selectAs(sql::value((int)$id), 'id')
+				->selectAs(sql::value($content), 'blotter_content');
+		}
+
+		// a lone row needs no union
+		return count($selects) === 1 ? $selects[0] : sql::unionAll(...$selects);
 	}
 
 	/**
@@ -102,22 +106,19 @@ class blotterRepository extends baseRepository {
 	 * @return blotterEntry[] Array of hydrated blotterEntry objects.
 	 */
 	public function getEntries(?int $limit = null): array {
-		$query = "
-			SELECT b.id, b.blotter_content, b.added_by, b.date_added, a.username AS added_by_username
-			FROM {$this->table} b
-			LEFT JOIN {$this->accountTable} a ON a.id = b.added_by
-			ORDER BY date_added DESC, id DESC
-		";
+		// entries with the adding account's username, newest first
+		$query = $this->from(null, 'b')
+			->select('b.id', 'b.blotter_content', 'b.added_by', 'b.date_added')
+			->selectAs('a.username', 'added_by_username')
+			->leftJoin($this->accountTable, 'a', 'a.id', '=', 'b.added_by')
+			->orderBy('b.date_added', 'DESC')
+			->orderBy('b.id', 'DESC');
 
-		$params = [];
+		// only the most recent ones when limited
 		if ($limit !== null) {
-			$this->paginate($query, $params, $limit);
+			$query->limit($limit, 0);
 		}
 
-		return $this->queryAllAsClass(
-			$query,
-			$params,
-			'\\Kokonotsuba\\Modules\\blotter\\blotterEntry'
-		) ?? [];
+		return $query->getAs(blotterEntry::class);
 	}
 }

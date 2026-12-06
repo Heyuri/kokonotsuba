@@ -72,6 +72,20 @@ function kkApplyStyle(title) {
 	return true;
 }
 
+/** Whether user CSS is safe to inject: a sibling subdomain can plant it through the hub,
+ * so anything that can load remote resources or read input values is refused. */
+function kkUserCssSafe(css) {
+	// @import and url() fetch remote resources, [value selectors leak typed input
+	return !/@import|url\(|\[value/i.test(css);
+}
+
+/** The stored user CSS, or '' when it fails kkUserCssSafe. */
+function kkStoredUserCss() {
+	// Missing or refused CSS both inject nothing
+	var css = kkStore.get(KKUSERCSS_KEY) || '';
+	return kkUserCssSafe(css) ? css : '';
+}
+
 // Immediately apply the selected style
 (function() {
 	// Every pick writes the cookie, so it is the newest copy; push it to the hub if the mirror lags
@@ -89,7 +103,7 @@ function kkApplyStyle(title) {
 })();
 
 document.write('<style id="usercss"></style>');
-document.getElementById("usercss").textContent = kkStore.get(KKUSERCSS_KEY) || '';
+document.getElementById("usercss").textContent = kkStoredUserCss();
 
 /* Module */
 const kkstyle = {
@@ -134,10 +148,10 @@ const kkstyle = {
 		if (saved && saved !== kkstyle.get_active_stylesheet() && kkStyleExists(saved)) {
 			// through set_stylesheet so the old style stays on until the new one loads
 			kkstyle.set_stylesheet(saved, false);
-		} else if (saved && kkStyleCookieGet() !== saved) {
+		} else if (saved && kkStyleExists(saved) && kkStyleCookieGet() !== saved) {
 			kkStyleCookieSet(saved);
 		}
-		var css = kkStore.get(KKUSERCSS_KEY) || '';
+		var css = kkStoredUserCss();
 		var el = document.getElementById("usercss");
 		if (el && el.textContent !== css) el.textContent = css;
 		var textarea = document.getElementById("settusercss");
@@ -177,7 +191,8 @@ const kkstyle = {
 	update_usercss: function(value) {
 		var usercssElement = document.getElementById("usercss");
 		if (usercssElement) {
-			usercssElement.textContent = value;
+			// Refused CSS is still saved so the textarea keeps it, but not injected
+			usercssElement.textContent = kkUserCssSafe(value) ? value : '';
 			// Save once typing pauses, so keystrokes never trip kkStore's flood guard
 			kkstyle._usercssPending = value;
 			clearTimeout(kkstyle._usercssTimer);

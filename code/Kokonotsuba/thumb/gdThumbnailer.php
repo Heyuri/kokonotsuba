@@ -12,12 +12,6 @@ use GdImage;
  * declined in supports() so thumbnailerFactory can hand them to ffmpeg instead.
  */
 final class gdThumbnailer implements thumbnailerInterface {
-	/**
-	 * Sources above this pixel count go to ffmpeg. GD would need roughly four bytes of
-	 * memory per pixel, so a decompression bomb takes the request down with it.
-	 */
-	private const MAX_SOURCE_PIXELS = 40000000;
-
 	/** zlib level for PNG output. PNG is lossless, so Quality has nothing to say about it. */
 	private const PNG_COMPRESSION = 6;
 
@@ -67,14 +61,8 @@ final class gdThumbnailer implements thumbnailerInterface {
 			return false;
 		}
 
-		$size = @getimagesize($sourceFile);
-
-		// unreadable dimensions mean GD is unlikely to get further than we did
-		if ($size === false || $size[0] < 1 || $size[1] < 1) {
-			return false;
-		}
-
-		return ($size[0] * $size[1]) <= self::MAX_SOURCE_PIXELS;
+		// GD holds the whole frame, so the source has to fit memory_limit; larger goes to ffmpeg
+		return decodeBudget::imageFits($sourceFile) && decodeBudget::jpegScansFit($sourceFile);
 	}
 
 	public function makeThumbnail(string $sourceFile, string $destinationFile, thumbnailOptions $options): bool {

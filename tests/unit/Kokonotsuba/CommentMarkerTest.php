@@ -99,4 +99,27 @@ final class CommentMarkerTest extends TestCase {
 
 		$this->assertSame('x [[koko:fortune:0]] ', commentMarker::retainOriginal("x [[koko:fortune:0]] [[koko:fortune:\x010]]", $original));
 	}
+
+	public function testStripRemovesAMarkerFormedByRemovingANestedOne(): void {
+		$this->assertSame('', commentMarker::strip('[[koko:[[koko:x:]]dice:1d100:100]]'));
+	}
+
+	public function testStripRemovesAMarkerSplitAnywhereByANestedOne(): void {
+		$this->assertSame('a  b', commentMarker::strip('a [[ko[[koko:x:]]ko:dice:1d[[koko:y:]]6:4]] b'));
+	}
+
+	public function testStripFlattensNestingDeeperThanThePassLimit(): void {
+		// Each level only becomes a marker once the one inside it is removed
+		$text = '[[koko:x:]]';
+
+		for ($i = 0; $i < 50; $i++) {
+			$text = '[[koko:' . $text . 'dice:1d1:1]]';
+		}
+
+		$this->assertFalse(str_contains(commentMarker::strip($text), '[['));
+	}
+
+	public function testRetainOriginalRemovesAMarkerFormedByRemovingANestedOne(): void {
+		$this->assertSame('x ', commentMarker::retainOriginal('x [[koko:[[koko:x:]]dice:1d100:100]]', 'x'));
+	}
 }

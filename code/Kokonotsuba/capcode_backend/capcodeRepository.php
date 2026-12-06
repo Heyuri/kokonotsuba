@@ -4,6 +4,7 @@ namespace Kokonotsuba\capcode_backend;
 
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
+use Kokonotsuba\database\query\queryBuilder;
 
 /** Repository for capcode (trip-based role badge) records. */
 class capcodeRepository extends baseRepository {
@@ -19,10 +20,18 @@ class capcodeRepository extends baseRepository {
 		self::validateTableNames($accountTable);
 	}
 
-	private function getBaseSelectQuery(): string {
-		return "SELECT cap.*, account.username AS added_by_username
-			FROM {$this->table} cap
-			LEFT JOIN {$this->accountTable} account ON cap.added_by = account.id";
+	/**
+	 * Capcode rows joined to the adding account's username, ordered by id.
+	 *
+	 * @return queryBuilder
+	 */
+	private function baseSelect(): queryBuilder {
+		// every capcode column plus the adder's name
+		return $this->from($this->table, 'cap')
+			->select('cap.*')
+			->selectAs('account.username', 'added_by_username')
+			->leftJoin($this->accountTable, 'account', 'cap.added_by', '=', 'account.id')
+			->orderBy('cap.id', 'ASC');
 	}
 
 	/**
@@ -32,8 +41,9 @@ class capcodeRepository extends baseRepository {
 	 * @return array|null Associative row, or null if not found.
 	 */
 	public function getById(int $id): ?array {
-		$query = $this->getBaseSelectQuery() . " WHERE cap.id = :id ORDER BY cap.id ASC";
-		$result = $this->queryOne($query, [':id' => (int)$id]);
+		// one capcode by id
+		$result = $this->baseSelect()->where('cap.id', $id)->first();
+
 		return $result ?: null;
 	}
 
@@ -43,8 +53,8 @@ class capcodeRepository extends baseRepository {
 	 * @return array Array of associative rows.
 	 */
 	public function getAll(): array {
-		$query = $this->getBaseSelectQuery() . " ORDER BY cap.id ASC";
-		return $this->queryAll($query);
+		// every capcode
+		return $this->baseSelect()->get();
 	}
 
 	/**
@@ -53,8 +63,8 @@ class capcodeRepository extends baseRepository {
 	 * @return array Array of associative rows.
 	 */
 	public function getAllEnabled(): array {
-		$query = $this->getBaseSelectQuery() . " WHERE cap.is_enabled = 1 ORDER BY cap.id ASC";
-		return $this->queryAll($query);
+		// enabled capcodes only
+		return $this->baseSelect()->where('cap.is_enabled', 1)->get();
 	}
 
 	/**
@@ -112,14 +122,5 @@ class capcodeRepository extends baseRepository {
 	public function delete(int $id): bool {
 		$this->deleteWhere('id', $id);
 		return true;
-	}
-
-	/**
-	 * Return the next AUTO_INCREMENT value for the capcode table.
-	 *
-	 * @return int|null Next auto-increment value, or null if unavailable.
-	 */
-	public function getNextAutoIncrement(): ?int {
-		return parent::getNextAutoIncrement();
 	}
 }

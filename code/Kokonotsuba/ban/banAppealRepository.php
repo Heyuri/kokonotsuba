@@ -4,8 +4,9 @@ namespace Kokonotsuba\ban;
 
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
-
-use function Kokonotsuba\libraries\pdoPlaceholdersForIn;
+use Kokonotsuba\database\query\conditionGroup;
+use Kokonotsuba\database\query\queryBuilder;
+use Kokonotsuba\database\query\sql;
 
 /**
  * Storage for appeals filed against bans, and the moderator queue that works through them.
@@ -24,19 +25,22 @@ class banAppealRepository extends baseRepository {
 		self::validateTableNames($banTable, $accountTable, $boardTable);
 	}
 
-	/** An appeal joined to the ban it argues with, so the queue needs no second query. */
-	private function baseSelect(): string {
-		return "
-			SELECT
-				ap.*,
-				a.username AS actioned_by_username,
-				b.ip_pattern AS ban_ip_pattern,
-				b.reason AS ban_reason,
-				bo.board_title AS board_title
-			FROM {$this->table} ap
-			LEFT JOIN {$this->accountTable} a ON a.id = ap.actioned_by
-			LEFT JOIN {$this->banTable} b ON b.ban_id = ap.ban_id
-			LEFT JOIN {$this->boardTable} bo ON bo.board_uid = b.board_uid";
+	/**
+	 * An appeal joined to the ban it argues with, so the queue needs no second query.
+	 *
+	 * @return queryBuilder
+	 */
+	private function baseSelect(): queryBuilder {
+		// appeal columns plus the moderator, ban and board details
+		return $this->from($this->table, 'ap')
+			->select('ap.*')
+			->selectAs('a.username', 'actioned_by_username')
+			->selectAs('b.ip_pattern', 'ban_ip_pattern')
+			->selectAs('b.reason', 'ban_reason')
+			->selectAs('bo.board_title', 'board_title')
+			->leftJoin($this->accountTable, 'a', 'a.id', '=', 'ap.actioned_by')
+			->leftJoin($this->banTable, 'b', 'b.ban_id', '=', 'ap.ban_id')
+			->leftJoin($this->boardTable, 'bo', 'bo.board_uid', '=', 'b.board_uid');
 	}
 
 	public function insertAppeal(int $banId, string $ip, string $reason): int {
@@ -52,34 +56,42 @@ class banAppealRepository extends baseRepository {
 	}
 
 	public function findById(int $appealId): ?banAppeal {
-		$row = $this->queryOne($this->baseSelect() . ' WHERE ap.appeal_id = ?', [$appealId]);
+		// one appeal by id
+		$row = $this->baseSelect()->where('ap.appeal_id', $appealId)->first();
 
 		return $row === false ? null : banAppeal::fromRow($row);
 	}
 
 	/** @return list<banAppeal> Newest first, so a ban's own page can show its appeal history. */
 	public function findForBan(int $banId): array {
-		return $this->hydrateAll($this->queryAll(
-			$this->baseSelect() . ' WHERE ap.ban_id = ? ORDER BY ap.filed_at DESC',
-			[$banId]
-		));
+		// every appeal on the ban, newest first
+		$rows = $this->baseSelect()
+			->where('ap.ban_id', $banId)
+			->orderBy('ap.filed_at', 'DESC')
+			->get();
+
+		return $this->hydrateAll($rows);
 	}
 
 	public function findPendingForBan(int $banId): ?banAppeal {
-		$row = $this->queryOne(
-			$this->baseSelect() . ' WHERE ap.ban_id = ? AND ap.status = ? ORDER BY ap.filed_at DESC',
-			[$banId, banAppealStatus::PENDING->value]
-		);
+		// newest pending appeal on the ban
+		$row = $this->baseSelect()
+			->where('ap.ban_id', $banId)
+			->where('ap.status', banAppealStatus::PENDING->value)
+			->orderBy('ap.filed_at', 'DESC')
+			->first();
 
 		return $row === false ? null : banAppeal::fromRow($row);
 	}
 
 	/** When this ban was last denied an appeal, which is what the re-appeal cooldown runs from. */
 	public function getLastDeniedAt(int $banId): ?int {
-		$value = $this->queryValue(
-			"SELECT MAX(actioned_at) FROM {$this->table} WHERE ban_id = ? AND status = ?",
-			[$banId, banAppealStatus::DENIED->value]
-		);
+		// latest denial on the ban
+		$value = $this->from()
+			->select(sql::max('actioned_at'))
+			->where('ban_id', $banId)
+			->where('status', banAppealStatus::DENIED->value)
+			->value();
 
 		if ($value === null || $value === false || $value === '') {
 			return null;
@@ -95,30 +107,34 @@ class banAppealRepository extends baseRepository {
 	 * @return list<banAppeal>
 	 */
 	public function listAppeals(string $status, int $limit, int $offset): array {
-		[$where, $params] = $this->buildStatusFilter($status);
+		// one page of the queue, newest first
+		$query = $this->baseSelect()
+			->orderBy('ap.filed_at', 'DESC')
+			->orderBy('ap.appeal_id', 'DESC')
+			->limit(max(1, $limit), max(0, $offset));
 
-		// Cast-interpolated for the same reason as banRepository::listBans().
-		$query = $this->baseSelect() . $where
-			. ' ORDER BY ap.filed_at DESC, ap.appeal_id DESC'
-			. ' LIMIT ' . max(1, $limit) . ' OFFSET ' . max(0, $offset);
-
-		return $this->hydrateAll($this->queryAll($query, $params));
+		return $this->hydrateAll($this->applyStatusFilter($query, $status)->get());
 	}
 
 	public function countAppeals(string $status): int {
-		[$where, $params] = $this->buildStatusFilter($status);
+		// appeals in the requested state
+		$query = $this->from($this->table, 'ap')->select(sql::count());
 
-		return (int) $this->queryValue("SELECT COUNT(*) FROM {$this->table} ap" . $where, $params);
+		return (int) $this->applyStatusFilter($query, $status)->value();
 	}
 
 	/** Pending appeals on bans still in force; one on a lapsed ban has nothing left to ask for. */
 	public function countPending(): int {
-		return (int) $this->queryValue(
-			"SELECT COUNT(*) FROM {$this->table} ap
-			INNER JOIN {$this->banTable} b ON b.ban_id = ap.ban_id
-			WHERE ap.status = ? AND (b.expires_at IS NULL OR b.expires_at > ?)",
-			[banAppealStatus::PENDING->value, banRepository::now()]
-		);
+		// a ban with no expiry, or one still in the future
+		$inForce = (new conditionGroup())
+			->whereNull('b.expires_at')
+			->orWhere('b.expires_at', '>', banRepository::now());
+
+		// pending appeals on those bans
+		return (int) $this->pendingWithBan()
+			->select(sql::count())
+			->whereExpr($inForce)
+			->value();
 	}
 
 	/**
@@ -127,20 +143,38 @@ class banAppealRepository extends baseRepository {
 	 * @return int Rows removed.
 	 */
 	public function deletePendingForLapsedBans(): int {
-		return $this->queryAffected(
-			"DELETE ap FROM {$this->table} ap
-			INNER JOIN {$this->banTable} b ON b.ban_id = ap.ban_id
-			WHERE ap.status = ? AND b.expires_at IS NOT NULL AND b.expires_at <= ?",
-			[banAppealStatus::PENDING->value, banRepository::now()]
-		);
+		// pending appeals whose ban has expired
+		return $this->pendingWithBan()
+			->whereNotNull('b.expires_at')
+			->where('b.expires_at', '<=', banRepository::now())
+			->delete();
 	}
 
-	/** @return array{0: string, 1: array} */
-	private function buildStatusFilter(string $status): array {
+	/**
+	 * Pending appeals joined to their ban.
+	 *
+	 * @return queryBuilder
+	 */
+	private function pendingWithBan(): queryBuilder {
+		// only appeals that have a ban row
+		return $this->from($this->table, 'ap')
+			->join($this->banTable, 'b', 'b.ban_id', '=', 'ap.ban_id')
+			->where('ap.status', banAppealStatus::PENDING->value);
+	}
+
+	/**
+	 * Narrow an appeal query by queue state.
+	 *
+	 * @param queryBuilder $query  Query on the appeal table aliased ap.
+	 * @param string       $status 'pending', 'actioned' or 'all'.
+	 * @return queryBuilder
+	 */
+	private function applyStatusFilter(queryBuilder $query, string $status): queryBuilder {
+		// 'all' adds nothing
 		return match ($status) {
-			'pending' => [' WHERE ap.status = ?', [banAppealStatus::PENDING->value]],
-			'actioned' => [' WHERE ap.status <> ?', [banAppealStatus::PENDING->value]],
-			default => ['', []],
+			'pending' => $query->where('ap.status', banAppealStatus::PENDING->value),
+			'actioned' => $query->where('ap.status', '<>', banAppealStatus::PENDING->value),
+			default => $query,
 		};
 	}
 
@@ -155,21 +189,18 @@ class banAppealRepository extends baseRepository {
 			return 0;
 		}
 
-		$params = array_merge(
-			[$decision->value, banRepository::now(), $accountId, $staffNote],
-			$appealIds,
-			[banAppealStatus::PENDING->value]
-		);
-
 		// The status guard is the whole point of this being a count: appeals a colleague already
 		// handled do not match, so the affected-row count is what was actually closed. Returning
 		// count($appealIds) claimed every id had been.
-		return $this->queryAffected(
-			"UPDATE {$this->table}
-			SET status = ?, actioned_at = ?, actioned_by = ?, staff_note = ?
-			WHERE appeal_id IN " . pdoPlaceholdersForIn($appealIds) . ' AND status = ?',
-			$params
-		);
+		return $this->from()
+			->whereIn('appeal_id', $appealIds)
+			->where('status', banAppealStatus::PENDING->value)
+			->update([
+				'status' => $decision->value,
+				'actioned_at' => banRepository::now(),
+				'actioned_by' => $accountId,
+				'staff_note' => $staffNote,
+			]);
 	}
 
 	/** @return list<banAppeal> */

@@ -71,9 +71,22 @@
 		} catch (e) {
 			return false;
 		}
+		// the list is shared across subdomains, so only well-formed "board_no" keys count
+		if (!own || typeof own !== 'object') return false;
 		return Object.keys(own).some(function (key) {
-			return threadEl.querySelector('#p' + key.replace(/[^A-Za-z0-9_]/g, ''));
+			return isOwnPostKey(key) && isPostInThread(threadEl, 'p' + key);
 		});
+	}
+
+	/** True for an own-post key in posting.js's "board_no" form with sane lengths. */
+	function isOwnPostKey(key) {
+		return /^\d{1,10}_\d{1,12}$/.test(key);
+	}
+
+	/** Whether the element with this id is inside the thread (looked up by id, never a selector). */
+	function isPostInThread(threadEl, id) {
+		var el = document.getElementById(id);
+		return !!el && threadEl.contains(el);
 	}
 
 	function threadUidOf(postEl) {

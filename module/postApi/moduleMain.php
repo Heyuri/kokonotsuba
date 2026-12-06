@@ -42,6 +42,9 @@ class moduleMain extends abstractModuleMain {
 	/** One renderer factory per template engine the posts may be drawn with. */
 	private array $rendererFactories = [];
 
+	/** @var array|null Quote links for the posts this request renders, fetched in one query. */
+	private ?array $preloadedQuoteLinks = null;
+
 	/**
 	 * Whether the current request comes from a logged-in staff member.
 	 *
@@ -242,6 +245,9 @@ class moduleMain extends abstractModuleMain {
 			renderCachedJsonPage('Thread not found', 60, 404);
 		}
 
+		// one quote-link query for every post rather than one per post
+		$this->preloadQuoteLinks($posts);
+
 		$postsData = [];
 		foreach ($posts as $post) {
 			$html = $this->renderPostHtml($post);
@@ -272,6 +278,9 @@ class moduleMain extends abstractModuleMain {
 		}
 
 		$posts = $this->moduleContext->threadRepository->getRepliesFromThreadAfterUid($threadUid, $afterUid);
+
+		// one quote-link query for every post rather than one per post
+		$this->preloadQuoteLinks($posts);
 
 		$postsData = [];
 		foreach ($posts as $post) {
@@ -430,6 +439,11 @@ class moduleMain extends abstractModuleMain {
 		$attachments = [];
 
 		foreach ($post->getAttachments() as $id => $att) {
+			// a deleted file's name and md5 stay hidden
+			if (!empty($att['isDeleted'])) {
+				continue;
+			}
+
 			$attachments[] = [
 				'file_id' => $id,
 				'file_name' => $att['fileName'] ?? '',
@@ -519,13 +533,26 @@ class moduleMain extends abstractModuleMain {
 		return $this->moduleEnginesByBoard[$cacheKey];
 	}
 
+	/**
+	 * Fetch the quote links of every post about to be rendered in one query.
+	 *
+	 * @param Post[] $posts Posts to render.
+	 * @return void
+	 */
+	private function preloadQuoteLinks(array $posts): void {
+		// uids of the posts
+		$postUids = array_map(static fn(Post $post) => $post->getUid(), $posts);
+
+		$this->preloadedQuoteLinks = $this->moduleContext->quoteLinkService->getQuoteLinksByPostUids($postUids);
+	}
+
 	/** Run a post through the render pipeline with the given template engine. */
 	private function renderPostWithTemplate(Post $post, templateEngine $templateEngine): string {
 		$rendererFactory = $this->getRendererFactory($templateEngine);
 
 		// Posts are quoted from every board, so each renders against its own
 		$rendererFactory->setQuoteLinks(
-			$this->moduleContext->quoteLinkService->getQuoteLinksByPostUids([$post->getUid()])
+			$this->preloadedQuoteLinks ?? $this->moduleContext->quoteLinkService->getQuoteLinksByPostUids([$post->getUid()])
 		);
 
 		return $rendererFactory->renderPost($post, $this->isStaff(), false);

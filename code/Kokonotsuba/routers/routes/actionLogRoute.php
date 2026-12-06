@@ -17,7 +17,7 @@ use Kokonotsuba\userRole;
 use function Kokonotsuba\libraries\html\drawActionLogFilterForm;
 use function Kokonotsuba\libraries\html\drawPager;
 use function Kokonotsuba\libraries\createAssocArrayFromBoardArray;
-use function Kokonotsuba\libraries\getFiltersFromRequest;
+use Kokonotsuba\database\filter\actionLogFilters;
 use function Puchiko\strings\buildSmartQuery;
 
 use const Kokonotsuba\GLOBAL_BOARD_UID;
@@ -60,7 +60,10 @@ class actionLogRoute implements route {
 
 		$defaultActionLogFilters = $this->initializeActionLogFilters($typeRegistry);
 
-		$filtersFromRequest = getFiltersFromRequest($actionLogUrl, $isSubmission, $defaultActionLogFilters, $this->request, ['action_type']);
+		// read and clean the form, redirecting to the clean URL after a submission
+		$filterRules = actionLogFilters::rules();
+		$filtersFromRequest = $filterRules->fromRequest($this->request, $defaultActionLogFilters);
+		$filterRules->redirectIfSubmitted($actionLogUrl, $isSubmission, $defaultActionLogFilters, $filtersFromRequest);
 
 		$cleanUrl = buildSmartQuery($actionLogUrl, $defaultActionLogFilters, $filtersFromRequest, true);
 

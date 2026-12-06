@@ -5,6 +5,8 @@ namespace Kokonotsuba\Modules\hostNotes;
 use Kokonotsuba\ban\ipPatternMatcher;
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
+use Kokonotsuba\database\query\conditionGroup;
+use Kokonotsuba\database\query\queryBuilder;
 use Kokonotsuba\ip\ipAnonymizer;
 
 /**
@@ -34,11 +36,57 @@ class hostNoteRepository extends baseRepository {
 		self::validateTableName($this->accountTable);
 	}
 
-	/** SELECT list shared by every read, carrying the author's name. */
-	private function selectClause(): string {
-		return "SELECT n.*, a.username AS note_added_by_username
-			FROM {$this->table} n
-			LEFT JOIN {$this->accountTable} a ON a.id = n.added_by";
+	/**
+	 * Note rows ("n") carrying the author's name, shared by every read.
+	 *
+	 * @return queryBuilder
+	 */
+	private function notesWithAuthor(): queryBuilder {
+		// note columns plus the author's username
+		return $this->from($this->table, 'n')
+			->select('n.*')
+			->selectAs('a.username', 'note_added_by_username')
+			->leftJoin($this->accountTable, 'a', 'a.id', '=', 'n.added_by');
+	}
+
+	/**
+	 * Run a note read oldest first.
+	 *
+	 * @param queryBuilder $query Filtered notesWithAuthor() builder.
+	 * @return array[] Note rows.
+	 */
+	private function oldestFirst(queryBuilder $query): array {
+		// submission time, then id
+		return $query->orderBy('n.note_submitted', 'ASC')->orderBy('n.id', 'ASC')->get();
+	}
+
+	/**
+	 * Every stored form (raw and anonymized) of a list of patterns, without duplicates.
+	 *
+	 * @param array $ipPatterns Patterns or addresses.
+	 * @return string[] Stored forms.
+	 */
+	private function storedFormsOf(array $ipPatterns): array {
+		$anonymizer = ipAnonymizer::fromSettings();
+		$forms = [];
+
+		// collect each pattern's forms keyed by value
+		foreach ($ipPatterns as $pattern) {
+			$forms += array_fill_keys($anonymizer->storedForms((string) $pattern), true);
+		}
+
+		return array_map('strval', array_keys($forms));
+	}
+
+	/**
+	 * Condition: a wildcard note with a pattern.
+	 *
+	 * @param conditionGroup $group Group to fill.
+	 * @return void
+	 */
+	private function isWildcardNote(conditionGroup $group): void {
+		// is_wildcard = 1 AND ip_pattern IS NOT NULL
+		$group->where('n.is_wildcard', 1)->whereNotNull('n.ip_pattern');
 	}
 
 	/**
@@ -83,12 +131,8 @@ class hostNoteRepository extends baseRepository {
 	 * @return array[] Note rows, oldest first.
 	 */
 	public function getNotesForVisitorToken(string $tokenHash): array {
-		return $this->queryAll(
-			$this->selectClause()
-				. ' WHERE n.visitor_token_hash = :token_hash'
-				. ' ORDER BY n.note_submitted ASC, n.id ASC',
-			[':token_hash' => $tokenHash]
-		);
+		// notes on this browser
+		return $this->oldestFirst($this->notesWithAuthor()->where('n.visitor_token_hash', $tokenHash));
 	}
 
 	/**
@@ -104,30 +148,15 @@ class hostNoteRepository extends baseRepository {
 	 * @return array[] Note rows, oldest first.
 	 */
 	public function getNotesForPatterns(array $ipPatterns): array {
-		$anonymizer = ipAnonymizer::fromSettings();
-		$forms = [];
-		foreach ($ipPatterns as $pattern) {
-			foreach ($anonymizer->storedForms((string) $pattern) as $form) {
-				$forms[$form] = $form;
-			}
-		}
+		$forms = $this->storedFormsOf($ipPatterns);
+
+		// nothing to look up
 		if ($forms === []) {
 			return [];
 		}
 
-		$placeholders = [];
-		$params = [];
-		foreach (array_values($forms) as $index => $form) {
-			$placeholders[] = ":form_{$index}";
-			$params[":form_{$index}"] = $form;
-		}
-
-		return $this->queryAll(
-			$this->selectClause()
-				. ' WHERE n.ip_pattern IN (' . implode(', ', $placeholders) . ')'
-				. ' ORDER BY n.note_submitted ASC, n.id ASC',
-			$params
-		);
+		// exact pattern matches
+		return $this->oldestFirst($this->notesWithAuthor()->whereIn('n.ip_pattern', $forms));
 	}
 
 	/**
@@ -138,47 +167,19 @@ class hostNoteRepository extends baseRepository {
 	 * @return array[] Note rows, oldest first.
 	 */
 	public function getNotesForPatternsWithWildcards(array $ipPatterns): array {
-		$anonymizer = ipAnonymizer::fromSettings();
-		$forms = [];
-		foreach ($ipPatterns as $pattern) {
-			foreach ($anonymizer->storedForms((string) $pattern) as $form) {
-				$forms[$form] = $form;
-			}
-		}
+		// every wildcard, or an exact match (an empty IN matches nothing)
+		$query = $this->notesWithAuthor()
+			->whereGroup($this->isWildcardNote(...))
+			->orWhereIn('n.ip_pattern', $this->storedFormsOf($ipPatterns));
 
-		$placeholders = [];
-		$params = [];
-		foreach (array_values($forms) as $index => $form) {
-			$placeholders[] = ":form_{$index}";
-			$params[":form_{$index}"] = $form;
-		}
-
-		$exact = $placeholders === [] ? '' : ' OR n.ip_pattern IN (' . implode(', ', $placeholders) . ')';
-
-		return $this->queryAll(
-			$this->selectClause()
-				. ' WHERE (n.is_wildcard = 1 AND n.ip_pattern IS NOT NULL)' . $exact
-				. ' ORDER BY n.note_submitted ASC, n.id ASC',
-			$params
-		);
+		return $this->oldestFirst($query);
 	}
 
 	public function getNotesForPattern(string $ipPattern): array {
+		// both stored forms of the pattern
 		$forms = ipAnonymizer::fromSettings()->storedForms($ipPattern);
-		$placeholders = [];
-		$params = [];
 
-		foreach (array_values($forms) as $index => $form) {
-			$placeholders[] = ":form_{$index}";
-			$params[":form_{$index}"] = $form;
-		}
-
-		return $this->queryAll(
-			$this->selectClause()
-				. ' WHERE n.ip_pattern IN (' . implode(', ', $placeholders) . ')'
-				. ' ORDER BY n.note_submitted ASC, n.id ASC',
-			$params
-		);
+		return $this->oldestFirst($this->notesWithAuthor()->whereIn('n.ip_pattern', $forms));
 	}
 
 	/**
@@ -187,9 +188,8 @@ class hostNoteRepository extends baseRepository {
 	 * @return array[] Note rows, oldest first.
 	 */
 	public function getWildcardNotes(): array {
-		return $this->queryAll(
-			$this->selectClause() . ' WHERE n.is_wildcard = 1 AND n.ip_pattern IS NOT NULL ORDER BY n.note_submitted ASC, n.id ASC'
-		);
+		// wildcard rows only
+		return $this->oldestFirst($this->notesWithAuthor()->whereGroup($this->isWildcardNote(...)));
 	}
 
 	/**
@@ -199,7 +199,8 @@ class hostNoteRepository extends baseRepository {
 	 * @return array|false Associative row array, or false if not found.
 	 */
 	public function getNoteById(int $noteId): false|array {
-		return $this->queryOne($this->selectClause() . ' WHERE n.id = :note_id', [':note_id' => $noteId]);
+		// one note by id
+		return $this->notesWithAuthor()->where('n.id', $noteId)->first();
 	}
 
 	/**
@@ -210,8 +211,8 @@ class hostNoteRepository extends baseRepository {
 	 * @return bool True if the note is owned by the account.
 	 */
 	public function noteOwnedByAccount(int $accountId, int $noteId): bool {
-		$query = "SELECT 1 FROM {$this->table} WHERE id = :note_id AND added_by = :account_id";
-		return $this->queryValue($query, [':note_id' => $noteId, ':account_id' => $accountId]) === 1;
+		// the note exists and this account wrote it
+		return $this->from()->where('id', $noteId)->where('added_by', $accountId)->exists();
 	}
 
 	/**

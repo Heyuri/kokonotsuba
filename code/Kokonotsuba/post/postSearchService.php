@@ -7,6 +7,12 @@ use DateTimeZone;
 
 /** Service for full-text post searching: field sanitization, boolean query building, and result pagination. */
 class postSearchService {
+	/** Full-text terms kept per field: each prefix term widens the index scan. */
+	private const MAX_TERMS = 8;
+
+	/** Deepest result page served: every page before it is read and thrown away. */
+	public const MAX_PAGE = 100;
+
 	public function __construct(
 		private readonly postSearchRepository $postSearchRepository
 	) {}
@@ -107,7 +113,18 @@ class postSearchService {
 			}
 		}
 
-		return implode(' ', $tokens);
+		// the first few terms only
+		return implode(' ', array_slice($tokens, 0, self::MAX_TERMS));
+	}
+
+	/**
+	 * Clamp a requested page to 1..MAX_PAGE.
+	 *
+	 * @param int $page Requested 1-based page.
+	 * @return int
+	 */
+	private function clampPage(int $page): int {
+		return min(max(1, $page), self::MAX_PAGE);
 	}
 
 	/**
@@ -165,8 +182,8 @@ class postSearchService {
 		// through $fields) so a caller cannot smuggle a raw value into the comparison.
 		$fields += $this->buildDateRangeFields($dateAfter, $dateBefore);
 
-		// calculate pagination parameters
-		$offset = ($page - 1) * $postsPerPage;
+		// calculate pagination parameters, never past MAX_PAGE
+		$offset = ($this->clampPage($page) - 1) * $postsPerPage;
 
 		return $this->searchByFullText($fields, $boardUids, $openingPostOnly, $postsPerPage, $offset);
 	}
@@ -216,7 +233,7 @@ class postSearchService {
 		unset($fields['general']);
 		$fields = $this->compileFields($stopWords, $fields, false, 'and');
 
-		$offset = (max(1, $page) - 1) * $perPage;
+		$offset = ($this->clampPage($page) - 1) * $perPage;
 		return [
 			'thread_uids' => $this->postSearchRepository->fetchMatchingThreadUids($fields, $boardUids, $threadOrder, $perPage, $offset, $excludeThread),
 			'total' => $this->postSearchRepository->countMatchingThreads($fields, $boardUids, $excludeThread),
@@ -360,16 +377,48 @@ class postSearchService {
 		return $fields;
 	}
 
+	/**
+	 * One page of full-text hits plus the total, counting only when the page cannot tell.
+	 *
+	 * @param array $fields Compiled search fields.
+	 * @param array $boardUids Board UIDs to search.
+	 * @param bool $openingPostsOnly Only opening posts.
+	 * @param int $limit Page size.
+	 * @param int $offset Page offset.
+	 * @return array|null Formatted results, or null when nothing matched
+	 */
 	private function searchByFullText(array $fields, array $boardUids, bool $openingPostsOnly, int $limit, int $offset): ?array {
 		$posts = $this->postSearchRepository->fetchPostsByFullText($fields, $boardUids, $openingPostsOnly, $limit, $offset);
-		$count = $this->postSearchRepository->countPostsByFullText($fields, $boardUids, $openingPostsOnly);
 
-		// no posts found - return null
-		if(!$posts || $count === 0) {
+		// no posts found: skip the second FULLTEXT pass entirely
+		if(!$posts) {
 			return null;
 		}
 
+		$count = $this->totalForPage($posts, $fields, $boardUids, $openingPostsOnly, $limit, $offset);
+
 		return $this->formatResults($posts, $count);
+	}
+
+	/**
+	 * Total hits for a fetched page: a first page that was not filled is the whole result set.
+	 *
+	 * @param array $posts The fetched page.
+	 * @param array $fields Compiled search fields.
+	 * @param array $boardUids Board UIDs to search.
+	 * @param bool $openingPostsOnly Only opening posts.
+	 * @param int $limit Page size.
+	 * @param int $offset Page offset.
+	 * @return int Total matching posts
+	 */
+	private function totalForPage(array $posts, array $fields, array $boardUids, bool $openingPostsOnly, int $limit, int $offset): int {
+		// everything fit on the first page, so the page is the total
+		if ($offset === 0 && count($posts) < $limit) {
+			return count($posts);
+		}
+
+		// otherwise count separately
+		return $this->postSearchRepository->countPostsByFullText($fields, $boardUids, $openingPostsOnly);
 	}
 
 	private function formatResults(array $posts, int $totalPostCount): array {
@@ -383,4 +432,4 @@ class postSearchService {
 		}
 		return ['results_data' => $results, 'total_posts' => $totalPostCount];
 	}
-}
+}

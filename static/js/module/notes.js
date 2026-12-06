@@ -1,4 +1,22 @@
 (function() {
+	/**
+	 * Replace an element's content with text, one line per newline, joined by <br> elements.
+	 * @param {Element} el
+	 * @param {string} text
+	 * @returns {void}
+	 */
+	function setMultilineText(el, text) {
+		// Clear the old content
+		el.textContent = '';
+
+		// Append each line as a text node, a <br> between lines
+		const lines = String(text).split('\n');
+		lines.forEach(function(line, i) {
+			if (i > 0) el.appendChild(document.createElement('br'));
+			el.appendChild(document.createTextNode(line));
+		});
+	}
+
 	window.postWidget.registerActionHandler('leaveNote', function(ctx) {
 		const postEl = ctx?.post || ctx?.arrow?.closest('.post');
 		if (!postEl) return;
@@ -32,7 +50,7 @@
 						// Insert as the first child of noteOnPost
 						noteOnPost.insertBefore(noteTextSpan, noteOnPost.firstChild);
 					}
-					noteTextSpan.innerHTML = data.note.replace(/\n/g, '<br>');
+					setMultilineText(noteTextSpan, data.note);
 
 					const addedBy = clone.querySelector('.noteAddedBy');
 					if (addedBy) {
@@ -122,7 +140,7 @@
 					const noteTextSpan = noteOnPost.querySelector('.noteText');
 					if (noteTextSpan) {
 						noteTextSpan.textContent = data.note;
-						noteTextSpan.innerHTML = data.note.replace(/\n/g, '<br>');
+						setMultilineText(noteTextSpan, data.note);
 					}
 				}
 				showMessage("Note edited for post No. " + (postNumber || '?'), true);

@@ -8,21 +8,23 @@ use Kokonotsuba\board\board;
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
 use Kokonotsuba\database\OrderFieldWhitelistTrait;
+use Kokonotsuba\database\filter\threadFilters;
+use Kokonotsuba\database\query\basePostQuery;
+use Kokonotsuba\database\query\postQueryTables;
+use Kokonotsuba\database\query\postVisibility;
+use Kokonotsuba\database\query\queryBuilder;
+use Kokonotsuba\database\query\sql;
+use Kokonotsuba\database\query\sqlExpr;
 use Kokonotsuba\post\Post;
 use Kokonotsuba\thread\Thread;
-use function Kokonotsuba\libraries\openDeletionExistsCondition;
-use function Kokonotsuba\libraries\openDeletionJoin;
-use function Kokonotsuba\libraries\openFileDeletionExistsCondition;
-use function Kokonotsuba\libraries\excludeDeletedPostsCondition;
-use function Kokonotsuba\libraries\excludeDeletedThreadsCondition;
-use function Kokonotsuba\libraries\bindThreadFilterParameters;
-use function Kokonotsuba\libraries\getBasePostQuery;
 use function Kokonotsuba\libraries\mergeMultiplePostRows;
-use function Kokonotsuba\libraries\pdoPlaceholdersForIn;
 
 /** Repository for thread records and multi-post queries used to serve board and thread pages. */
 class threadRepository extends baseRepository {
 	use OrderFieldWhitelistTrait;
+
+	/** Fields a board's thread list may be sorted by; threadService validates against this too. */
+	public const ORDER_FIELDS = ['last_bump_time', 'last_reply_time', 'thread_created_time', 'post_op_number', 'number_of_posts'];
 
 	private array $allowedOrderFields;
 
@@ -42,80 +44,94 @@ class threadRepository extends baseRepository {
 	) {
 		parent::__construct($databaseConnection, $threadTable);
 		self::validateTableNames($postTable, $threadThemeTable, $deletedPostsTable, $fileTable, $accountTable, $soudaneTable, $noteTable);
-		$this->allowedOrderFields = ['last_bump_time', 'last_reply_time', 'thread_created_time', 'post_op_number', 'number_of_posts'];
+		$this->allowedOrderFields = self::ORDER_FIELDS;
 	}
 
 	/**
-	 * Build the base SELECT query for retrieving full thread rows with post counts and join metadata.
+	 * Builder for full thread rows aliased t: thread columns, the OP's deletion state, the theme
+	 * and the post count.
 	 *
-	 * @param bool $includeDeletedCount Whether to include deleted posts in the reply count subquery.
-	 * @return string Partial SQL SELECT string.
+	 * @param bool $includeDeletedCount Whether deleted posts count toward number_of_posts.
+	 * @return queryBuilder
 	 */
-	private function getBaseThreadQuery(bool $includeDeletedCount = true): string {
+	private function threadRowQuery(bool $includeDeletedCount = true): queryBuilder {
+		// thread table with the OP's open deletion row
+		$query = $this->from($this->table, 't');
+		postVisibility::leftJoinOpenDeletion($query, $this->deletedPostsTable, 't.post_op_post_uid', 'dp');
+
 		// attachment-level deletions are independent of whether the OP itself is deleted, so they
-		// are tested separately rather than read off the deletion row joined below
-		$opAttachmentDeleted = openFileDeletionExistsCondition($this->deletedPostsTable, 't.post_op_post_uid');
+		// are tested separately rather than read off the deletion row joined above
+		$attachmentDeleted = postVisibility::openFileDeletionExists($query, $this->deletedPostsTable, 't.post_op_post_uid');
 
-		// conditional filter
-		$countFilter = $includeDeletedCount
-			? ""                    // include all posts
-			: ' AND NOT ' . openDeletionExistsCondition($this->deletedPostsTable, 'p.post_uid');
+		// thread and deletion columns
+		$query->select('t.*')
+			->selectAs('dp.open_flag', 'thread_deleted')
+			->selectAs($attachmentDeleted, 'thread_attachment_deleted')
+			->select('dp.by_proxy');
 
-		$query = "
-			SELECT
-				t.*,
+		// theme columns and joins
+		$this->selectThreadTheme($query);
 
-				dp.open_flag AS thread_deleted,
-				{$opAttachmentDeleted} AS thread_attachment_deleted,
-				dp.by_proxy,
-
-				theme.background_hex_color,
-				theme.reply_background_hex_color,
-				theme.text_hex_color,
-				theme.background_image_url,
-				theme.raw_styling,
-				theme.audio,
-				theme.date_added AS theme_date_added,
-				a.username AS theme_added_by,
-
-				(
-					SELECT COUNT(*)
-					FROM {$this->postTable} p
-					WHERE p.thread_uid = t.thread_uid
-					{$countFilter}
-				) AS number_of_posts
-
-			FROM {$this->table} t
-			{$this->getBaseThreadJoinClause()}
-
-			LEFT JOIN $this->threadThemeTable theme ON theme.thread_uid = t.thread_uid
-			LEFT JOIN $this->accountTable a ON theme.added_by = a.id
-		";
+		// post count of the thread
+		$query->selectAs($this->threadPostCount($query, $includeDeletedCount), 'number_of_posts');
 
 		return $query;
 	}
 
 	/**
-	 * Build the base COUNT query for threads. Deletion state is applied by the caller's WHERE
-	 * clause, so no join is needed.
+	 * Select the thread theme columns and the username of whoever added it, joining both.
 	 *
-	 * @return string Partial SQL SELECT COUNT string.
+	 * @param queryBuilder $query Thread query aliased t.
+	 * @return void
 	 */
-	private function getBaseCountThreadQuery(): string {
-		return "SELECT COUNT(*) FROM {$this->table} t";
+	private function selectThreadTheme(queryBuilder $query): void {
+		// theme columns
+		$query->select(
+			'theme.background_hex_color',
+			'theme.reply_background_hex_color',
+			'theme.text_hex_color',
+			'theme.background_image_url',
+			'theme.raw_styling',
+			'theme.audio'
+		);
+
+		// when and by whom it was added
+		$query->selectAs('theme.date_added', 'theme_date_added')
+			->selectAs('a.username', 'theme_added_by');
+
+		// theme row and its account
+		$query->leftJoin($this->threadThemeTable, 'theme', 'theme.thread_uid', '=', 't.thread_uid')
+			->leftJoin($this->accountTable, 'a', 'theme.added_by', '=', 'a.id');
 	}
 
 	/**
-	 * Build the LEFT JOIN clause that attaches the open deletion row for each thread's OP post.
+	 * Scalar subquery counting the posts of thread t.
 	 *
-	 * @return string SQL LEFT JOIN fragment.
+	 * @param queryBuilder $query Enclosing thread query, used to start the subquery.
+	 * @param bool $includeDeletedCount Whether deleted posts are counted.
+	 * @return queryBuilder
 	 */
-	private function getBaseThreadJoinClause(): string {
-		// join clause for thread data
-		$joinClause = "\n\t\t\t" . openDeletionJoin($this->deletedPostsTable, 't.post_op_post_uid', 'dp');
+	private function threadPostCount(queryBuilder $query, bool $includeDeletedCount): queryBuilder {
+		// every post of the thread
+		$count = $query->sub($this->postTable, 'p')
+			->select(sql::count())
+			->whereColumn('p.thread_uid', '=', 't.thread_uid');
 
-		// return join clause
-		return $joinClause;
+		// optionally only the visible ones
+		if (!$includeDeletedCount) {
+			postVisibility::whereVisible($count, $query, $this->deletedPostsTable, 'p.post_uid');
+		}
+
+		return $count;
+	}
+
+	/**
+	 * Builder counting threads aliased t. Deletion state is applied by the caller.
+	 *
+	 * @return queryBuilder
+	 */
+	private function threadCountQuery(): queryBuilder {
+		return $this->from($this->table, 't')->select(sql::count());
 	}
 
 	/**
@@ -126,21 +142,16 @@ class threadRepository extends baseRepository {
 	 * @return Thread|false Thread object, or false if not found.
 	 */
 	public function getThreadByUid(string $thread_uid, bool $includeDeleted = false): Thread|false {
-		// get base thread query
-		$query = $this->getBaseThreadQuery($includeDeleted);
-
-		// append WHERE query
-		// select thread by `thread_uid`
-		$query .= " WHERE t.thread_uid = :thread_uid";
+		// the thread by uid
+		$query = $this->threadRowQuery($includeDeleted)->where('t.thread_uid', (string)$thread_uid);
 
 		// exclude deleted threads if needed
-		if(!$includeDeleted) {
-			$query .= excludeDeletedPostsCondition();
+		if (!$includeDeleted) {
+			postVisibility::whereNotDeletedJoined($query, 'dp');
 		}
 
-		$params = [':thread_uid' => (string) $thread_uid];
-		
-		$threadData = $this->queryAllAsClass($query, $params, 'Kokonotsuba\\thread\\Thread')[0] ?? null;
+		// first matching row
+		$threadData = $query->getAs(Thread::class)[0] ?? null;
 
 		return $threadData ?: false;
 	}
@@ -156,10 +167,12 @@ class threadRepository extends baseRepository {
 			return array(); // early return if no thread UIDs
 		}
 	
-		$placeholders = $this->buildInClause($threadUidArray);
-		$query = "SELECT post_op_number, boardUID FROM {$this->table} WHERE thread_uid IN {$placeholders} ORDER BY last_bump_time DESC";
-
-		return $this->queryAll($query, array_values($threadUidArray));
+		// newest bump first
+		return $this->from()
+			->select('post_op_number', 'boardUID')
+			->whereIn('thread_uid', $threadUidArray)
+			->orderBy('last_bump_time', 'DESC')
+			->get();
 	}
 
 	/**
@@ -185,22 +198,39 @@ class threadRepository extends baseRepository {
 		// Validate direction
 		$direction = self::sortDirection($direction);
 
+		// the board's threads
+		$query = $this->from($this->table, 't')
+			->select('t.thread_uid')
+			->where('t.boardUID', $boardUID);
+
 		// exclude threads whose OP post is deleted
-		$visibleCond = excludeDeletedThreadsCondition($this->deletedPostsTable);
+		postVisibility::whereThreadVisible($query, $this->deletedPostsTable);
 
-		$query = "SELECT t.thread_uid
-				FROM {$this->table} t
-				WHERE t.boardUID = :board_uid
-					{$visibleCond}
-				ORDER BY {$orderBy} {$direction}";
-
-		$params = [':board_uid' => $boardUID];
-
+		// order, then page when asked
+		$query->orderBy($this->threadUidOrderExpr($query, $orderBy), $direction);
 		if ($amount > 0) {
-			$this->paginate($query, $params, $amount, $start);
+			$query->limit($amount, $start);
 		}
 
-		return $this->queryFlatColumn($query, $params);
+		return $query->pluck();
+	}
+
+	/**
+	 * The ORDER BY expression for an allowlisted field of the bare thread table.
+	 * number_of_posts is not a column there, so it sorts by the visible post count.
+	 *
+	 * @param queryBuilder $query The thread query aliased t.
+	 * @param string $orderBy Allowlisted order field.
+	 * @return sqlExpr|string
+	 */
+	private function threadUidOrderExpr(queryBuilder $query, string $orderBy): sqlExpr|string {
+		// computed column: count the thread's visible posts
+		if ($orderBy === 'number_of_posts') {
+			return $this->threadPostCount($query, false);
+		}
+
+		// a real column of the thread table
+		return "t.{$orderBy}";
 	}
 	
 	/**
@@ -236,30 +266,36 @@ class threadRepository extends baseRepository {
 	public function addThreadsBatch(array $threads): array {
 		if (empty($threads)) return [];
 
-		$query = "INSERT INTO {$this->table}
-			(boardUID, post_op_post_uid, post_op_number, thread_uid)
-			VALUES ";
-
-		$values = [];
-		$params = [];
-
-		foreach (array_values($threads) as $i => $t) {
-			$values[] = "(:board_uid_$i, 0, :post_op_number_$i, :thread_uid_$i)";
-			$params[":board_uid_$i"] = $t['board_uid'];
-			$params[":post_op_number_$i"] = $t['post_op_number'];
-			$params[":thread_uid_$i"] = $t['thread_uid'];
-		}
-
-		$query .= implode(',', $values);
-
 		// Execute insert
-		$this->query($query, $params);
+		$this->from()->insertMany($this->buildThreadBatchRows($threads));
 
 		// Retrieve the INSERT IDs
 		$firstId = $this->lastInsertId();
 		$count = count($threads);
 
 		return range($firstId, $firstId + $count - 1);
+	}
+
+	/**
+	 * Thread rows for a batch insert, each with a placeholder OP post UID of 0.
+	 *
+	 * @param array $threads Items with 'board_uid', 'post_op_number' and 'thread_uid'.
+	 * @return array<int, array<string, mixed>> Rows keyed by column.
+	 */
+	private function buildThreadBatchRows(array $threads): array {
+		$rows = [];
+
+		// one row per thread, in input order
+		foreach ($threads as $thread) {
+			$rows[] = [
+				'boardUID' => $thread['board_uid'],
+				'post_op_post_uid' => 0,
+				'post_op_number' => $thread['post_op_number'],
+				'thread_uid' => $thread['thread_uid'],
+			];
+		}
+
+		return $rows;
 	}
 
 	/**
@@ -270,13 +306,12 @@ class threadRepository extends baseRepository {
 	 */
 	public function getLastThreadTimeFromBoard($board) {
 		$boardUID = $board->getBoardUID();
-		
-		$query = "SELECT MAX(thread_created_time) FROM {$this->table} WHERE boardUID = :boardUID";
-		$params = [
-			':boardUID' => $boardUID,
-		];
-		$lastThreadTime = $this->queryColumn($query, $params);
-		return $lastThreadTime;
+
+		// newest creation time on the board
+		return $this->from()
+			->select(sql::max('thread_created_time'))
+			->where('boardUID', $boardUID)
+			->value();
 	}
 
 	/**
@@ -287,23 +322,30 @@ class threadRepository extends baseRepository {
 	 * @return int Thread count.
 	 */
 	public function getFilteredThreadCount(array $filters = [], bool $includeDeleted = false): int {
-		// get base count query
-		$query = $this->getBaseCountThreadQuery();
+		// count every thread, then narrow it
+		$query = $this->threadCountQuery();
+		$this->applyThreadListFilters($query, $filters, $includeDeleted);
 
-		// append WHERE clause
-		// filter the whole db if not filtered
-		$query .= " WHERE 1";
+		return (int)$query->value();
+	}
 
+	/**
+	 * Narrow a thread query aliased t by the listing filters and, unless asked, to live threads.
+	 * Shared by the count and the page so the pager and the page agree.
+	 *
+	 * @param queryBuilder $query Thread query aliased t.
+	 * @param array $filters Filter criteria.
+	 * @param bool $includeDeleted Whether to keep threads whose OP is deleted.
+	 * @return void
+	 */
+	private function applyThreadListFilters(queryBuilder $query, array $filters, bool $includeDeleted): void {
 		// exclude the threads where the op post was deleted
-		if(!$includeDeleted) {
-			$query .= excludeDeletedThreadsCondition($this->deletedPostsTable);
+		if (!$includeDeleted) {
+			postVisibility::whereThreadVisible($query, $this->deletedPostsTable);
 		}
 
-		$params = [];
-		
-		bindThreadFilterParameters($params, $query, $filters); //apply filtration to query
-
-		return (int)$this->queryValue($query, $params);
+		// the filter form
+		threadFilters::rules()->apply($query, $filters, 't');
 	}
 
 	/**
@@ -318,31 +360,20 @@ class threadRepository extends baseRepository {
 	 */
 	public function fetchFilteredThreads(array $filters, string $order, int $amount, int $offset, bool $includeDeleted = false): array {
 		// Whitelist allowed ORDER BY fields
-		$allowedOrderFields = ['thread_uid', 'post_op_number', 'boardUID', 'last_post_time', 'thread_time', 'last_bump_time', 'last_reply_time', 'thread_created_time'];
+		$allowedOrderFields = ['thread_uid', 'post_op_number', 'boardUID', 'last_bump_time', 'last_reply_time', 'thread_created_time'];
 		if (!in_array($order, $allowedOrderFields, true)) {
 			$order = 'last_bump_time';
 		}
 
-		// get thread query
-		$query = $this->getBaseThreadQuery($includeDeleted);
-	
-		// apppend WHERE
-		$query .= " WHERE 1";
+		// full thread rows, narrowed like getFilteredThreadCount()
+		$query = $this->threadRowQuery($includeDeleted);
+		$this->applyThreadListFilters($query, $filters, $includeDeleted);
 
-		// exclude the threads where the op post was deleted
-		if(!$includeDeleted) {
-			$query .= excludeDeletedThreadsCondition($this->deletedPostsTable);
-		}
+		// one page, newest first on the chosen column
+		$rows = $query->orderBy("t.{$order}", 'DESC')
+			->limit($amount, $offset)
+			->get();
 
-		$params = [];
-
-		// the same filters as getFilteredThreadCount(), so the pager and the page agree
-		bindThreadFilterParameters($params, $query, $filters);
-
-		$query .= " ORDER BY t.{$order} DESC";
-		$this->paginate($query, $params, $amount, $offset);
-
-		$rows = $this->queryAll($query, $params);
 		return array_map(fn($row) => new Thread($row), $rows);
 	}
 
@@ -371,12 +402,14 @@ class threadRepository extends baseRepository {
 			return self::$resolvedThreadUids[$key];
 		}
 
-		$query = "SELECT thread_uid FROM {$this->table} WHERE post_op_number = :resno AND boardUID = :board_uid";
-		$params = [
-			':resno' => intval($resno),
-			':board_uid' => $board->getBoardUID(),
-		];
-		$thread_uid = $this->queryColumn($query, $params);
+		// look the OP number up on this board
+		$thread_uid = $this->from()
+			->select('thread_uid')
+			->where('post_op_number', intval($resno))
+			->where('boardUID', $board->getBoardUID())
+			->value();
+
+		// remember hits only
 		if ($thread_uid) {
 			self::$resolvedThreadUids[$key] = $thread_uid;
 		}
@@ -434,11 +467,11 @@ class threadRepository extends baseRepository {
 		}
 
 		$sourceThreadUIDs = array_map('strval', array_unique($sourceThreadUIDs));
-		$placeholders = pdoPlaceholdersForIn($sourceThreadUIDs);
 
-		$query = "UPDATE {$this->postTable} SET thread_uid = ?, is_op = 0 WHERE thread_uid IN $placeholders";
-
-		$this->query($query, array_merge([strval($destinationThreadUID)], $sourceThreadUIDs));
+		// move every post over and demote the old OPs
+		$this->from($this->postTable)
+			->whereIn('thread_uid', $sourceThreadUIDs)
+			->update(['thread_uid' => strval($destinationThreadUID), 'is_op' => 0]);
 	}
 
 	/**
@@ -449,17 +482,32 @@ class threadRepository extends baseRepository {
 	 * @return void
 	 */
 	public function reindexPostPositions(string $threadUID): void {
-		$query = "
-			UPDATE {$this->postTable} p
-			JOIN (
-				SELECT post_uid, ROW_NUMBER() OVER (ORDER BY is_op DESC, root ASC, post_uid ASC) - 1 AS new_position
-				FROM {$this->postTable}
-				WHERE thread_uid = :thread_uid
-			) ordered ON ordered.post_uid = p.post_uid
-			SET p.post_position = ordered.new_position
-		";
+		$threadUID = strval($threadUID);
 
-		$this->query($query, [':thread_uid' => strval($threadUID)]);
+		// the outer where repeats the join's scope so the update is never unscoped
+		$this->from($this->postTable, 'p')
+			->join($this->buildReindexedPositions($threadUID), 'ordered', 'ordered.post_uid', '=', 'p.post_uid')
+			->where('p.thread_uid', $threadUID)
+			->update(['p.post_position' => sql::col('ordered.new_position')]);
+	}
+
+	/**
+	 * Derived table of post_uid => new_position for one thread: OP first, then replies by time.
+	 *
+	 * @param string $threadUID Thread to number.
+	 * @return queryBuilder Select of post_uid, new_position.
+	 */
+	private function buildReindexedPositions(string $threadUID): queryBuilder {
+		// zero-based ordinal: OP, then oldest reply first
+		$rowNumber = sql::over(sql::fn('ROW_NUMBER'))
+			->orderBy('is_op', 'DESC')
+			->orderBy('root', 'ASC')
+			->orderBy('post_uid', 'ASC');
+
+		return $this->from($this->postTable)
+			->select('post_uid')
+			->selectAs(sql::op($rowNumber, '-', sql::value(1)), 'new_position')
+			->where('thread_uid', $threadUID);
 	}
 
 
@@ -488,13 +536,15 @@ class threadRepository extends baseRepository {
 
 		// Ensure values are unique and sanitized
 		$threadUIDs = array_map('strval', array_unique($threadUIDs));
-		$placeholders = pdoPlaceholdersForIn($threadUIDs);
 
 		// The opening post of each thread. Ranked on is_op rather than MIN(post_uid): a merged
 		// thread holds posts older than its own OP, and the flag is what actually marks it.
 		// is_op is an explicit flag, so the (thread_uid, is_op, post_uid) index answers this directly
-		$query = "SELECT p.* FROM {$this->postTable} p WHERE p.is_op = 1 AND p.thread_uid IN $placeholders";
-		$results = $this->queryAll($query, $threadUIDs);
+		$results = $this->from($this->postTable, 'p')
+			->select('p.*')
+			->where('p.is_op', 1)
+			->whereIn('p.thread_uid', $threadUIDs)
+			->get();
 
 		// merge rows (in cases of multiple attachments)
 		$results = mergeMultiplePostRows($results);
@@ -530,27 +580,24 @@ class threadRepository extends baseRepository {
 			We fetch the latest post time using MAX(root).
 			This gets the newest post's timestamp without needing ORDER BY or LIMIT.
 		*/
-		$query = "
-			UPDATE {$this->table}
-			SET
-				last_bump_time = (
-					SELECT MAX(p.root)
-					FROM {$this->postTable} p
-					WHERE p.thread_uid = :thread_uid
-				),
-				last_reply_time = (
-					SELECT MAX(p.root)
-					FROM {$this->postTable} p
-					WHERE p.thread_uid = :thread_uid
-				)
-			WHERE thread_uid = :thread_uid
-		";
+		$this->from()
+			->where('thread_uid', $threadID)
+			->update([
+				'last_bump_time' => $this->buildLatestPostTime($threadID),
+				'last_reply_time' => $this->buildLatestPostTime($threadID),
+			]);
+	}
 
-		$params = [
-			':thread_uid' => $threadID
-		];
-
-		$this->query($query, $params);
+	/**
+	 * Scalar subquery: the newest post time (MAX(root)) in a thread.
+	 *
+	 * @param string $threadUID Thread UID.
+	 * @return queryBuilder Single-value select.
+	 */
+	private function buildLatestPostTime(string $threadUID): queryBuilder {
+		return $this->from($this->postTable, 'p')
+			->select(sql::max('p.root'))
+			->where('p.thread_uid', $threadUID);
 	}
 
 	/**
@@ -585,40 +632,100 @@ class threadRepository extends baseRepository {
 		}
 
 		// build the base thread query (includes number_of_posts)
-		$base = $this->getBaseThreadQuery($includeDeleted);
+		$base = $this->threadRowQuery($includeDeleted);
 
-		// start full query
-		$query = "
-			SELECT *
-			FROM (
-				{$base}
-			) t
-			WHERE t.boardUID = :board_uid
-		";
+		// the board's rows of the derived thread table
+		$query = $this->fromDerived($base, 't')
+			->select('*')
+			->where('t.boardUID', $boardUid);
 
 		// optionally exclude threads where the OP post itself is deleted. thread_deleted already
 		// means "open post-level deletion", which excludes attachment-level ones by construction,
 		// so a thread that merely lost a file is still visible without testing for it separately
 		if (!$includeDeleted) {
-			$query .= " AND COALESCE(t.thread_deleted, 0) = 0";
+			$query->where(sql::coalesce('t.thread_deleted', sql::literalInt(0)), 0);
 		}
 
 		// add ordering (sticky first)
-		$query .= " ORDER BY t.is_sticky DESC, t.{$orderBy} {$direction}";
-
-		// add param
-		$params = [':board_uid' => $boardUid];
+		$query->orderBy('t.is_sticky', 'DESC')->orderBy("t.{$orderBy}", $direction);
 
 		// add limits
 		if ($limit) {
-			$this->paginate($query, $params, $limit, $offset);
+			$query->limit($limit, $offset);
 		}
 
 		// return db query fetching the thread data
-		$rows = $this->queryAll($query, $params);
+		$rows = $query->get();
 		return $rows ? array_map(fn($row) => new Thread($row), $rows) : null;
 	}
 
+	/**
+	 * Table names of the full post query.
+	 *
+	 * @return postQueryTables
+	 */
+	private function postQueryTables(): postQueryTables {
+		return new postQueryTables(
+			$this->postTable, $this->deletedPostsTable, $this->fileTable, $this->table,
+			$this->soudaneTable, $this->noteTable, $this->accountTable,
+			$this->countryFlagTable, $this->displayIpTable, $this->reportTable
+		);
+	}
+
+	/**
+	 * Full post query (posts p, thread t), without objective positions.
+	 *
+	 * @param bool $includeDeleted Whether soft-deleted posts are included.
+	 * @return queryBuilder
+	 */
+	private function postRowQuery(bool $includeDeleted): queryBuilder {
+		return basePostQuery::postCentric($this->selectWithoutTable(), $this->postQueryTables(), $includeDeleted, false);
+	}
+
+	/**
+	 * Order a post query OP first, then by post_uid.
+	 *
+	 * @param queryBuilder $query Post query aliased p.
+	 * @return queryBuilder The query.
+	 */
+	private function orderOpFirst(queryBuilder $query): queryBuilder {
+		return $query->orderBy('p.is_op', 'DESC')->orderBy('p.post_uid', 'ASC');
+	}
+
+	/**
+	 * Run a full post query and merge its attachment rows into posts.
+	 *
+	 * @param queryBuilder $query Full post query.
+	 * @return Post[]
+	 */
+	private function fetchMergedPosts(queryBuilder $query): array {
+		// no rows merge to false
+		return mergeMultiplePostRows($query->get()) ?: [];
+	}
+
+	/**
+	 * Post uids of one thread joined to its thread row, with deleted posts and deleted threads
+	 * left out unless asked.
+	 *
+	 * @param string $threadUID Thread UID.
+	 * @param bool $includeDeleted Whether deleted posts and threads are kept.
+	 * @return queryBuilder
+	 */
+	private function threadPostUidQuery(string $threadUID, bool $includeDeleted): queryBuilder {
+		// the thread's posts
+		$query = $this->from($this->postTable, 'p')
+			->select('p.post_uid')
+			->join($this->table, 't', 't.thread_uid', '=', 'p.thread_uid')
+			->where('p.thread_uid', $threadUID);
+
+		// visible posts of a live thread
+		if (!$includeDeleted) {
+			postVisibility::whereVisible($query, $query, $this->deletedPostsTable, 'p.post_uid');
+			postVisibility::whereThreadVisible($query, $this->deletedPostsTable);
+		}
+
+		return $query;
+	}
 
 	/**
 	 * Fetch posts from a single thread, with the OP always included and replies paginated.
@@ -641,19 +748,11 @@ class threadRepository extends baseRepository {
 		}
 
 		// Step 2: single full query for those UIDs
-		$placeholders = pdoPlaceholdersForIn($postUIDs);
-		$query = getBasePostQuery(
-			$this->postTable, $this->deletedPostsTable, $this->fileTable, $this->table,
-			$this->soudaneTable, $this->noteTable, $this->accountTable,
-			$includeDeleted, false, $this->countryFlagTable, $this->displayIpTable,
-			includeObjectivePosition: false, reportTable: $this->reportTable
-		);
+		$query = $this->postRowQuery($includeDeleted)->whereIn('p.post_uid', $postUIDs);
+
 		// is_op first: a merge reparents an older thread's posts onto a newer one, so the OP is
 		// not the lowest post_uid in the thread and ordering on that alone buries it under them
-		$query .= " WHERE p.post_uid IN {$placeholders} ORDER BY p.is_op DESC, p.post_uid ASC";
-
-		$posts = $this->queryAll($query, $postUIDs) ?? [];
-		$posts = mergeMultiplePostRows($posts);
+		$posts = $this->fetchMergedPosts($this->orderOpFirst($query));
 
 		if ($posts) {
 			$this->attachObjectivePositions($posts, $includeDeleted);
@@ -714,51 +813,23 @@ class threadRepository extends baseRepository {
 			return [];
 		}
 
-		$placeholders = pdoPlaceholdersForIn($threadUIDs);
-
-		// Same latest-post-level-deletion filter pagination uses, so the ordinal matches
-		// the set of replies actually rendered.
-		$deletionFilter = '';
-		if (!$includeDeleted) {
-			$deletionFilter = ' AND NOT ' . openDeletionExistsCondition($this->deletedPostsTable, 'p.post_uid');
-		}
-
-		// OP first (is_op DESC) then replies by post_uid ASC — the exact order pagination
-		// slices on. Subtracting 1 places the OP at position 0.
-		$query = "
-			SELECT
-				p.post_uid,
-				ROW_NUMBER() OVER (
-					PARTITION BY p.thread_uid
-					ORDER BY p.is_op DESC, p.post_uid ASC
-				) - 1 AS objective_position
-			FROM {$this->postTable} p
-			WHERE p.thread_uid IN {$placeholders}
-			{$deletionFilter}
-		";
-
-		$params = $threadUIDs;
+		// one window over every post of the threads
+		$query = $this->objectivePositionQuery($threadUIDs, $includeDeleted);
 
 		// ROW_NUMBER has to see every post in the partition to number correctly, so the restriction
 		// is applied *outside* the window rather than in its WHERE - the ordinals are identical
 		// either way. Callers rendering a handful of preview posts would otherwise get back a row
 		// for every post in every thread on the page, only to index and discard almost all of them.
 		if (!empty($restrictToPostUIDs)) {
-			$restrictPlaceholders = pdoPlaceholdersForIn($restrictToPostUIDs);
-			$query = "
-				SELECT positioned.post_uid, positioned.objective_position
-				FROM (
-					$query
-				) positioned
-				WHERE positioned.post_uid IN {$restrictPlaceholders}
-			";
-			$params = array_merge($params, array_values($restrictToPostUIDs));
+			$query = $this->fromDerived($query, 'positioned')
+				->select('positioned.post_uid', 'positioned.objective_position')
+				->whereIn('positioned.post_uid', array_values($restrictToPostUIDs));
 		}
 
-		$rows = $this->queryAll($query, $params);
+		$rows = $query->get();
 
 		$map = [];
-		foreach ($rows ?? [] as $row) {
+		foreach ($rows as $row) {
 			$map[(int)$row['post_uid']] = (int)$row['objective_position'];
 		}
 
@@ -766,41 +837,58 @@ class threadRepository extends baseRepository {
 	}
 
 	/**
-	 * Fetch the post UIDs needed for getPostsFromThread: always the OP, plus paginated replies.
+	 * post_uid and objective_position of every post in the given threads.
+	 *
+	 * @param string[] $threadUIDs Thread UIDs.
+	 * @param bool $includeDeleted Whether deleted replies count toward the ordinal.
+	 * @return queryBuilder
 	 */
-	private function fetchPostUIDsForThread(string $threadUID, bool $includeDeleted, int $amount, int $offset): array {
-		$deletionFilter      = '';
-		$threadDeletionFilter = '';
+	private function objectivePositionQuery(array $threadUIDs, bool $includeDeleted): queryBuilder {
+		// OP first (is_op DESC) then replies by post_uid ASC: the exact order pagination
+		// slices on. Subtracting 1 places the OP at position 0.
+		$rowNumber = sql::over(sql::fn('ROW_NUMBER'))
+			->partitionBy('p.thread_uid')
+			->orderBy('p.is_op', 'DESC')
+			->orderBy('p.post_uid', 'ASC');
 
+		// posts of the threads with their ordinal
+		$query = $this->from($this->postTable, 'p')
+			->select('p.post_uid')
+			->selectAs(sql::op($rowNumber, '-', sql::literalInt(1)), 'objective_position')
+			->whereIn('p.thread_uid', $threadUIDs);
+
+		// Same latest-post-level-deletion filter pagination uses, so the ordinal matches
+		// the set of replies actually rendered.
 		if (!$includeDeleted) {
-			$deletionFilter = ' AND NOT ' . openDeletionExistsCondition($this->deletedPostsTable, 'p.post_uid');
-			$threadDeletionFilter = excludeDeletedThreadsCondition($this->deletedPostsTable);
+			postVisibility::whereVisible($query, $query, $this->deletedPostsTable, 'p.post_uid');
 		}
 
-		$baseFragment = "
-			FROM {$this->postTable} p
-			INNER JOIN {$this->table} t ON t.thread_uid = p.thread_uid
-			WHERE 1=1
-			{$deletionFilter}
-			{$threadDeletionFilter}";
+		return $query;
+	}
 
-		$query = "
-			(SELECT p.post_uid {$baseFragment} AND p.thread_uid = :thread_uid   AND p.is_op = 1)
-			UNION ALL
-			(SELECT p.post_uid {$baseFragment} AND p.thread_uid = :thread_uid_2 AND p.is_op = 0
-			 ORDER BY p.post_uid ASC
-			 LIMIT :_limit OFFSET :_offset)
-		";
+	/**
+	 * Fetch the post UIDs needed for getPostsFromThread: always the OP, plus paginated replies.
+	 *
+	 * @param string $threadUID Thread UID.
+	 * @param bool $includeDeleted Whether deleted posts and threads are kept.
+	 * @param int $amount Replies to return.
+	 * @param int $offset Replies to skip.
+	 * @return array Post uids.
+	 */
+	private function fetchPostUIDsForThread(string $threadUID, bool $includeDeleted, int $amount, int $offset): array {
+		// the OP
+		$op = $this->threadPostUidQuery($threadUID, $includeDeleted)->where('p.is_op', 1);
 
-		$params = [
-			':thread_uid'   => $threadUID,
-			':thread_uid_2' => $threadUID,
-			':_limit'       => $amount,
-			':_offset'      => $offset,
-		];
+		// one page of replies
+		$replies = $this->threadPostUidQuery($threadUID, $includeDeleted)
+			->where('p.is_op', 0)
+			->orderBy('p.post_uid', 'ASC')
+			->limit($amount, $offset);
 
-		$rows = $this->queryAll($query, $params);
-		return $rows ? array_column($rows, 'post_uid') : [];
+		// both, in one round trip
+		return $this->fromDerived(sql::unionAll($op, $replies), 'ids')
+			->select('ids.post_uid')
+			->pluck();
 	}
 
 	/**
@@ -828,17 +916,12 @@ class threadRepository extends baseRepository {
 			return [];
 		}
 
-		$placeholders = pdoPlaceholdersForIn($postUIDs);
-		$query = getBasePostQuery(
-			$this->postTable, $this->deletedPostsTable, $this->fileTable, $this->table,
-			$this->soudaneTable, $this->noteTable, $this->accountTable,
-			$includeDeleted, false, $this->countryFlagTable, $this->displayIpTable,
-			includeObjectivePosition: false, reportTable: $this->reportTable
-		);
-		$query .= " WHERE p.post_uid IN {$placeholders} ORDER BY p.post_uid ASC";
+		// full rows of those replies, oldest first
+		$query = $this->postRowQuery($includeDeleted)
+			->whereIn('p.post_uid', $postUIDs)
+			->orderBy('p.post_uid', 'ASC');
 
-		$posts = $this->queryAll($query, $postUIDs) ?? [];
-		$posts = mergeMultiplePostRows($posts);
+		$posts = $this->fetchMergedPosts($query);
 
 		if ($posts) {
 			$this->attachObjectivePositions($posts, $includeDeleted);
@@ -849,36 +932,21 @@ class threadRepository extends baseRepository {
 
 	/**
 	 * Fetch the UIDs of replies newer than a given post UID (for incremental updates).
+	 *
+	 * @param string $threadUID Thread UID.
+	 * @param int $afterPostUid Only replies with a greater post_uid.
+	 * @param bool $includeDeleted Whether deleted posts and threads are kept.
+	 * @param int $amount Most replies to return.
+	 * @return array Post uids.
 	 */
 	private function fetchReplyUIDsAfter(string $threadUID, int $afterPostUid, bool $includeDeleted, int $amount): array {
-		$deletionFilter       = '';
-		$threadDeletionFilter = '';
-
-		if (!$includeDeleted) {
-			$deletionFilter = ' AND NOT ' . openDeletionExistsCondition($this->deletedPostsTable, 'p.post_uid');
-			$threadDeletionFilter = excludeDeletedThreadsCondition($this->deletedPostsTable);
-		}
-
-		$query = "
-			SELECT p.post_uid
-			FROM {$this->postTable} p
-			INNER JOIN {$this->table} t ON t.thread_uid = p.thread_uid
-			WHERE p.thread_uid = :thread_uid
-			  AND p.is_op = 0
-			  AND p.post_uid > :after_uid
-			  {$deletionFilter}
-			  {$threadDeletionFilter}
-			ORDER BY p.post_uid ASC
-			LIMIT :_limit";
-
-		$params = [
-			':thread_uid' => $threadUID,
-			':after_uid'  => $afterPostUid,
-			':_limit'     => $amount,
-		];
-
-		$rows = $this->queryAll($query, $params);
-		return $rows ? array_column($rows, 'post_uid') : [];
+		// newer replies, oldest first, capped
+		return $this->threadPostUidQuery($threadUID, $includeDeleted)
+			->where('p.is_op', 0)
+			->where('p.post_uid', '>', $afterPostUid)
+			->orderBy('p.post_uid', 'ASC')
+			->limit($amount)
+			->pluck();
 	}
 
 	/**
@@ -889,29 +957,16 @@ class threadRepository extends baseRepository {
 	 * @return Post[]|null Array of Post objects, or null if none found.
 	 */
 	public function getAllPostsFromThread(string $threadUID, bool $includeDeleted = false): ?array {
-		// Generate the base query
-		$query = getBasePostQuery($this->postTable, $this->deletedPostsTable, $this->fileTable, $this->table, $this->soudaneTable, $this->noteTable, $this->accountTable,  $includeDeleted, false, $this->countryFlagTable, $this->displayIpTable, includeObjectivePosition: false, reportTable: $this->reportTable);
+		// the thread's posts
+		$query = $this->postRowQuery($includeDeleted)->where('p.thread_uid', $threadUID);
 
-		// Add thread condition
-		$query .= " WHERE p.thread_uid = :thread_uid";
-
-		// Exclude deleted posts if requested
-		if(!$includeDeleted) {
-			$query .= excludeDeletedThreadsCondition($this->deletedPostsTable);
+		// Exclude deleted threads if requested
+		if (!$includeDeleted) {
+			postVisibility::whereThreadVisible($query, $this->deletedPostsTable);
 		}
 
 		// Order OP first, then replies by post id - see getPostsFromThread on why is_op leads
-		$query .= " ORDER BY p.is_op DESC, p.post_uid ASC";
-
-		$params = [
-			':thread_uid' => $threadUID
-		];
-
-		// Fetch rows
-		$posts = $this->queryAll($query, $params) ?? [];
-
-		// Merge attachment rows
-		$posts = mergeMultiplePostRows($posts);
+		$posts = $this->fetchMergedPosts($this->orderOpFirst($query));
 
 		// Return null when empty
 		if(!$posts) {
@@ -932,18 +987,11 @@ class threadRepository extends baseRepository {
 	 * @return Post[]|null Array of Post objects, or null if none found.
 	 */
 	public function getVisiblePostsFromDeletedThread(string $threadUID): ?array {
-		// viewDeleted=false filters out deleted posts in the subquery
-		$query = getBasePostQuery($this->postTable, $this->deletedPostsTable, $this->fileTable, $this->table, $this->soudaneTable, $this->noteTable, $this->accountTable, false, false, $this->countryFlagTable, $this->displayIpTable, includeObjectivePosition: false, reportTable: $this->reportTable);
+		// viewDeleted=false filters out deleted posts in the subquery; intentionally no thread
+		// visibility test, so the query works even when the OP is deleted
+		$query = $this->postRowQuery(false)->where('p.thread_uid', $threadUID);
 
-		// Filter by thread — intentionally no excludeDeletedThreadsCondition
-		// so the query works even when the OP is deleted
-		$query .= " WHERE p.thread_uid = :thread_uid";
-		$query .= " ORDER BY p.is_op DESC, p.post_uid ASC";
-
-		$params = [':thread_uid' => $threadUID];
-
-		$posts = $this->queryAll($query, $params) ?? [];
-		$posts = mergeMultiplePostRows($posts);
+		$posts = $this->fetchMergedPosts($this->orderOpFirst($query));
 
 		if ($posts) {
 			// deleted-thread view still hides post-level-deleted replies (viewDeleted=false)
@@ -963,23 +1011,18 @@ class threadRepository extends baseRepository {
 	 * @return Post[]|null Array of Post objects, or null if none found.
 	 */
 	public function getRepliesAfterPostNumber(string $threadUID, int $afterPostNo, bool $includeDeleted = false): ?array {
-		$query = getBasePostQuery($this->postTable, $this->deletedPostsTable, $this->fileTable, $this->table, $this->soudaneTable, $this->noteTable, $this->accountTable, $includeDeleted, false, $this->countryFlagTable, $this->displayIpTable, includeObjectivePosition: false, reportTable: $this->reportTable);
+		// replies of the thread past the number
+		$query = $this->postRowQuery($includeDeleted)
+			->where('p.thread_uid', $threadUID)
+			->where('p.is_op', 0)
+			->where('p.no', '>', $afterPostNo);
 
-		$query .= " WHERE p.thread_uid = :thread_uid AND p.is_op = 0 AND p.no > :after_no";
-
+		// live threads only, unless asked
 		if (!$includeDeleted) {
-			$query .= excludeDeletedThreadsCondition($this->deletedPostsTable);
+			postVisibility::whereThreadVisible($query, $this->deletedPostsTable);
 		}
 
-		$query .= " ORDER BY p.post_uid ASC";
-
-		$params = [
-			':thread_uid' => $threadUID,
-			':after_no' => $afterPostNo,
-		];
-
-		$posts = $this->queryAll($query, $params) ?? [];
-		$posts = mergeMultiplePostRows($posts);
+		$posts = $this->fetchMergedPosts($query->orderBy('p.post_uid', 'ASC'));
 
 		if ($posts) {
 			$this->attachObjectivePositions($posts, $includeDeleted);
@@ -1008,7 +1051,7 @@ class threadRepository extends baseRepository {
 		// include OP
 		$previewCount++;
 
-		// excludeDeletedThreadsCondition() tests for an open post-level deletion on the thread's
+		// postVisibility::whereThreadVisible() tests for an open post-level deletion on the thread's
 		// OP, which is exactly what thread_deleted already records on the row in hand - so the
 		// thread-level filter is applied here rather than joining the deleted-posts table into
 		// every branch of the query below.
@@ -1046,20 +1089,14 @@ class threadRepository extends baseRepository {
 		$positions = $this->deriveObjectivePositions($previewRows, $visiblePostCounts);
 		$postUIDs = array_keys($positions);
 
-		// single full query for exactly those UIDs.
-		$placeholders = pdoPlaceholdersForIn($postUIDs);
-		$query = getBasePostQuery(
-			$this->postTable, $this->deletedPostsTable, $this->fileTable, $this->table,
-			$this->soudaneTable, $this->noteTable, $this->accountTable,
-			$includeDeleted, false, $this->countryFlagTable, $this->displayIpTable,
-			includeObjectivePosition: false, reportTable: $this->reportTable
-		);
-		// is_op first for the same reason as getPostsFromThread: after a merge the OP does not
-		// hold the thread's lowest post number either
-		$query .= " WHERE p.post_uid IN {$placeholders} ORDER BY p.is_op DESC, p.no ASC";
+		// single full query for exactly those UIDs. is_op first for the same reason as
+		// getPostsFromThread: after a merge the OP does not hold the thread's lowest post number either
+		$query = $this->postRowQuery($includeDeleted)
+			->whereIn('p.post_uid', $postUIDs)
+			->orderBy('p.is_op', 'DESC')
+			->orderBy('p.no', 'ASC');
 
-		$posts = $this->queryAll($query, $postUIDs) ?? [];
-		$posts = mergeMultiplePostRows($posts);
+		$posts = $this->fetchMergedPosts($query);
 
 		// Step 1 already knows each post's ordinal, so there is no attachObjectivePositions() call
 		// here - that would re-scan the same threads a second time to recompute what we have.
@@ -1087,31 +1124,46 @@ class threadRepository extends baseRepository {
 	 * @return array Rows of post_uid, thread_uid, is_op.
 	 */
 	private function fetchPreviewPostRows(array $threadUIDs, int $rankLimit, bool $includeDeleted): array {
-		$deletionFilter = '';
-		if (!$includeDeleted) {
-			$deletionFilter = ' AND NOT ' . openDeletionExistsCondition($this->deletedPostsTable, 'p.post_uid');
-		}
-
-		// Interpolated, not bound: this is a validated integer rather than caller data, and a named
-		// placeholder cannot be reused across branches without relying on emulated prepares.
-		$rankLimit = max(0, $rankLimit);
-
+		// one capped branch per thread
 		$branches = [];
-		$params   = [];
-
 		foreach ($threadUIDs as $threadUID) {
-			$branches[] = "
-				(SELECT p.post_uid, p.thread_uid, p.is_op
-				FROM {$this->postTable} p
-				WHERE p.thread_uid = ?
-				{$deletionFilter}
-				ORDER BY p.is_op DESC, p.post_uid DESC
-				LIMIT {$rankLimit})
-			";
-			$params[] = $threadUID;
+			$branches[] = $this->previewBranch($threadUID, $rankLimit, $includeDeleted);
 		}
 
-		return $this->queryAll(implode("\nUNION ALL\n", $branches), $params) ?? [];
+		// a single thread needs no union
+		if (count($branches) === 1) {
+			return $branches[0]->get();
+		}
+
+		// every branch in one round trip
+		return $this->fromDerived(sql::unionAll(...$branches), 'preview')
+			->select('preview.post_uid', 'preview.thread_uid', 'preview.is_op')
+			->get();
+	}
+
+	/**
+	 * One thread's preview rows: the OP, then the newest replies, capped.
+	 *
+	 * @param string $threadUID Thread UID.
+	 * @param int $rankLimit Posts to keep, OP included.
+	 * @param bool $includeDeleted Whether soft-deleted posts are returned.
+	 * @return queryBuilder
+	 */
+	private function previewBranch(string $threadUID, int $rankLimit, bool $includeDeleted): queryBuilder {
+		// the thread's posts, OP then newest first
+		$query = $this->from($this->postTable, 'p')
+			->select('p.post_uid', 'p.thread_uid', 'p.is_op')
+			->where('p.thread_uid', $threadUID)
+			->orderBy('p.is_op', 'DESC')
+			->orderBy('p.post_uid', 'DESC')
+			->limit(max(0, $rankLimit));
+
+		// visible posts only, unless asked
+		if (!$includeDeleted) {
+			postVisibility::whereVisible($query, $query, $this->deletedPostsTable, 'p.post_uid');
+		}
+
+		return $query;
 	}
 
 	/**
@@ -1171,27 +1223,16 @@ class threadRepository extends baseRepository {
 		// get board uid
 		$boardUid = $board->getBoardUID();
 
-		// get base count query
-		$query = $this->getBaseCountThreadQuery();
+		// count the board's threads
+		$query = $this->threadCountQuery()->where('t.boardUID', $boardUid);
 
-		// append WHERE query
-		// filter by boardUID
-		$query .= " WHERE t.boardUID = :board_uid";
-
-		if(!$includeDeleted) {
-			$query .= excludeDeletedThreadsCondition($this->deletedPostsTable);
+		// live threads only, unless asked
+		if (!$includeDeleted) {
+			postVisibility::whereThreadVisible($query, $this->deletedPostsTable);
 		}
-		
-		// params
-		$params = [
-			':board_uid' => $boardUid,
-		];
 
 		// fetch column from db
-		$threadCount = $this->queryValue($query, $params);
-
-		// return threadCount
-		return $threadCount;
+		return $query->value();
 	}
 
 	/**
@@ -1206,13 +1247,17 @@ class threadRepository extends baseRepository {
 		}
 
 		$threadUIDs = array_values(array_map('strval', array_unique($threadUIDs)));
-		$placeholders = pdoPlaceholdersForIn($threadUIDs);
 
-		$query = "SELECT p.thread_uid, COUNT(*) AS post_count FROM {$this->postTable} p
-			WHERE p.thread_uid IN $placeholders GROUP BY p.thread_uid";
+		// one count per thread
+		$rows = $this->from($this->postTable, 'p')
+			->select('p.thread_uid')
+			->selectAs(sql::count(), 'post_count')
+			->whereIn('p.thread_uid', $threadUIDs)
+			->groupBy('p.thread_uid')
+			->get();
 
 		$counts = [];
-		foreach ($this->queryAll($query, $threadUIDs) as $row) {
+		foreach ($rows as $row) {
 			$counts[(string)$row['thread_uid']] = (int)$row['post_count'];
 		}
 
@@ -1228,9 +1273,12 @@ class threadRepository extends baseRepository {
 	 */
 	public function getPostCountFromThread($threadUID) {
 		if(!$threadUID) throw new Exception("Invalid thread UID in ".__METHOD__);
-		$query = "SELECT COUNT(post_uid) FROM {$this->postTable} WHERE thread_uid = ?";
-		$count = $this->queryColumn($query, [$threadUID]);
-		return $count;
+
+		// every post row in the thread
+		return $this->from($this->postTable)
+			->select(sql::count('post_uid'))
+			->where('thread_uid', $threadUID)
+			->value();
 	}
 
 	/**
@@ -1240,12 +1288,10 @@ class threadRepository extends baseRepository {
 	 * @return void
 	 */
 	public function updateThreadLastReplyTime($threadID) {
-		$query = "UPDATE {$this->table} SET last_reply_time = CURRENT_TIMESTAMP WHERE thread_uid = :thread_uid";
-		$params = [
-			':thread_uid' => $threadID
-		]; 
-	
-		$this->query($query, $params);
+		// stamp with the database clock
+		$this->from()
+			->where('thread_uid', $threadID)
+			->update(['last_reply_time' => sql::fn('CURRENT_TIMESTAMP')]);
 	}
 
 	/**
@@ -1286,16 +1332,14 @@ class threadRepository extends baseRepository {
 	 * @return void
 	 */
 	public function updatePostForBoardMove($postUid, $newPostNumber, $newBoardUID, $updatedCom): void {
-		$query = "UPDATE {$this->postTable} 
-				  SET no = :new_no, boardUID = :new_boardUID, com = :updated_com 
-				  WHERE post_uid = :post_uid";
-		$params = [
-			':new_no' => intval($newPostNumber),
-			':new_boardUID' => intval($newBoardUID),
-			':updated_com' => $updatedCom,
-			':post_uid' => $postUid,
-		];
-		$this->query($query, $params);
+		// renumber and rehome the post
+		$this->from($this->postTable)
+			->where('post_uid', $postUid)
+			->update([
+				'no' => intval($newPostNumber),
+				'boardUID' => intval($newBoardUID),
+				'com' => $updatedCom,
+			]);
 	}
 
 	/**
@@ -1352,30 +1396,25 @@ class threadRepository extends baseRepository {
 	 * @return int|null|false Page number, or null/false if not found.
 	 */
 	public function getPageOfThread(string $threadUid, int $threadsPerPage): null|false|int {
-		// get the query to get the page of the thread
-		$query = "
-			SELECT CEIL(
-				(
-					SELECT COUNT(*)
-					FROM {$this->table} t2
-					WHERE t2.last_bump_time <= t1.last_bump_time
-				) / :threads_per_page
-			) AS page
-			FROM {$this->table} t1
-			WHERE t1.thread_uid = :thread_uid
-		";
-
-		// bind param
-		$params = [
-			':thread_uid' => $threadUid,
-			':threads_per_page' => $threadsPerPage,
-		];
+		// threads bumped no later than this one, split into pages
+		$page = sql::fn('CEIL', sql::op($this->buildThreadsBumpedBefore(), '/', sql::value($threadsPerPage)));
 
 		// fetch value
-		$threadPage = $this->queryValue($query, $params);
+		return $this->from($this->table, 't1')
+			->selectAs($page, 'page')
+			->where('t1.thread_uid', $threadUid)
+			->value();
+	}
 
-		// return it
-		return $threadPage;
+	/**
+	 * Scalar subquery: how many threads were bumped no later than outer thread t1.
+	 *
+	 * @return queryBuilder Correlated COUNT(*) select.
+	 */
+	private function buildThreadsBumpedBefore(): queryBuilder {
+		return $this->from($this->table, 't2')
+			->select(sql::count())
+			->whereColumn('t2.last_bump_time', '<=', 't1.last_bump_time');
 	}
 
 	/**
@@ -1384,15 +1423,12 @@ class threadRepository extends baseRepository {
 	 * @return string[]
 	 */
 	public function getThreadUidsCreatedBetween(int $boardUID, string $from, string $until): array {
-		$query = "SELECT thread_uid FROM {$this->table}
-			WHERE boardUID = :board_uid
-				AND thread_created_time >= :created_from
-				AND thread_created_time < :created_until";
-
-		return $this->queryFlatColumn($query, [
-			':board_uid' => $boardUID,
-			':created_from' => $from,
-			':created_until' => $until,
-		]);
+		// half-open creation window on one board
+		return $this->from()
+			->select('thread_uid')
+			->where('boardUID', $boardUID)
+			->where('thread_created_time', '>=', $from)
+			->where('thread_created_time', '<', $until)
+			->pluck();
 	}
 }

@@ -4,6 +4,7 @@ namespace Kokonotsuba\Modules\ads;
 
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
+use Kokonotsuba\database\query\queryBuilder;
 
 class adRepository extends baseRepository {
 	public function __construct(databaseConnection $databaseConnection, string $adsTable) {
@@ -14,8 +15,12 @@ class adRepository extends baseRepository {
 	 * Return all enabled ads for the given slot, ordered by ID.
 	 */
 	public function getEnabledAdsForSlot(string $slot): array {
-		$query = "SELECT * FROM {$this->table} WHERE slot = :slot AND enabled = 1 ORDER BY id ASC";
-		return $this->queryAllAsClass($query, [':slot' => $slot], adEntry::class);
+		// enabled ads of one slot, oldest first
+		return $this->from()
+			->where('slot', $slot)
+			->where('enabled', 1)
+			->orderBy('id')
+			->getAs(adEntry::class);
 	}
 
 	/**
@@ -24,8 +29,15 @@ class adRepository extends baseRepository {
 	 * @return array<string, adEntry[]>
 	 */
 	public function getAllEnabledBySlot(): array {
+		// every enabled ad, oldest first
+		$ads = $this->from()
+			->where('enabled', 1)
+			->orderBy('id')
+			->getAs(adEntry::class);
+
+		// group them by slot
 		$bySlot = [];
-		foreach ($this->queryAllAsClass("SELECT * FROM {$this->table} WHERE enabled = 1 ORDER BY id ASC", [], adEntry::class) as $ad) {
+		foreach ($ads as $ad) {
 			$bySlot[$ad->slot][] = $ad;
 		}
 
@@ -36,27 +48,37 @@ class adRepository extends baseRepository {
 	 * Return a paginated page of ads, optionally filtered by slot.
 	 */
 	public function getPagedAds(int $limit, int $offset, ?string $slot = null): array {
-		if ($slot !== null) {
-			$query = "SELECT * FROM {$this->table} WHERE slot = :slot ORDER BY id DESC";
-			$params = [':slot' => $slot];
-		} else {
-			$query = "SELECT * FROM {$this->table} ORDER BY id DESC";
-			$params = [];
-		}
-		$this->paginate($query, $params, $limit, $offset);
-		return $this->queryAllAsClass($query, $params, adEntry::class);
+		// newest first, one page
+		return $this->adsInSlot($slot)
+			->orderBy('id', 'DESC')
+			->limit($limit, $offset)
+			->getAs(adEntry::class);
 	}
 
 	/**
 	 * Count ads, optionally filtered by slot.
 	 */
 	public function countAll(?string $slot = null): int {
+		// count the slot, or every ad
+		return $this->adsInSlot($slot)->count();
+	}
+
+	/**
+	 * Builder over the ads table, narrowed to one slot when given.
+	 *
+	 * @param string|null $slot Slot name, null for every slot.
+	 * @return queryBuilder
+	 */
+	private function adsInSlot(?string $slot): queryBuilder {
+		// every ad
+		$query = $this->from();
+
+		// narrow to the slot
 		if ($slot !== null) {
-			$row = $this->queryOne("SELECT COUNT(*) AS cnt FROM {$this->table} WHERE slot = :slot", [':slot' => $slot]);
-		} else {
-			$row = $this->queryOne("SELECT COUNT(*) AS cnt FROM {$this->table}");
+			$query->where('slot', $slot);
 		}
-		return $row ? (int)$row['cnt'] : 0;
+
+		return $query;
 	}
 
 	/**
@@ -99,12 +121,13 @@ class adRepository extends baseRepository {
 	 * Fetch a single ad by primary key, or null if not found.
 	 */
 	public function getAdById(int $id): ?adEntry {
-		$result = $this->queryAllAsClass(
-			"SELECT * FROM {$this->table} WHERE id = :id LIMIT 1",
-			[':id' => $id],
-			adEntry::class
-		);
-		return $result[0] ?? null;
+		// one ad by id
+		$ad = $this->from()
+			->where('id', $id)
+			->limit(1)
+			->firstAs(adEntry::class);
+
+		return $ad === false ? null : $ad;
 	}
 
 	/**

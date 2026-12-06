@@ -3,6 +3,7 @@
 	<div class="loginFormContainer">
 		<form action="{$MODULE_PAGE_URL}" method="POST">
 			<input name="action" value="tripLogin" type="hidden">
+			{$CSRF_TOKEN}
 			<table class="loginFormTable">
 				<tr>
 					<td class="postblock"><label for="tripcodeLogin">{$TRIPCODE_LOGIN_LABEL}</td>

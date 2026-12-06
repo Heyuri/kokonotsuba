@@ -78,6 +78,7 @@ class moduleAdmin extends abstractModuleAdmin {
 		// init action handler
 		$this->deletedPostActionHandler = new deletedPostActionHandler(
 			$this->requiredRoleActionForModAll, 
+			$this->requiredRoleForDeleteRestoredRecord,
 			$this->moduleContext->deletedPostsService, 
 			$deletedPostUtility,
 			$restoredIndexUrl,

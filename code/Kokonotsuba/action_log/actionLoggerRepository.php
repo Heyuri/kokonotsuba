@@ -5,8 +5,9 @@ namespace Kokonotsuba\action_log;
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
 use Kokonotsuba\database\OrderFieldWhitelistTrait;
+use Kokonotsuba\database\query\queryBuilder;
 
-use function Kokonotsuba\libraries\bindActionLogFiltersParameters;
+use Kokonotsuba\database\filter\actionLogFilters;
 
 /** Repository for the staff action log table. */
 class actionLoggerRepository extends baseRepository {
@@ -31,11 +32,7 @@ class actionLoggerRepository extends baseRepository {
 	 * @return int Number of matching entries.
 	 */
 	public function getAmountOfLogEntries($filters = []): int {
-		$query = "SELECT COUNT(*) FROM {$this->table} WHERE 1";
-		$params = [];
-		bindActionLogFiltersParameters($params, $query, $filters);
-		$count = $this->queryColumn($query, $params);
-		return $count ?? 0;
+		return $this->filteredEntries($filters)->count();
 	}
 	
 	/**
@@ -63,16 +60,27 @@ class actionLoggerRepository extends baseRepository {
 		$order = $this->validateOrderField($order, 'time_added');
 		$direction = strtoupper($direction) === 'ASC' ? 'ASC' : 'DESC';
 
-		$query = "SELECT * FROM {$this->table} WHERE 1";
-		$params = [];
-
-		bindActionLogFiltersParameters($params, $query, $filters);
+		$query = $this->filteredEntries($filters)->orderBy($order, $direction);
 
 		// id breaks ties so paging stays stable when a column repeats across rows
-		$query .= " ORDER BY {$order} {$direction}" . ($order === 'id' ? '' : ", id {$direction}");
-		$this->paginate($query, $params, $amount, $offset);
+		if ($order !== 'id') {
+			$query->orderBy('id', $direction);
+		}
 
-		return $this->queryAllAsClass($query, $params, '\Kokonotsuba\action_log\loggedActionEntry') ?? [];
+		return $query->limit($amount, $offset)->getAs('\Kokonotsuba\action_log\loggedActionEntry');
+	}
+
+	/**
+	 * Log entries matching the filter form.
+	 *
+	 * @param array $filters Filter values.
+	 * @return queryBuilder
+	 */
+	private function filteredEntries(array $filters): queryBuilder {
+		$query = $this->from();
+		actionLogFilters::rules()->apply($query, $filters);
+
+		return $query;
 	}
 
 	/**
@@ -87,19 +95,28 @@ class actionLoggerRepository extends baseRepository {
 	 * @return void
 	 */
 	public function insertLogEntry(string $name, string $role, string $action, string $type, string $ipAddress, int $board_uid): void {
-		$query = "INSERT INTO {$this->table} (name, role, log_action, action_type, ip_address, board_uid, board_title)
-				  VALUES (:name, :role, :log_action, :action_type, :ip_address, :board_uid,
-				  (SELECT board_title FROM {$this->boardTable} WHERE board_uid = :board_uid LIMIT 1))";
+		// insert the entry, copying the board title at the time of the action
+		$this->from()->insert([
+			'name' => $name,
+			'role' => $role,
+			'log_action' => $action,
+			'action_type' => $type,
+			'ip_address' => $ipAddress,
+			'board_uid' => $board_uid,
+			'board_title' => $this->boardTitleSubquery($board_uid),
+		]);
+	}
 
-		$params = [
-			':name' => $name,
-			':role' => $role,
-			':log_action' => $action,
-			':action_type' => $type,
-			':ip_address' => $ipAddress,
-			':board_uid' => $board_uid,
-		];
-
-		$this->query($query, $params);
+	/**
+	 * Scalar subquery for a board's title.
+	 *
+	 * @param int $board_uid Board UID.
+	 * @return queryBuilder
+	 */
+	private function boardTitleSubquery(int $board_uid): queryBuilder {
+		return $this->from($this->boardTable)
+			->select('board_title')
+			->where('board_uid', $board_uid)
+			->limit(1);
 	}
 }

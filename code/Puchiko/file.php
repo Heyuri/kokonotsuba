@@ -15,7 +15,7 @@ function getVideoDimensions(string $filePath): array {
 	$escapedFile = escapeshellarg($filePath);
 
 	// ffmpeg outputs stream info to stderr, so we capture stderr using 2>&1
-	$cmd = "ffmpeg -i $escapedFile 2>&1";
+	$cmd = "ffmpeg " . ffmpegInputGuard() . " -i $escapedFile 2>&1";
 
 	exec($cmd, $output, $returnCode);
 
@@ -330,4 +330,60 @@ function writeFileAtomically(string $path, string $contents): bool {
 	}
 
 	return true;
+}
+
+/**
+ * Input options for an ffmpeg/ffprobe run on uploaded bytes: local files only, and only the
+ * container demuxers a video or animated upload can be, so a disguised playlist (HLS, concat)
+ * cannot make ffmpeg read other files or fetch URLs. Goes before -i.
+ *
+ * @return string Shell-safe option string.
+ */
+function ffmpegInputGuard(): string {
+	return '-protocol_whitelist file -format_whitelist mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,gif';
+}
+
+/**
+ * Input options for an ffmpeg run on a still image already checked by type: local files only.
+ *
+ * @return string Shell-safe option string.
+ */
+function ffmpegImageInputGuard(): string {
+	return '-protocol_whitelist file';
+}
+
+/**
+ * Delete a temporary file when the request ends, however it ends (success, exception or exit).
+ *
+ * @param string $path File to remove.
+ * @return void
+ */
+function deleteFileAtShutdown(string $path): void {
+	// unlink quietly: the file may never have been written
+	register_shutdown_function(static function () use ($path): void {
+		if (is_file($path)) {
+			@unlink($path);
+		}
+	});
+}
+
+/**
+ * Prefix that kills a shell command after $seconds, so a child process cannot outlive the
+ * request: its CPU time does not count toward max_execution_time. Empty when coreutils'
+ * timeout is not installed.
+ *
+ * @param int $seconds Wall-clock limit.
+ * @return string Shell-safe prefix ending in a space, or ''.
+ */
+function commandTimeoutPrefix(int $seconds): string {
+	static $hasTimeout = null;
+
+	// probe once per request
+	if ($hasTimeout === null) {
+		@exec('command -v timeout 2>/dev/null', $output, $status);
+		$hasTimeout = $status === 0 && !empty($output);
+	}
+
+	// SIGTERM first, SIGKILL two seconds later
+	return $hasTimeout ? 'timeout -k 2 ' . max(1, $seconds) . ' ' : '';
 }

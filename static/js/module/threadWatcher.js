@@ -7,6 +7,18 @@
 const kktwch = { name: "KK Thread watcher",
 	STORAGE_KEY: 'threadWatcher',
 	POLL_INTERVAL: 15000,
+	// Slowest interval while this tab is hidden; a visible tab elsewhere keeps the 15s pace.
+	HIDDEN_POLL_INTERVAL: 60000,
+	// Quiet polls in a row before the interval steps to the next idle value.
+	IDLE_STEP_POLLS: 4,
+	// Visible-tab intervals as the quiet streak grows.
+	IDLE_POLL_INTERVALS: [15000, 30000, 60000],
+	// Ceiling of the doubling wait after failed polls.
+	MAX_ERROR_DELAY: 300000,
+	// Read progress is saved at most this often while scrolling.
+	VIEWPORT_COMMIT_DELAY: 1000,
+	// Activity checks are skipped for this long after the last one.
+	ACTIVITY_THROTTLE: 2000,
 	// How often a poll ignores the per-thread stamps and refreshes everything, so changes
 	// that leave a thread's last reply time alone (a deleted reply, an edit) still arrive.
 	FULL_SYNC_INTERVAL: 300000,
@@ -21,6 +33,18 @@ const kktwch = { name: "KK Thread watcher",
 	_refreshRetryTimer: null,
 	// Ticks the "last updated" label while the window is open.
 	_updatedTimer: null,
+	// Poll loop state: running, wakeup listeners bound, last activity check.
+	_pollingActive: false,
+	_wakeupsBound: false,
+	_lastActivityCheck: 0,
+	// Pending read-progress save and the replies rendered on this thread page.
+	_viewportCommitTimer: null,
+	_replyCount: 0,
+	// Which thread page this is, once the page has parsed.
+	_pageInfo: null,
+	// Own-post tokens and the stored string they were built from.
+	_ownTokensRaw: null,
+	_ownTokens: [],
 
 	startup: function () {
 		// Hook the admin-bar top-link that opens the watcher window
@@ -88,6 +112,7 @@ const kktwch = { name: "KK Thread watcher",
 	},
 
 	reset: function () {
+		kktwch._pollingActive = false;
 		kktwch.stopPolling();
 		kktwch.stopUpdatedTicker();
 		kktwch.clearRefreshPending();
@@ -124,13 +149,31 @@ const kktwch = { name: "KK Thread watcher",
 	// `you` parameter, newest first: a reply is far likelier to quote a recent post than the
 	// first one you ever made, and the list is capped to what the server reads anyway so a
 	// long posting history can't blow the request's URI limit on its own.
+	// The sorted list is cached against the stored string, so a poll only re-sorts after a post.
 	getOwnPostTokens: function () {
+		var raw = localStorage.getItem('kkOwnPosts') || '{}';
+		if (kktwch._ownTokensRaw === raw) return kktwch._ownTokens;
+
+		var tokens = kktwch.buildOwnPostTokens(raw);
+		kktwch._ownTokensRaw = raw;
+		kktwch._ownTokens = tokens;
+		return tokens;
+	},
+
+	/**
+	 * Turn the stored own-post map into capped "board:no" tokens, newest first.
+	 * @param {string} raw The stored kkOwnPosts JSON.
+	 * @return {string[]}
+	 */
+	buildOwnPostTokens: function (raw) {
 		try {
-			var data = JSON.parse(localStorage.getItem('kkOwnPosts') || '{}');
+			var data = JSON.parse(raw);
 			var meta = document.querySelector('meta[name="threadWatcherMaxOwnPosts"]');
 			var max = meta ? parseInt(meta.content, 10) : NaN;
 			if (!(max > 0)) max = 300;
+			// Only "board_no" keys of sane length survive; the list is shared across subdomains
 			return Object.keys(data)
+				.filter(kktwch.isOwnPostKey)
 				.sort(function (a, b) { return (data[b] || 0) - (data[a] || 0); })
 				.slice(0, max)
 				.map(function (key) {
@@ -139,6 +182,11 @@ const kktwch = { name: "KK Thread watcher",
 		} catch (e) {
 			return [];
 		}
+	},
+
+	// True for an own-post key in posting.js's "board_no" form with sane lengths.
+	isOwnPostKey: function (key) {
+		return /^\d{1,10}_\d{1,12}$/.test(key);
 	},
 
 	// True if the given board UID + post number is one of the user's own posts.
@@ -549,6 +597,9 @@ const kktwch = { name: "KK Thread watcher",
 
 	// Tear down the thread-page observers and read markers.
 	stopViewportTracking: function () {
+		// Keep progress made since the last save.
+		kktwch.flushViewportProgress();
+
 		if (kktwch._viewportObserver) {
 			kktwch._viewportObserver.disconnect();
 			kktwch._viewportObserver = null;
@@ -566,6 +617,7 @@ const kktwch = { name: "KK Thread watcher",
 		kktwch._opSeen = false;
 		kktwch._maxSeenReplyIdx = -1;
 		kktwch._replyPosOffset = null;
+		kktwch._replyCount = 0;
 	},
 
 	// When the page is scrolled to (near) the bottom, every rendered post has been passed,
@@ -574,14 +626,17 @@ const kktwch = { name: "KK Thread watcher",
 	checkScrolledToBottom: function () {
 		if (!kktwch._viewportThreadEl) return;
 
+		// Every rendered post already counted: skip the layout read.
+		var lastReplyIdx = kktwch._replyCount - 1;
+		if (kktwch._opSeen && kktwch._maxSeenReplyIdx >= lastReplyIdx) return;
+
 		var docHeight = document.documentElement.scrollHeight;
 		var viewportBottom = window.innerHeight + window.scrollY;
 		if (viewportBottom < docHeight - 100) return;
 
-		var replies = kktwch.renderedReplies();
 		kktwch._opSeen = true;
-		if (replies.length - 1 > kktwch._maxSeenReplyIdx) {
-			kktwch._maxSeenReplyIdx = replies.length - 1;
+		if (lastReplyIdx > kktwch._maxSeenReplyIdx) {
+			kktwch._maxSeenReplyIdx = lastReplyIdx;
 		}
 		kktwch.commitViewportProgress();
 	},
@@ -638,8 +693,9 @@ const kktwch = { name: "KK Thread watcher",
 	observeIndexThreads: function () {
 		if (!kktwch._indexViewportObserver) return;
 		var watched = kktwch.getWatchedThreads();
+		var elements = kktwch.indexThreadElements();
 		Object.keys(watched).forEach(function (uid) {
-			var el = kktwch.indexThreadElement(uid);
+			var el = elements.byThread[uid] || kktwch.opThreadElement(elements.byOp[uid]);
 			if (!el) return;
 			if (kktwch._indexObservedEls && kktwch._indexObservedEls.has(el)) return;
 			if (kktwch._indexObservedEls) kktwch._indexObservedEls.add(el);
@@ -647,11 +703,28 @@ const kktwch = { name: "KK Thread watcher",
 		});
 	},
 
-	// The .thread wrapper (preferred) or OP element for a watched thread on this page.
-	indexThreadElement: function (uid) {
-		var el = document.querySelector('.thread[data-thread-uid="' + uid + '"]');
-		if (el) return el;
-		var op = document.querySelector('.post.op[data-thread-uid="' + uid + '"]');
+	/**
+	 * Every thread wrapper and OP on the page, by thread UID, from one document scan rather
+	 * than two per watched thread. The first element per UID wins, as querySelector would.
+	 * @return {{byThread: Object<string, Element>, byOp: Object<string, Element>}}
+	 */
+	indexThreadElements: function () {
+		var elements = { byThread: {}, byOp: {} };
+		var nodes = document.querySelectorAll('.thread[data-thread-uid], .post.op[data-thread-uid]');
+		nodes.forEach(function (node) {
+			var map = node.classList.contains('thread') ? elements.byThread : elements.byOp;
+			var uid = node.getAttribute('data-thread-uid');
+			if (!map[uid]) map[uid] = node;
+		});
+		return elements;
+	},
+
+	/**
+	 * The element to observe for a thread found only by its OP: its wrapper, else the OP.
+	 * @param {?Element} op The OP element, if any.
+	 * @return {?Element}
+	 */
+	opThreadElement: function (op) {
 		return op ? (op.closest('.thread') || op) : null;
 	},
 
@@ -662,24 +735,23 @@ const kktwch = { name: "KK Thread watcher",
 			(el.closest('.thread')?.getAttribute('data-thread-uid')) || null;
 	},
 
-	// Replies rendered on this thread page, in order (the OP is tracked separately).
-	renderedReplies: function () {
-		if (!kktwch._viewportThreadEl) return [];
-		return kktwch._viewportThreadEl.querySelectorAll('.post:not(.op)');
-	},
-
 	// Observe every not-yet-observed post in the tracked thread, stamping each reply with
 	// its position among the rendered replies so the observer callback doesn't have to
-	// search the DOM. Idempotent, and re-stamps after replies are appended.
+	// search the DOM. Idempotent, and re-stamps after replies are appended. Stamps are only
+	// written when they change, so an appended reply costs one write, not one per post.
 	observeThreadPosts: function () {
 		if (!kktwch._viewportObserver || !kktwch._viewportThreadEl) return;
 		var replyIdx = 0;
-		kktwch._viewportThreadEl.querySelectorAll('.post').forEach(function (post) {
-			post.dataset.twIdx = post.classList.contains('op') ? 'op' : replyIdx++;
+		var posts = kktwch._viewportThreadEl.querySelectorAll('.post');
+		posts.forEach(function (post) {
+			var stamp = post.classList.contains('op') ? 'op' : String(replyIdx++);
+			if (post.dataset.twIdx !== stamp) post.dataset.twIdx = stamp;
 			if (post.dataset.twObserved) return;
 			post.dataset.twObserved = '1';
 			kktwch._viewportObserver.observe(post);
 		});
+		// Replies rendered, for the scrolled-to-bottom check.
+		kktwch._replyCount = replyIdx;
 	},
 
 	// Record a post as read. Returns true if this moved the read marker forward.
@@ -728,9 +800,25 @@ const kktwch = { name: "KK Thread watcher",
 		return kktwch._replyPosOffset;
 	},
 
-	// Persist read progress from the viewport: lastSeenCount becomes the thread position of
-	// the furthest-read post, which marks everything above it read too. Only ever increases.
+	/**
+	 * Queue a save of the viewport's read progress. Saving parses, writes and broadcasts the
+	 * whole watch list, so scrolling saves at most once per VIEWPORT_COMMIT_DELAY.
+	 * @return {void}
+	 */
 	commitViewportProgress: function () {
+		if (!kktwch._viewportThreadUid || kktwch._viewportCommitTimer) return;
+		kktwch._viewportCommitTimer = setTimeout(kktwch.flushViewportProgress, kktwch.VIEWPORT_COMMIT_DELAY);
+	},
+
+	// Persist read progress from the viewport now: lastSeenCount becomes the thread position of
+	// the furthest-read post, which marks everything above it read too. Only ever increases.
+	flushViewportProgress: function () {
+		// Whatever was queued is handled here.
+		if (kktwch._viewportCommitTimer) {
+			clearTimeout(kktwch._viewportCommitTimer);
+			kktwch._viewportCommitTimer = null;
+		}
+
 		var threadUid = kktwch._viewportThreadUid;
 		if (!threadUid) return;
 
@@ -767,19 +855,217 @@ const kktwch = { name: "KK Thread watcher",
 
 	/* --- Polling --- */
 
+	/**
+	 * Start the poll loop. Loading a page counts as activity, so it starts at full pace.
+	 * @return {void}
+	 */
 	startPolling: function () {
 		kktwch.stopPolling();
+
+		kktwch._pollingActive = true;
+
+		// A fresh page means the user is here.
+		kktwch.setSharedInt('kktwch_quiet', 0);
+
+		// Slow down, speed up and save read progress as the page is hidden or used.
+		kktwch.bindPollWakeups();
+
 		kktwch.checkAllThreads();
-		kktwch._pollTimer = setInterval(function () {
-			kktwch.checkAllThreads();
-		}, kktwch.POLL_INTERVAL);
+		kktwch.scheduleNextPoll();
 	},
 
+	/**
+	 * Stop the poll loop.
+	 * @return {void}
+	 */
 	stopPolling: function () {
 		if (kktwch._pollTimer) {
-			clearInterval(kktwch._pollTimer);
+			clearTimeout(kktwch._pollTimer);
 			kktwch._pollTimer = null;
 		}
+	},
+
+	/**
+	 * Arm the timer for this tab's next poll, replacing any pending one.
+	 * @return {void}
+	 */
+	scheduleNextPoll: function () {
+		kktwch.stopPolling();
+
+		// A poll that settles after reset must not restart the loop.
+		if (!kktwch._pollingActive) return;
+
+		kktwch._pollTimer = setTimeout(kktwch.onPollTick, kktwch.currentPollDelay());
+	},
+
+	/**
+	 * Timer callback: poll, then schedule the next one once this poll's outcome is known.
+	 * @return {void}
+	 */
+	onPollTick: function () {
+		kktwch._pollTimer = null;
+
+		// The streaks the next delay depends on are updated when the fetch settles.
+		var poll = kktwch.checkAllThreads();
+		if (poll) poll.then(kktwch.scheduleNextPoll);
+		else kktwch.scheduleNextPoll();
+	},
+
+	/**
+	 * Delay before this tab's next poll, from its visibility and the shared streaks.
+	 * @return {number} Milliseconds.
+	 */
+	currentPollDelay: function () {
+		return kktwch.pollDelay(
+			document.hidden === true,
+			kktwch.getSharedInt('kktwch_quiet'),
+			kktwch.getSharedInt('kktwch_errors')
+		);
+	},
+
+	/**
+	 * Poll delay for a given state. Failures double from 30s up to the ceiling; quiet polls
+	 * step through the idle intervals; a hidden tab never polls faster than its own interval.
+	 * @param {boolean} hidden      Whether this tab is hidden.
+	 * @param {number}  quietPolls  Successful polls in a row that changed nothing.
+	 * @param {number}  failedPolls Failed polls in a row.
+	 * @return {number} Milliseconds.
+	 */
+	pollDelay: function (hidden, quietPolls, failedPolls) {
+		var delay = kktwch.idlePollDelay(quietPolls);
+
+		// A hidden tab only needs to notice replies, not show them.
+		if (hidden) delay = Math.max(delay, kktwch.HIDDEN_POLL_INTERVAL);
+
+		// A failing server is left alone for longer each time.
+		if (failedPolls > 0) {
+			var errorDelay = kktwch.POLL_INTERVAL * Math.pow(2, Math.min(failedPolls, 10));
+			delay = Math.max(delay, Math.min(errorDelay, kktwch.MAX_ERROR_DELAY));
+		}
+
+		return delay;
+	},
+
+	/**
+	 * Visible-tab interval for a quiet streak.
+	 * @param {number} quietPolls Successful polls in a row that changed nothing.
+	 * @return {number} Milliseconds.
+	 */
+	idlePollDelay: function (quietPolls) {
+		var steps = kktwch.IDLE_POLL_INTERVALS;
+		var step = Math.min(Math.floor(Math.max(0, quietPolls) / kktwch.IDLE_STEP_POLLS), steps.length - 1);
+		return steps[step];
+	},
+
+	/**
+	 * Highest quiet streak worth storing; past it the interval no longer changes.
+	 * @return {number}
+	 */
+	maxQuietPolls: function () {
+		return kktwch.IDLE_STEP_POLLS * (kktwch.IDLE_POLL_INTERVALS.length - 1);
+	},
+
+	/**
+	 * Read a shared integer counter (0 when unset or malformed).
+	 * @param {string} key Storage key.
+	 * @return {number}
+	 */
+	getSharedInt: function (key) {
+		return parseInt(localStorage.getItem(key) || '0', 10) || 0;
+	},
+
+	/**
+	 * Write a shared integer counter, skipping the cross-tab broadcast when it is unchanged.
+	 * @param {string} key   Storage key.
+	 * @param {number} value New value.
+	 * @return {void}
+	 */
+	setSharedInt: function (key, value) {
+		if (kktwch.getSharedInt(key) === value) return;
+		kkStore.set(key, value);
+	},
+
+	/**
+	 * Record a finished poll in the shared streaks that set the pace.
+	 * @param {boolean} succeeded Whether the poll reached the server and parsed.
+	 * @param {boolean} active    Whether it brought anything new.
+	 * @return {void}
+	 */
+	recordPollOutcome: function (succeeded, active) {
+		// A failure only grows the error streak; the quiet streak waits for real answers.
+		if (!succeeded) {
+			kktwch.setSharedInt('kktwch_errors', Math.min(kktwch.getSharedInt('kktwch_errors') + 1, 10));
+			return;
+		}
+
+		kktwch.setSharedInt('kktwch_errors', 0);
+
+		// Anything new snaps back to full pace; otherwise count towards the idle steps.
+		var quiet = active ? 0 : Math.min(kktwch.getSharedInt('kktwch_quiet') + 1, kktwch.maxQuietPolls());
+		kktwch.setSharedInt('kktwch_quiet', quiet);
+	},
+
+	/**
+	 * Listen for the tab being shown or hidden, the page closing and user activity. Bound once.
+	 * @return {void}
+	 */
+	bindPollWakeups: function () {
+		if (kktwch._wakeupsBound) return;
+		kktwch._wakeupsBound = true;
+
+		document.addEventListener('visibilitychange', kktwch.onVisibilityChange);
+
+		// Unsaved read progress must not be lost when the page goes away.
+		window.addEventListener('pagehide', kktwch.flushViewportProgress);
+
+		// Any sign of the user ends an idle slowdown.
+		var activityEvents = ['pointerdown', 'keydown', 'scroll'];
+		activityEvents.forEach(function (name) {
+			window.addEventListener(name, kktwch.onUserActivity, { passive: true });
+		});
+	},
+
+	/**
+	 * Hidden: save read progress. Shown: return to full pace and catch up straight away.
+	 * @return {void}
+	 */
+	onVisibilityChange: function () {
+		if (document.hidden) {
+			kktwch.flushViewportProgress();
+			return;
+		}
+
+		kktwch.wakePolling();
+	},
+
+	/**
+	 * User activity ends an idle slowdown. Throttled, and a no-op at full pace.
+	 * @return {void}
+	 */
+	onUserActivity: function () {
+		var now = Date.now();
+		if (now - (kktwch._lastActivityCheck || 0) < kktwch.ACTIVITY_THROTTLE) return;
+		kktwch._lastActivityCheck = now;
+
+		// Already at full pace: nothing to wake.
+		if (kktwch.getSharedInt('kktwch_quiet') < kktwch.IDLE_STEP_POLLS) return;
+
+		kktwch.wakePolling();
+	},
+
+	/**
+	 * Reset the idle streak, poll now if the last poll is older than the new pace, and rearm.
+	 * @return {void}
+	 */
+	wakePolling: function () {
+		// Not started, or reset: leave it stopped.
+		if (!kktwch._pollingActive) return;
+
+		kktwch.setSharedInt('kktwch_quiet', 0);
+
+		// checkAllThreads' own lock skips this if another tab polled within the pace.
+		kktwch.checkAllThreads();
+		kktwch.scheduleNextPoll();
 	},
 
 	// Watched thread UIDs to ask the server about, capped to what the endpoint will answer
@@ -891,7 +1177,7 @@ const kktwch = { name: "KK Thread watcher",
 
 		var now = Date.now();
 		var lastPoll = parseInt(localStorage.getItem('kktwch_lastPoll') || '0', 10);
-		if (!force && now - lastPoll < kktwch.POLL_INTERVAL - 1000) return;
+		if (!force && now - lastPoll < kktwch.currentPollDelay() - 1000) return;
 		kkStore.set('kktwch_lastPoll', now);
 
 		// Mark the poll in flight and reflect it on the refresh button (spin + lock).
@@ -916,6 +1202,8 @@ const kktwch = { name: "KK Thread watcher",
 		// Tracks whether the poll reached the server and parsed, so a manual refresh knows
 		// whether to stop spinning or keep retrying.
 		var succeeded = false;
+		// Whether the poll brought anything new, for the idle slowdown.
+		var pollActive = false;
 
 		// POST so the whole watch list fits in one request, whatever its size.
 		return fetch(apiUrl, {
@@ -930,6 +1218,9 @@ const kktwch = { name: "KK Thread watcher",
 			.then(function (data) {
 				// A failed poll changes nothing and is retried on the next tick.
 				if (!data) return;
+
+				// Store read progress still waiting on its timer, so it isn't overwritten below.
+				kktwch.flushViewportProgress();
 
 				var watched = kktwch.getWatchedThreads();
 				var changed = false;
@@ -959,9 +1250,11 @@ const kktwch = { name: "KK Thread watcher",
 						var info = data.threads[threadUid];
 						var newPostCount = info.post_count;
 						var prevPostCount = entry.postCount || 0;
+						// Threads are resent unchanged (full syncs, stamps from an older client); only a real
+						// difference is saved and broadcast to the other tabs.
+						var entryBefore = JSON.stringify(entry);
 
 						entry.postCount = newPostCount;
-						entry.lastChecked = Date.now();
 
 						// Seed lastSeenCount on the first poll: everything present when the
 						// thread was watched counts as already read (the page only showed a
@@ -996,7 +1289,7 @@ const kktwch = { name: "KK Thread watcher",
 						// corrects an entry watched where the link on the page was relative
 						// (e.g. a cross-subdomain thread on the overboard, whose href the
 						// browser resolved against the board being read at the time).
-						if (typeof info.url === 'string' && info.url !== '') {
+						if (kktwch.safeUrl(info.url)) {
 							entry.url = info.url;
 						}
 						if (typeof info.label === 'string' && info.label !== '') {
@@ -1032,26 +1325,32 @@ const kktwch = { name: "KK Thread watcher",
 							quoteGrowth[threadUid] = true;
 						}
 
-						changed = true;
+						if (JSON.stringify(entry) !== entryBefore) {
+							entry.lastChecked = Date.now();
+							changed = true;
+						}
 					});
 				}
 
 				// New-thread alerts (independent of watched threads).
+				var hasNewThreads = false;
 				if (data.newThreads && typeof data.newThreads === 'object') {
+					hasNewThreads = Array.isArray(data.newThreads.items) && data.newThreads.items.length > 0;
 					kktwch.handleNewThreads(data.newThreads);
 				}
 
-				if (changed) {
-					kktwch.saveWatchedThreads(watched);
-					// Pick up any watched threads newly rendered on the page (e.g. an
-					// overboard reload) so their visibility is tracked too.
-					kktwch.observeIndexThreads();
-					// On index/overboard, a watched thread the user has scrolled into
-					// view is considered seen — bump lastSeenCount when the visible DOM
-					// actually contains the unread range. Run this BEFORE the
-					// notification check so a reply already read on the index doesn't ding.
-					kktwch.markVisibleThreadsAsRead();
+				if (changed) kktwch.saveWatchedThreads(watched);
 
+				// Pick up any watched threads newly rendered on the page (e.g. an
+				// overboard reload) so their visibility is tracked too.
+				kktwch.observeIndexThreads();
+				// On index/overboard, a watched thread the user has scrolled into
+				// view is considered seen — bump lastSeenCount when the visible DOM
+				// actually contains the unread range. Run this BEFORE the
+				// notification check so a reply already read on the index doesn't ding.
+				var markedRead = kktwch.markVisibleThreadsAsRead();
+
+				if (changed) {
 					// Send notifications for threads that grew this poll AND
 					// still have unread replies after the visibility check.
 					var watchedAfter = kktwch.getWatchedThreads();
@@ -1064,10 +1363,17 @@ const kktwch = { name: "KK Thread watcher",
 						}
 					});
 
-					kktwch.renderWatchList();
 					// A poll may have unwatched deleted threads — refresh their stars.
 					kktwch.syncStars();
 				}
+
+				if (changed || markedRead) kktwch.renderWatchList();
+
+				// A just-seeded thread can now take read progress made before the poll.
+				kktwch.commitViewportProgress();
+
+				// Anything new keeps the pace at 15s; a quiet poll counts towards slowing down.
+				pollActive = changed || markedRead || hasNewThreads;
 
 				// Refresh the title and top-link class on every poll cycle, even when
 				// nothing changed, so the button's color always reflects current state.
@@ -1089,6 +1395,8 @@ const kktwch = { name: "KK Thread watcher",
 				// Poll finished: release the in-tab lock. A pending manual refresh keeps the
 				// button spinning until a poll succeeds — clear it on success, retry on failure.
 				kktwch._pollInProgress = false;
+				// Sets the pace of the next poll in every tab.
+				kktwch.recordPollOutcome(succeeded, pollActive);
 				if (succeeded) kktwch.clearRefreshPending();
 				else kktwch.scheduleRefreshRetry();
 				kktwch.updateRefreshUi();
@@ -1212,14 +1520,37 @@ const kktwch = { name: "KK Thread watcher",
 
 	// True while viewing a single thread's page (the reply form carries a filled-in resto input).
 	onThreadPage: function () {
-		var restoInput = document.querySelector('input[name="resto"]');
-		return !!(restoInput && restoInput.value);
+		return kktwch.pageInfo().onThreadPage;
 	},
 
 	// UID of the thread whose page we're currently viewing, or null on the index/overboard.
 	currentThreadUid: function () {
-		if (!kktwch.onThreadPage()) return null;
-		return kktwch.threadUidOfElement(document.querySelector('.post.op'));
+		return kktwch.pageInfo().threadUid;
+	},
+
+	/**
+	 * Which thread page this is. A page never changes thread, so it's read once (after
+	 * parsing) and reused: the title and watch list ask once per watched thread.
+	 * @return {{onThreadPage: boolean, threadUid: ?string}}
+	 */
+	pageInfo: function () {
+		if (kktwch._pageInfo) return kktwch._pageInfo;
+
+		var info = kktwch.readPageInfo();
+		// Still parsing: the form may not be there yet, so don't remember the answer.
+		if (document.readyState !== 'loading') kktwch._pageInfo = info;
+		return info;
+	},
+
+	/**
+	 * Read the page's thread off the DOM.
+	 * @return {{onThreadPage: boolean, threadUid: ?string}}
+	 */
+	readPageInfo: function () {
+		var restoInput = document.querySelector('input[name="resto"]');
+		var onThreadPage = !!(restoInput && restoInput.value);
+		var threadUid = onThreadPage ? kktwch.threadUidOfElement(document.querySelector('.post.op')) : null;
+		return { onThreadPage: onThreadPage, threadUid: threadUid };
 	},
 
 	// Unread count as shown in the UI. The thread being read is left out, since its new
@@ -1235,7 +1566,8 @@ const kktwch = { name: "KK Thread watcher",
 	// (post elements have id "p{boardId}_{no}") so reading resumes where it left off.
 	// Otherwise link to the thread as captured at watch time.
 	buildThreadUrl: function (entry) {
-		var base = entry.url || '#';
+		// Stored urls can be planted by a sibling subdomain, so only http(s) is used
+		var base = kktwch.safeUrl(entry.url) || '#';
 		if (base === '#' || !entry.boardId) return base;
 
 		var anchorNo = null;
@@ -1250,6 +1582,28 @@ const kktwch = { name: "KK Thread watcher",
 		var hashIdx = base.indexOf('#');
 		if (hashIdx !== -1) base = base.slice(0, hashIdx);
 		return base + '#p' + entry.boardId + '_' + anchorNo;
+	},
+
+	// Return the url when it resolves to http: or https:, otherwise null.
+	// Guards every stored or fetched url before it becomes an href or a navigation.
+	safeUrl: function (value) {
+		// Only non-empty strings can be urls
+		if (typeof value !== 'string' || value === '') return null;
+
+		// Resolve against the page and check the scheme
+		try {
+			var protocol = new URL(value, location.href).protocol;
+			return (protocol === 'http:' || protocol === 'https:') ? value : null;
+		} catch (e) {
+			return null;
+		}
+	},
+
+	// Navigate to a url only when it passes safeUrl.
+	navigateSafe: function (value) {
+		// Drop anything that is not http(s)
+		var url = kktwch.safeUrl(value);
+		if (url) window.location.href = url;
 	},
 
 	// Max characters for a client-side label fallback; read from the server-emitted meta
@@ -1348,7 +1702,7 @@ const kktwch = { name: "KK Thread watcher",
 			});
 			notif.onclick = function () {
 				window.focus();
-				if (item.url) window.location.href = item.url;
+				kktwch.navigateSafe(item.url);
 				notif.close();
 			};
 		} catch (e) {}
@@ -1376,7 +1730,7 @@ const kktwch = { name: "KK Thread watcher",
 			});
 			notif.onclick = function () {
 				window.focus();
-				if (latest.url) window.location.href = latest.url;
+				kktwch.navigateSafe(latest.url);
 				notif.close();
 			};
 		} catch (e) {}
@@ -1406,7 +1760,7 @@ const kktwch = { name: "KK Thread watcher",
 
 					notif.onclick = function () {
 						window.focus();
-						if (entry.url) {
+						if (kktwch.safeUrl(entry.url)) {
 							window.location.href = kktwch.buildThreadUrl(entry);
 						}
 						notif.close();
@@ -1660,6 +2014,16 @@ const kktwch = { name: "KK Thread watcher",
 		var scrollTop = content.scrollTop;
 		list.innerHTML = '';
 
+		// One handler serves every row's link and buttons.
+		if (!list.dataset.twBound) {
+			list.dataset.twBound = '1';
+			list.addEventListener('click', kktwch.onWatchListClick);
+		}
+
+		// Tooltip suffix for closed threads, read once per render.
+		var closedMeta = document.querySelector('meta[name="threadWatcherClosedTitle"]');
+		var closedTitle = closedMeta ? closedMeta.content : null;
+
 		keys.forEach(function (threadUid) {
 			var entry = watched[threadUid];
 			var unread = kktwch.getDisplayUnreadCount(entry);
@@ -1669,26 +2033,26 @@ const kktwch = { name: "KK Thread watcher",
 			var displayName = kktwch.getDisplayName(entry);
 
 			var row = rowTpl.content.cloneNode(true);
+			var rowEl = row.querySelector('.threadWatcherEntry');
+			// The delegated click handler finds the thread from its row.
+			rowEl.dataset.threadUid = threadUid;
 
 			// Fill in the link. When there are unread replies and we know the first one,
 			// anchor the link directly to it so clicking jumps to where reading resumes.
 			var link = row.querySelector('.threadWatcherLink');
+			// buildThreadUrl falls back to '#' for an unsafe stored url
 			link.href = kktwch.buildThreadUrl(entry);
 			link.textContent = displayName;
 			link.title = displayName;
 			// A thread that can no longer be replied to stays listed, greyed out.
 			if (entry.closed) {
-				row.querySelector('.threadWatcherEntry').classList.add('threadWatcherEntryClosed');
-				var closedTitle = document.querySelector('meta[name="threadWatcherClosedTitle"]');
-				if (closedTitle) link.title = displayName + ' (' + closedTitle.content + ')';
+				rowEl.classList.add('threadWatcherEntryClosed');
+				if (closedTitle) link.title = displayName + ' (' + closedTitle + ')';
 			}
 			link.setAttribute('data-thread-uid', threadUid);
 			// Red when an unread reply quotes you, otherwise green when there are unread posts.
 			if (hasQuote) link.classList.add('twQuoted');
 			else if (hasUnread) link.classList.add('twUnread');
-			link.addEventListener('click', function () {
-				kktwch.markAsRead(threadUid);
-			});
 
 			// Fill in unread count
 			var unreadSpan = row.querySelector('.threadWatcherUnread');
@@ -1697,28 +2061,13 @@ const kktwch = { name: "KK Thread watcher",
 				unreadSpan.hidden = false;
 			}
 
-			// Wire up remove button
-			var removeBtn = row.querySelector('.threadWatcherRemove');
-			removeBtn.addEventListener('click', function (e) {
-				e.preventDefault();
-				kktwch.unwatchThread(threadUid);
-				kktwch.renderWatchList();
-				// Hollow out this thread's on-page star, if it's visible.
-				kktwch.syncStars();
-			});
-
-			// Wire up mark-as-read button. Show it whenever there's anything to clear —
+			// Show the mark-as-read button whenever there's anything to clear —
 			// either unread replies or an unread quote-to-you. These can diverge: viewing
 			// the posts (viewport / index visibility) clears the unread count but leaves
 			// the quote unseen, which would otherwise leave a red entry with no way to
 			// dismiss it.
-			var markReadBtn = row.querySelector('.threadWatcherMarkRead');
 			if (hasUnread || hasQuote) {
-				markReadBtn.hidden = false;
-				markReadBtn.addEventListener('click', function (e) {
-					e.preventDefault();
-					kktwch.markAsRead(threadUid);
-				});
+				row.querySelector('.threadWatcherMarkRead').hidden = false;
 			}
 
 			list.appendChild(row);
@@ -1727,6 +2076,49 @@ const kktwch = { name: "KK Thread watcher",
 		content.scrollTop = scrollTop;
 
 		kktwch.updatePageTitle();
+	},
+
+	/**
+	 * Delegated click handler for the watch list's links and buttons.
+	 * @param {MouseEvent} e The click.
+	 * @return {void}
+	 */
+	onWatchListClick: function (e) {
+		var control = e.target.closest('.threadWatcherLink, .threadWatcherRemove, .threadWatcherMarkRead');
+		if (!control) return;
+
+		var rowEl = control.closest('.threadWatcherEntry');
+		var threadUid = rowEl ? rowEl.dataset.threadUid : null;
+		if (!threadUid) return;
+
+		kktwch.handleWatchListAction(control, threadUid, e);
+	},
+
+	/**
+	 * Carry out one watch-list control's action.
+	 * @param {Element}    control   The link or button clicked.
+	 * @param {string}     threadUid The row's thread.
+	 * @param {MouseEvent} e         The click.
+	 * @return {void}
+	 */
+	handleWatchListAction: function (control, threadUid, e) {
+		// Following the link reads the thread; the browser still navigates.
+		if (control.classList.contains('threadWatcherLink')) {
+			kktwch.markAsRead(threadUid);
+			return;
+		}
+
+		e.preventDefault();
+
+		if (control.classList.contains('threadWatcherRemove')) {
+			kktwch.unwatchThread(threadUid);
+			kktwch.renderWatchList();
+			// Hollow out this thread's on-page star, if it's visible.
+			kktwch.syncStars();
+			return;
+		}
+
+		kktwch.markAsRead(threadUid);
 	},
 
 	/* --- Page Title --- */
@@ -1770,6 +2162,8 @@ if (typeof(KOKOJS) != "undefined") {
 		'kktwch_lastPoll',        // cross-tab poll lock
 		'kktwch_lastUpdated',     // last successful refresh time (for the "updated" label)
 		'kktwch_lastFull',        // last full sync time (ignoring per-thread stamps)
+		'kktwch_quiet',           // quiet polls in a row (idle slowdown)
+		'kktwch_errors',          // failed polls in a row (error backoff)
 		'kktwch_lastThreadSeen',  // new-thread high-water mark
 		'kktwch_lastDing',        // cross-tab audio-ding dedup
 		'threadWatcherNotifs',    // settings
@@ -1791,3 +2185,5 @@ if (typeof(KOKOJS) != "undefined") {
 	kkSetting.add({ key: "threadWatcherAutoWatch", label: "Auto-watch threads you reply to", store: twStore }, "Thread Watcher");
 	kkSetting.add({ key: "threadWatcherAutoWatchOwnThreads", label: "Auto-watch threads you make", store: twStore }, "Thread Watcher");
 } else { console.log("ERROR: KOKOJS not loaded!\nPlease load 'koko.js' before this script."); }
+// Lets node tests load the module without a browser.
+if (typeof module === 'object' && module.exports) module.exports = kktwch;

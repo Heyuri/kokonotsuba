@@ -38,6 +38,8 @@ class RouteTableTest extends TestCase {
 			'handleBoardRequests' => 'POST_ONLY',
 			'managePosts' => 'ON_POST',
 			'rebuild' => 'POST_ONLY',
+			'regist' => 'SAME_ORIGIN',
+			'usrdel' => 'SAME_ORIGIN',
 		], $rules);
 	}
 

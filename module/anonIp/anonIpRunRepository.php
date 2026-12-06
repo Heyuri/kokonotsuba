@@ -4,6 +4,8 @@ namespace Kokonotsuba\Modules\anonIp;
 
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
+use Kokonotsuba\database\query\queryBuilder;
+use Kokonotsuba\database\query\sql;
 
 /**
  * The ledger of anonymization runs.
@@ -42,22 +44,27 @@ class anonIpRunRepository extends baseRepository {
 	 * @return int|null The new run's id, or null when a run is not due.
 	 */
 	public function claimScheduledRun(string $notBefore, ?int $olderThanDays): ?int {
-		$inserted = $this->queryAffected(
-			"INSERT INTO {$this->table} (older_than_days, trigger_source, dispatched_at)
-			 SELECT :older_than_days, :trigger_source, :dispatched_at
-			 FROM DUAL
-			 WHERE NOT EXISTS (
-			     SELECT 1 FROM {$this->table} WHERE dispatched_at >= :not_before
-			 )",
-			[
-				':older_than_days' => $olderThanDays,
-				':trigger_source' => self::TRIGGER_SCHEDULED,
-				':dispatched_at' => $this->now(),
-				':not_before' => $notBefore,
-			]
-		);
+		// the new row, written only while no run blocks it
+		$claim = $this->selectWithoutTable()
+			->select(sql::value($olderThanDays), sql::value(self::TRIGGER_SCHEDULED), sql::value($this->now()))
+			->whereNotExists($this->runsSince($notBefore));
+
+		// insert-select: zero rows when a run already went
+		$inserted = $this->from()->insertFrom(['older_than_days', 'trigger_source', 'dispatched_at'], $claim);
 
 		return $inserted === 1 ? (int) $this->lastInsertId() : null;
+	}
+
+	/**
+	 * Runs dispatched at or after the cutoff.
+	 *
+	 * @param string $notBefore Cutoff, 'Y-m-d H:i:s' on PHP's clock.
+	 * @return queryBuilder
+	 */
+	private function runsSince(string $notBefore): queryBuilder {
+		return $this->from()
+			->select(sql::value(1))
+			->where('dispatched_at', '>=', $notBefore);
 	}
 
 	/**
@@ -103,9 +110,12 @@ class anonIpRunRepository extends baseRepository {
 
 	/** The most recent run, or null when the anonymizer has never been run. */
 	public function getLastRun(): ?array {
-		$row = $this->queryOne(
-			"SELECT * FROM {$this->table} ORDER BY dispatched_at DESC, id DESC LIMIT 1"
-		);
+		// newest dispatch, id breaking ties
+		$row = $this->from()
+			->orderBy('dispatched_at', 'DESC')
+			->orderBy('id', 'DESC')
+			->limit(1)
+			->first();
 
 		return $row === false ? null : $row;
 	}

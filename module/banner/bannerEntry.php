@@ -2,6 +2,8 @@
 
 namespace Kokonotsuba\Modules\banner;
 
+require_once __DIR__ . '/bannerLib.php';
+
 use Kokonotsuba\post\helper\postDateFormatter;
 
 use function Puchiko\strings\sanitizeStr;
@@ -24,7 +26,7 @@ class bannerEntry {
 	private function commonRow(string $serveImageUrl, bannerPreset $preset, postDateFormatter $formatter): array {
 		return [
 			'{$DATE}' => $this->getDisplayDate($formatter),
-			'{$LINK}' => $this->link ? sanitizeStr($this->link) : '#',
+			'{$LINK}' => bannerLinkHref($this->link),
 			'{$IMAGE_URL}' => sanitizeStr($serveImageUrl . '&file=' . urlencode($this->banner_file_name)),
 			'{$PRESET}' => sanitizeStr($this->preset),
 			'{$PRESET_LABEL}' => sanitizeStr($preset->label()),

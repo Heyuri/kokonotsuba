@@ -4,6 +4,9 @@ namespace Kokonotsuba\log_in;
 
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
+use Kokonotsuba\database\query\conditionGroup;
+use Kokonotsuba\database\query\sql;
+use Kokonotsuba\database\query\sqlExpr;
 
 /**
  * Ledger of failed staff logins.
@@ -57,6 +60,56 @@ class loginAttemptRepository extends baseRepository {
 	}
 
 	/**
+	 * Count still-counting failures against an account inside the window: every failure typed as
+	 * this username, and every failure that resolved to the account under any spelling the
+	 * database collation folds onto it (so 'ádmin' shares 'admin''s counter).
+	 *
+	 * @param string   $username      Username as typed.
+	 * @param int|null $accountId     Account the username resolved to, null when none.
+	 * @param int      $windowSeconds How far back to look.
+	 * @return array{count:int, secondsSinceLast:?int}
+	 */
+	public function failureStatsForAccount(string $username, ?int $accountId, int $windowSeconds): array {
+		return $this->failureStatsMatching($this->accountMatch($username, $accountId), $windowSeconds);
+	}
+
+	/**
+	 * After a successful login, the account's failures stop counting, from every address. The IP's
+	 * failures against other accounts keep counting, so logging in to one account does not reset
+	 * a spray against the rest.
+	 *
+	 * @param string $username  Username as typed.
+	 * @param int    $accountId Account that authenticated.
+	 * @return void
+	 */
+	public function clearCountedForLogin(string $username, int $accountId): void {
+		// every failure against the account, from any address
+		$this->from()
+			->whereExpr($this->accountMatch($username, $accountId))
+			->where('counted', 1)
+			->update(['counted' => 0]);
+	}
+
+	/**
+	 * (username_key = key OR account_id = id): the failures that count against one account.
+	 *
+	 * @param string   $username  Username as typed.
+	 * @param int|null $accountId Resolved account, null when none.
+	 * @return conditionGroup
+	 */
+	private function accountMatch(string $username, ?int $accountId): conditionGroup {
+		// as typed, case folded
+		$match = (new conditionGroup())->where('username_key', $this->normalizeUsername($username));
+
+		// any spelling that reached the account
+		if ($accountId !== null) {
+			$match->orWhere('account_id', $accountId);
+		}
+
+		return $match;
+	}
+
+	/**
 	 * Count still-counting failures from an IP inside the window, across every username it tried.
 	 *
 	 * @param string $ip            Client IP.
@@ -94,12 +147,14 @@ class loginAttemptRepository extends baseRepository {
 	 * @return array{count:int, addresses:int, lastAttempt:?string}
 	 */
 	public function pendingWarningForAccount(int $accountId): array {
-		$row = $this->queryOne(
-			"SELECT COUNT(*) AS failures, COUNT(DISTINCT ip) AS addresses, MAX(attempted_at) AS last_attempt
-			 FROM {$this->table}
-			 WHERE account_id = :account_id AND notified = 0",
-			[':account_id' => $accountId]
-		);
+		// totals over the account's unwarned failures
+		$row = $this->from()
+			->selectAs(sql::count(), 'failures')
+			->selectAs(sql::countDistinct('ip'), 'addresses')
+			->selectAs(sql::max('attempted_at'), 'last_attempt')
+			->where('account_id', $accountId)
+			->where('notified', 0)
+			->first();
 
 		return [
 			'count' => (int)($row['failures'] ?? 0),
@@ -115,10 +170,11 @@ class loginAttemptRepository extends baseRepository {
 	 * @return void
 	 */
 	public function markNotifiedForAccount(int $accountId): void {
-		$this->query(
-			"UPDATE {$this->table} SET notified = 1 WHERE account_id = :account_id AND notified = 0",
-			[':account_id' => $accountId]
-		);
+		// flag the outstanding rows
+		$this->from()
+			->where('account_id', $accountId)
+			->where('notified', 0)
+			->update(['notified' => 1]);
 	}
 
 	/**
@@ -130,8 +186,10 @@ class loginAttemptRepository extends baseRepository {
 	public function pruneOlderThan(int $retentionDays): void {
 		$days = max(1, $retentionDays);
 
-		// Interval literals cannot be bound as parameters; $days is an int, never request data.
-		$this->query("DELETE FROM {$this->table} WHERE attempted_at < (NOW() - INTERVAL {$days} DAY)");
+		// rows older than the cutoff
+		$this->from()
+			->where('attempted_at', '<', $this->nowMinus($days, 'DAY'))
+			->delete();
 	}
 
 	/**
@@ -141,15 +199,28 @@ class loginAttemptRepository extends baseRepository {
 	 * @return array{count:int, secondsSinceLast:?int}
 	 */
 	private function failureStats(string $column, string $value, int $windowSeconds): array {
+		return $this->failureStatsMatching((new conditionGroup())->where($column, $value), $windowSeconds);
+	}
+
+	/**
+	 * @param conditionGroup $who           Which failures to count.
+	 * @param int            $windowSeconds How far back to look.
+	 * @return array{count:int, secondsSinceLast:?int}
+	 */
+	private function failureStatsMatching(conditionGroup $who, int $windowSeconds): array {
 		$seconds = max(1, $windowSeconds);
 
-		// As above: the interval bound is an int from config, and the column name is a literal.
-		$row = $this->queryOne(
-			"SELECT COUNT(*) AS failures, TIMESTAMPDIFF(SECOND, MAX(attempted_at), NOW()) AS seconds_since_last
-			 FROM {$this->table}
-			 WHERE {$column} = :value AND counted = 1 AND attempted_at > (NOW() - INTERVAL {$seconds} SECOND)",
-			[':value' => $value]
-		);
+		// seconds between the latest failure and now
+		$sinceLast = sql::fn('TIMESTAMPDIFF', sql::keyword('SECOND'), sql::max('attempted_at'), sql::now());
+
+		// still-counting failures inside the window
+		$row = $this->from()
+			->selectAs(sql::count(), 'failures')
+			->selectAs($sinceLast, 'seconds_since_last')
+			->whereExpr($who)
+			->where('counted', 1)
+			->where('attempted_at', '>', $this->nowMinus($seconds, 'SECOND'))
+			->first();
 
 		return [
 			'count' => (int)($row['failures'] ?? 0),
@@ -157,6 +228,17 @@ class loginAttemptRepository extends baseRepository {
 				? (int)$row['seconds_since_last']
 				: null,
 		];
+	}
+
+	/**
+	 * NOW() minus an interval, measured on the database clock.
+	 *
+	 * @param int    $amount Interval length.
+	 * @param string $unit   Interval unit keyword (DAY, SECOND...).
+	 * @return sqlExpr
+	 */
+	private function nowMinus(int $amount, string $unit): sqlExpr {
+		return sql::op(sql::now(), '-', sql::interval($amount, $unit));
 	}
 
 	/** Fold a username to its lookup key so case variants share one lockout counter. */

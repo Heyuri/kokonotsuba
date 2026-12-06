@@ -4,9 +4,11 @@ namespace Kokonotsuba\Modules\report;
 
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
+use Kokonotsuba\database\query\conditionGroup;
+use Kokonotsuba\database\query\funcExpr;
+use Kokonotsuba\database\query\queryBuilder;
+use Kokonotsuba\database\query\sql;
 use Kokonotsuba\ip\ipAnonymizer;
-
-use function Kokonotsuba\libraries\pdoPlaceholdersForIn;
 
 /**
  * Repository for user-filed post reports and the per-staff read receipts attached to them.
@@ -29,21 +31,37 @@ class reportRepository extends baseRepository {
 	}
 
 	/**
-	 * SELECT ... FROM for a report row enriched with the data every view needs: the actioning
-	 * staff member's username, the reported post's number, and the board's title.
+	 * Report rows enriched with the data every view needs: the actioning staff member's
+	 * username, the reported post's number, and the board's title.
+	 *
+	 * @return queryBuilder Builder on the report table aliased "r".
 	 */
-	private function baseSelect(): string {
-		return "
-			SELECT
-				r.*,
-				a.username AS actioned_by_username,
-				p.no AS post_number,
-				p.host AS post_ip,
-				b.board_title AS board_title
-			FROM {$this->table} r
-			LEFT JOIN {$this->accountTable} a ON a.id = r.actioned_by
-			LEFT JOIN {$this->postTable} p ON p.post_uid = r.post_uid
-			LEFT JOIN {$this->boardTable} b ON b.board_uid = r.board_uid";
+	private function enrichedReports(): queryBuilder {
+		// report columns plus the joined display fields
+		$query = $this->from($this->table, 'r')
+			->select('r.*')
+			->selectAs('a.username', 'actioned_by_username')
+			->selectAs('p.no', 'post_number')
+			->selectAs('p.host', 'post_ip')
+			->selectAs('b.board_title', 'board_title');
+
+		// staff account, post and board lookups
+		$query->leftJoin($this->accountTable, 'a', 'a.id', '=', 'r.actioned_by');
+
+		return $this->joinPostAndBoard($query);
+	}
+
+	/**
+	 * Left join the reported post ("p") and its board ("b") onto a builder over reports "r".
+	 *
+	 * @param queryBuilder $query Builder on the report table aliased "r".
+	 * @return queryBuilder The same builder.
+	 */
+	private function joinPostAndBoard(queryBuilder $query): queryBuilder {
+		// post number and board title
+		return $query
+			->leftJoin($this->postTable, 'p', 'p.post_uid', '=', 'r.post_uid')
+			->leftJoin($this->boardTable, 'b', 'b.board_uid', '=', 'r.board_uid');
 	}
 
 	/**
@@ -56,15 +74,14 @@ class reportRepository extends baseRepository {
 	 * @return int The new report's id.
 	 */
 	public function insertReport(int $postUid, int $boardUid, string $ip, ?string $reason): int {
-		$this->insert([
+		// the insert returns the new id
+		return (int) $this->from()->insert([
 			'post_uid' => $postUid,
 			'board_uid' => $boardUid,
 			'reporter_ip' => $ip,
 			'reporter_reason' => $reason,
 			'status' => reportStatus::PENDING->value,
 		]);
-
-		return (int) $this->lastInsertId();
 	}
 
 	/**
@@ -72,13 +89,14 @@ class reportRepository extends baseRepository {
 	 * anonymization holds the raw address and the same row afterwards holds the hash. Every
 	 * lookup by reporter IP has to accept both forms or it silently stops matching.
 	 *
-	 * Falls back to the address itself when no salt is configured: nothing has been anonymized
-	 * in that case, so the second half of the IN () is simply a duplicate.
+	 * Only the raw address when no salt is configured: nothing has been anonymized then.
+	 *
+	 * @param string $ip Reporter IP address.
+	 * @return array Stored forms to match with IN ().
 	 */
-	private function ipHash(string $ip): string {
-		$forms = ipAnonymizer::fromSettings()->storedForms($ip);
-
-		return end($forms);
+	private function ipForms(string $ip): array {
+		// raw address and, when salted, its hash
+		return ipAnonymizer::fromSettings()->storedForms($ip);
 	}
 
 	/**
@@ -86,49 +104,42 @@ class reportRepository extends baseRepository {
 	 * Used to keep the queue free of the same person reporting the same post repeatedly.
 	 */
 	public function hasPendingReportFromIp(int $postUid, string $ip): bool {
-		return $this->count(
-			'post_uid = :post_uid AND reporter_ip IN (:reporter_ip, :reporter_ip_hash) AND status = :status',
-			[
-				':post_uid' => $postUid,
-				':reporter_ip' => $ip,
-				':reporter_ip_hash' => $this->ipHash($ip),
-				':status' => reportStatus::PENDING->value,
-			]
-		) > 0;
+		// a pending report on this post from either stored IP form
+		return $this->from()
+			->where('post_uid', $postUid)
+			->whereIn('reporter_ip', $this->ipForms($ip))
+			->where('status', reportStatus::PENDING->value)
+			->exists();
 	}
 
 	/** Fetch one report by id, or null when it doesn't exist. */
 	public function getReportById(int $reportId): ?array {
-		$query = $this->baseSelect() . " WHERE r.report_id = :report_id";
-		$row = $this->queryOne($query, [':report_id' => $reportId]);
+		// one enriched report row
+		$row = $this->enrichedReports()->where('r.report_id', $reportId)->first();
 
 		return $row === false ? null : $row;
 	}
 
 	/**
-	 * Build the WHERE clause and bound parameters shared by the paged queue and its counter.
+	 * Apply the filters shared by the paged queue and its counter.
 	 *
-	 * @param int|null $status   Restrict to one reportStatus value, or null for any.
-	 * @param int|null $boardUid Restrict to one board, or null for every board.
-	 * @return array{0: string, 1: array} SQL fragment (may be empty) and its parameters.
+	 * @param queryBuilder $query    Builder on the report table aliased "r".
+	 * @param int|null     $status   Restrict to one reportStatus value, or null for any.
+	 * @param int|null     $boardUid Restrict to one board, or null for every board.
+	 * @return queryBuilder The same builder.
 	 */
-	private function buildReportFilters(?int $status, ?int $boardUid): array {
-		$conditions = [];
-		$params = [];
-
+	private function applyReportFilters(queryBuilder $query, ?int $status, ?int $boardUid): queryBuilder {
+		// one status only
 		if ($status !== null) {
-			$conditions[] = 'r.status = :status';
-			$params[':status'] = $status;
+			$query->where('r.status', $status);
 		}
 
+		// one board only
 		if ($boardUid !== null) {
-			$conditions[] = 'r.board_uid = :board_uid';
-			$params[':board_uid'] = $boardUid;
+			$query->where('r.board_uid', $boardUid);
 		}
 
-		$where = empty($conditions) ? '' : ' WHERE ' . implode(' AND ', $conditions);
-
-		return [$where, $params];
+		return $query;
 	}
 
 	/**
@@ -137,53 +148,55 @@ class reportRepository extends baseRepository {
 	 * @return array Report rows.
 	 */
 	public function getReportsPaged(int $limit, int $offset, ?int $status = null, ?int $boardUid = null): array {
-		[$where, $params] = $this->buildReportFilters($status, $boardUid);
+		// filtered queue, newest first
+		$query = $this->applyReportFilters($this->enrichedReports(), $status, $boardUid);
 
-		$query = $this->baseSelect() . $where . " ORDER BY r.date_reported DESC, r.report_id DESC";
-		$this->paginate($query, $params, $limit, $offset);
-
-		return $this->queryAll($query, $params);
+		return $query
+			->orderBy('r.date_reported', 'DESC')
+			->orderBy('r.report_id', 'DESC')
+			->limit($limit, $offset)
+			->get();
 	}
 
 	/** Total number of reports matching the same filters as getReportsPaged(). */
 	public function countReports(?int $status = null, ?int $boardUid = null): int {
-		[$where, $params] = $this->buildReportFilters($status, $boardUid);
-
-		// buildReportFilters() prefixes columns with the "r" alias used by baseSelect(),
-		// so alias the table here too rather than hand-rolling a second filter builder.
-		$query = "SELECT COUNT(*) FROM {$this->table} r" . $where;
-
-		return (int) $this->queryValue($query, $params);
+		// same filters on the bare report table
+		return $this->applyReportFilters($this->from($this->table, 'r'), $status, $boardUid)->count();
 	}
 
 	/** Every report filed against a post, newest first. */
 	public function getReportsForPost(int $postUid): array {
-		$query = $this->baseSelect() . " WHERE r.post_uid = :post_uid ORDER BY r.date_reported DESC";
-
-		return $this->queryAll($query, [':post_uid' => $postUid]);
+		// enriched rows for one post
+		return $this->enrichedReports()
+			->where('r.post_uid', $postUid)
+			->orderBy('r.date_reported', 'DESC')
+			->get();
 	}
 
 	/** Ids of the still-pending reports on a post. */
 	public function getPendingReportIdsForPost(int $postUid): array {
-		$query = "SELECT report_id FROM {$this->table} WHERE post_uid = :post_uid AND status = :status";
-		$rows = $this->queryAll($query, [':post_uid' => $postUid, ':status' => reportStatus::PENDING->value]);
+		// pending ids for one post
+		$ids = $this->pendingReportIds()->where('post_uid', $postUid)->pluck();
 
-		return array_map(static fn(array $row): int => (int) $row['report_id'], $rows);
+		return array_map('intval', $ids);
 	}
 
 	/** Ids of the still-pending reports filed from an IP. */
 	public function getPendingReportIdsForIp(string $ip): array {
-		$query = "
-			SELECT report_id FROM {$this->table}
-			WHERE reporter_ip IN (:reporter_ip, :reporter_ip_hash) AND status = :status";
+		// pending ids from either stored IP form
+		$ids = $this->pendingReportIds()->whereIn('reporter_ip', $this->ipForms($ip))->pluck();
 
-		$rows = $this->queryAll($query, [
-			':reporter_ip' => $ip,
-			':reporter_ip_hash' => $this->ipHash($ip),
-			':status' => reportStatus::PENDING->value,
-		]);
+		return array_map('intval', $ids);
+	}
 
-		return array_map(static fn(array $row): int => (int) $row['report_id'], $rows);
+	/**
+	 * Builder selecting the ids of pending reports.
+	 *
+	 * @return queryBuilder
+	 */
+	private function pendingReportIds(): queryBuilder {
+		// report_id of every pending row
+		return $this->from()->select('report_id')->where('status', reportStatus::PENDING->value);
 	}
 
 	/**
@@ -206,35 +219,32 @@ class reportRepository extends baseRepository {
 			return;
 		}
 
-		$reportIds = array_map('intval', $reportIds);
-		$placeholders = pdoPlaceholdersForIn($reportIds);
-
-		$query = "
-			UPDATE {$this->table}
-			SET status = ?, actioned_by = ?, actioned_at = NOW(), public_reason = ?, private_reason = ?
-			WHERE report_id IN $placeholders";
-
-		$params = array_merge([$status, $accountId, $publicReason, $privateReason], $reportIds);
-
-		$this->query($query, $params);
+		// stamp the decision on every listed report
+		$this->from()
+			->whereIn('report_id', array_map('intval', $reportIds))
+			->update([
+				'status' => $status,
+				'actioned_by' => $accountId,
+				'actioned_at' => sql::now(),
+				'public_reason' => $publicReason,
+				'private_reason' => $privateReason,
+			]);
 	}
 
 	/** A page of the reports filed from one IP, newest first. */
 	public function getReportsByIp(string $ip, int $limit, int $offset): array {
-		$query = $this->baseSelect()
-			. " WHERE r.reporter_ip IN (:reporter_ip, :reporter_ip_hash) ORDER BY r.date_reported DESC";
-		$params = [':reporter_ip' => $ip, ':reporter_ip_hash' => $this->ipHash($ip)];
-		$this->paginate($query, $params, $limit, $offset);
-
-		return $this->queryAll($query, $params);
+		// enriched rows from either stored IP form
+		return $this->enrichedReports()
+			->whereIn('r.reporter_ip', $this->ipForms($ip))
+			->orderBy('r.date_reported', 'DESC')
+			->limit($limit, $offset)
+			->get();
 	}
 
 	/** Total reports filed from one IP. */
 	public function countReportsByIp(string $ip): int {
-		return $this->count(
-			'reporter_ip IN (:reporter_ip, :reporter_ip_hash)',
-			[':reporter_ip' => $ip, ':reporter_ip_hash' => $this->ipHash($ip)]
-		);
+		// rows from either stored IP form
+		return $this->from()->whereIn('reporter_ip', $this->ipForms($ip))->count();
 	}
 
 	/**
@@ -242,61 +252,66 @@ class reportRepository extends baseRepository {
 	 * most recently reported post first.
 	 */
 	public function getReportedPostsPaged(int $limit, int $offset): array {
-		$query = "
-			SELECT
-				r.post_uid,
-				r.board_uid,
-				b.board_title AS board_title,
-				p.no AS post_number,
-				COUNT(*) AS report_count,
-				SUM(r.status = :pending) AS pending_count,
-				SUM(r.status = :approved) AS approved_count,
-				SUM(r.status = :dismissed) AS dismissed_count,
-				MAX(r.date_reported) AS last_reported
-			FROM {$this->table} r
-			LEFT JOIN {$this->postTable} p ON p.post_uid = r.post_uid
-			LEFT JOIN {$this->boardTable} b ON b.board_uid = r.board_uid
-			GROUP BY r.post_uid, r.board_uid, b.board_title, p.no
-			ORDER BY last_reported DESC";
+		// one row per reported post
+		$query = $this->from($this->table, 'r')
+			->select('r.post_uid', 'r.board_uid')
+			->selectAs('b.board_title', 'board_title')
+			->selectAs('p.no', 'post_number');
 
-		$params = [
-			':pending' => reportStatus::PENDING->value,
-			':approved' => reportStatus::APPROVED->value,
-			':dismissed' => reportStatus::DISMISSED->value,
-		];
+		// tallies and recency
+		$this->selectStatusTallies($query, 'r.status')
+			->selectAs(sql::max('r.date_reported'), 'last_reported');
 
-		$this->paginate($query, $params, $limit, $offset);
-
-		return $this->queryAll($query, $params);
+		return $this->joinPostAndBoard($query)
+			->groupBy('r.post_uid', 'r.board_uid', 'b.board_title', 'p.no')
+			->orderBy('last_reported', 'DESC')
+			->limit($limit, $offset)
+			->get();
 	}
 
 	/** Number of distinct posts that have ever been reported. */
 	public function countReportedPosts(): int {
-		return (int) $this->queryValue("SELECT COUNT(DISTINCT post_uid) FROM {$this->table}");
+		// distinct reported post uids
+		return (int) $this->from()->selectAs(sql::countDistinct('post_uid'), 'post_count')->value();
 	}
 
 	/**
-	 * Total and per-status tallies over whatever subset the WHERE fragment selects.
+	 * Add report_count and the per-status tallies to a select list.
 	 *
-	 * @param string $where  SQL condition without the WHERE keyword.
-	 * @param array  $params Parameters for that condition.
+	 * @param queryBuilder $query        Builder to extend.
+	 * @param string       $statusColumn Status column reference.
+	 * @return queryBuilder The same builder.
+	 */
+	private function selectStatusTallies(queryBuilder $query, string $statusColumn): queryBuilder {
+		// total, then one SUM per status
+		return $query
+			->selectAs(sql::count(), 'report_count')
+			->selectAs($this->statusTally($statusColumn, reportStatus::PENDING), 'pending_count')
+			->selectAs($this->statusTally($statusColumn, reportStatus::APPROVED), 'approved_count')
+			->selectAs($this->statusTally($statusColumn, reportStatus::DISMISSED), 'dismissed_count');
+	}
+
+	/**
+	 * SUM(status = value): how many rows hold one status.
+	 *
+	 * @param string       $statusColumn Status column reference.
+	 * @param reportStatus $status       Status to count.
+	 * @return funcExpr
+	 */
+	private function statusTally(string $statusColumn, reportStatus $status): funcExpr {
+		// boolean comparison summed per group
+		return sql::sum(sql::op($statusColumn, '=', sql::value($status->value)));
+	}
+
+	/**
+	 * Total and per-status tallies over whatever subset the filtered builder selects.
+	 *
+	 * @param queryBuilder $query Builder on the report table with its filters applied.
 	 * @return array{report_count: int, pending_count: int, approved_count: int, dismissed_count: int}
 	 */
-	private function getStatsWhere(string $where, array $params): array {
-		$query = "
-			SELECT
-				COUNT(*) AS report_count,
-				SUM(status = :pending) AS pending_count,
-				SUM(status = :approved) AS approved_count,
-				SUM(status = :dismissed) AS dismissed_count
-			FROM {$this->table}
-			WHERE {$where}";
-
-		$row = $this->queryOne($query, $params + [
-			':pending' => reportStatus::PENDING->value,
-			':approved' => reportStatus::APPROVED->value,
-			':dismissed' => reportStatus::DISMISSED->value,
-		]);
+	private function getStats(queryBuilder $query): array {
+		// one aggregate row
+		$row = $this->selectStatusTallies($query, 'status')->first();
 
 		return [
 			'report_count' => (int) ($row['report_count'] ?? 0),
@@ -308,15 +323,14 @@ class reportRepository extends baseRepository {
 
 	/** Report tallies for a single post: total, and a breakdown by status. */
 	public function getPostReportStats(int $postUid): array {
-		return $this->getStatsWhere('post_uid = :post_uid', [':post_uid' => $postUid]);
+		// tallies for one post
+		return $this->getStats($this->from()->where('post_uid', $postUid));
 	}
 
 	/** Report tallies for everything filed from one IP. */
 	public function getIpReportStats(string $ip): array {
-		return $this->getStatsWhere(
-			'reporter_ip IN (:reporter_ip, :reporter_ip_hash)',
-			[':reporter_ip' => $ip, ':reporter_ip_hash' => $this->ipHash($ip)]
-		);
+		// tallies for either stored IP form
+		return $this->getStats($this->from()->whereIn('reporter_ip', $this->ipForms($ip)));
 	}
 
 	// ─── Read receipts ────────────────────────────────────────────
@@ -326,16 +340,38 @@ class reportRepository extends baseRepository {
 	 * Only pending reports count — an already-actioned report is not something to chase.
 	 */
 	public function countUnreadForAccount(int $accountId): int {
-		$query = "
-			SELECT COUNT(*)
-			FROM {$this->table} r
-			LEFT JOIN {$this->reportReadTable} rr ON rr.report_id = r.report_id AND rr.account_id = :account_id
-			WHERE r.status = :status AND rr.id IS NULL";
+		// pending reports without a receipt
+		return $this->unreadPendingReports($accountId)->count();
+	}
 
-		return (int) $this->queryValue($query, [
-			':account_id' => $accountId,
-			':status' => reportStatus::PENDING->value,
-		]);
+	/**
+	 * Pending reports (aliased "r") that this account has no read receipt for.
+	 *
+	 * @param int $accountId Staff account id.
+	 * @return queryBuilder
+	 */
+	private function unreadPendingReports(int $accountId): queryBuilder {
+		// receipt join scoped to this account
+		$query = $this->from($this->table, 'r')
+			->leftJoin($this->reportReadTable, 'rr', $this->receiptJoin($accountId));
+
+		// pending and unmatched
+		return $query
+			->where('r.status', reportStatus::PENDING->value)
+			->whereNull('rr.id');
+	}
+
+	/**
+	 * ON clause matching a report to this account's read receipt.
+	 *
+	 * @param int $accountId Staff account id.
+	 * @return callable Join condition builder.
+	 */
+	private function receiptJoin(int $accountId): callable {
+		// rr.report_id = r.report_id AND rr.account_id = :account
+		return static fn(conditionGroup $on): conditionGroup => $on
+			->whereColumn('rr.report_id', '=', 'r.report_id')
+			->where('rr.account_id', $accountId);
 	}
 
 	/**
@@ -345,29 +381,18 @@ class reportRepository extends baseRepository {
 	 * @param string $since SQL datetime string; reports older than this are ignored.
 	 */
 	public function getUnreadForAccountSince(int $accountId, string $since, int $limit): array {
-		$query = "
-			SELECT
-				r.report_id,
-				r.post_uid,
-				r.board_uid,
-				r.reporter_reason,
-				r.date_reported,
-				p.no AS post_number,
-				b.board_title AS board_title
-			FROM {$this->table} r
-			LEFT JOIN {$this->reportReadTable} rr ON rr.report_id = r.report_id AND rr.account_id = :account_id
-			LEFT JOIN {$this->postTable} p ON p.post_uid = r.post_uid
-			LEFT JOIN {$this->boardTable} b ON b.board_uid = r.board_uid
-			WHERE r.status = :status AND rr.id IS NULL AND r.date_reported >= :since
-			ORDER BY r.date_reported DESC
-			LIMIT :limit";
+		// unread pending reports with their display fields
+		$query = $this->unreadPendingReports($accountId)
+			->select('r.report_id', 'r.post_uid', 'r.board_uid', 'r.reporter_reason', 'r.date_reported')
+			->selectAs('p.no', 'post_number')
+			->selectAs('b.board_title', 'board_title');
 
-		return $this->queryAll($query, [
-			':account_id' => $accountId,
-			':status' => reportStatus::PENDING->value,
-			':since' => $since,
-			':limit' => $limit,
-		]);
+		// recent ones, newest first
+		return $this->joinPostAndBoard($query)
+			->where('r.date_reported', '>=', $since)
+			->orderBy('r.date_reported', 'DESC')
+			->limit($limit)
+			->get();
 	}
 
 	/**
@@ -379,30 +404,47 @@ class reportRepository extends baseRepository {
 			return;
 		}
 
-		$reportIds = array_map('intval', $reportIds);
+		// one receipt row per report
+		$rows = $this->receiptRows(array_map('intval', $reportIds), $accountId);
 
-		$rowPlaceholders = implode(', ', array_fill(0, count($reportIds), '(?, ?)'));
+		// duplicates are skipped by the unique key
+		$this->from($this->reportReadTable)->ignore()->insertMany($rows);
+	}
 
-		$params = [];
+	/**
+	 * Receipt rows for a list of report ids.
+	 *
+	 * @param array $reportIds Report ids.
+	 * @param int   $accountId Staff account id.
+	 * @return array Rows of report_id and account_id.
+	 */
+	private function receiptRows(array $reportIds, int $accountId): array {
+		$rows = [];
+
+		// pair each id with the account
 		foreach ($reportIds as $reportId) {
-			$params[] = $reportId;
-			$params[] = $accountId;
+			$rows[] = ['report_id' => $reportId, 'account_id' => $accountId];
 		}
 
-		$query = "INSERT IGNORE INTO {$this->reportReadTable} (report_id, account_id) VALUES $rowPlaceholders";
-
-		$this->query($query, $params);
+		return $rows;
 	}
 
 	/** Mark every currently pending report as read for this account. */
 	public function markAllPendingRead(int $accountId): void {
-		$query = "
-			INSERT IGNORE INTO {$this->reportReadTable} (report_id, account_id)
-			SELECT r.report_id, :account_id FROM {$this->table} r WHERE r.status = :status";
+		// one INSERT ... SELECT, so no id list is read first or bound per row
+		$this->from($this->reportReadTable)
+			->ignore()
+			->insertFrom(['report_id', 'account_id'], $this->pendingReceiptRows($accountId));
+	}
 
-		$this->query($query, [
-			':account_id' => $accountId,
-			':status' => reportStatus::PENDING->value,
-		]);
+	/**
+	 * (report_id, account_id) for every pending report.
+	 *
+	 * @param int $accountId Reading account ID.
+	 * @return queryBuilder
+	 */
+	private function pendingReceiptRows(int $accountId): queryBuilder {
+		// pending report ids paired with the account
+		return $this->pendingReportIds()->selectAs(sql::value($accountId), 'account_id');
 	}
 }

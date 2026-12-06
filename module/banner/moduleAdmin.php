@@ -140,16 +140,8 @@ class moduleAdmin extends abstractModuleAdmin {
 			throw new BoardException(_T('banner_no_file'));
 		}
 
-		$link = null;
-		if ($preset->usesLink) {
-			$link = trim($request->getParameter('banner_link', 'POST', '') ?? '');
-			if ($link !== '' && !filter_var($link, FILTER_VALIDATE_URL)) {
-				throw new BoardException(_T('banner_invalid_link'));
-			}
-			if ($link === '') {
-				$link = null;
-			}
-		}
+		// the destination link, http(s) only
+		$link = readSubmittedBannerLink($request, $preset);
 
 		$this->bannerService->adminUploadBanner($preset, $file, $link);
 		$this->logAction("Uploaded {$preset->key} banner (auto-approved)", GLOBAL_BOARD_UID, bannerActionType::BANNERS);

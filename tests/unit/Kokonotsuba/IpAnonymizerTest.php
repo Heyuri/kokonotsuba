@@ -73,9 +73,16 @@ final class IpAnonymizerTest extends TestCase {
 		$this->assertFalse(ipAnonymizer::isAnonymized('0123456789abcdef0'), 'too long');
 	}
 
-	public function testSqlHelpersAgreeWithThePhpHash(): void {
+	public function testSqlExpressionsAgreeWithThePhpHash(): void {
 		// The SQL builds the same value MariaDB-side; both sides must use the same length.
-		$this->assertStringContains('LEFT(SHA2(CONCAT(:anon_salt, `host`), 512), 16)', ipAnonymizer::hashColumnSql('`host`'));
-		$this->assertStringContains("`host` NOT REGEXP '^[0-9a-f]{16}$'", ipAnonymizer::notAnonymizedSql('`host`'));
+		$binder = new \Kokonotsuba\database\query\sqlBinder();
+		$context = \Kokonotsuba\database\query\compileContext::shapeOnly($binder);
+
+		$hash = (new ipAnonymizer('salt'))->hashColumnExpr('host')->compile($context);
+		$pending = ipAnonymizer::notAnonymizedExpr('host')->compile($context);
+
+		$this->assertSame('LEFT(SHA2(CONCAT(:p0, `host`), 512), 16)', $hash);
+		$this->assertSame('(`host` NOT REGEXP :p1)', $pending);
+		$this->assertSame([':p0' => 'salt', ':p1' => '^[0-9a-f]{16}$'], $binder->params());
 	}
 }

@@ -6,6 +6,9 @@ require_once __DIR__ . '/anonIpTarget.php';
 
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
+use Kokonotsuba\database\query\queryBuilder;
+use Kokonotsuba\database\query\sql;
+use Kokonotsuba\database\query\sqlExpr;
 use Kokonotsuba\ip\ipAnonymizer;
 
 /**
@@ -32,82 +35,94 @@ class anonIpRepository extends baseRepository {
 	 * Rows in the target still holding an address, optionally limited to those older than
 	 * the cutoff.
 	 *
-	 * @param string|null $cutoff MySQL datetime (Y-m-d H:i:s), or null for every row.
+	 * @param anonIpTarget $target Column to inspect.
+	 * @param string|null  $cutoff MySQL datetime (Y-m-d H:i:s), or null for every row.
+	 * @return int
 	 */
 	public function countPending(anonIpTarget $target, ?string $cutoff): int {
-		[$where, $params] = $this->buildWhere($target, $cutoff);
-
-		return (int) $this->queryColumn(
-			"SELECT COUNT(*) FROM `{$target->table}` WHERE {$where}",
-			$params
-		);
+		return $this->pendingRows($target, $cutoff)->count();
 	}
 
 	/**
 	 * Anonymize the target, optionally limited to rows older than the cutoff.
 	 *
-	 * @param string|null $cutoff MySQL datetime (Y-m-d H:i:s), or null for every row.
+	 * @param anonIpTarget $target Column to rewrite.
+	 * @param string|null  $cutoff MySQL datetime (Y-m-d H:i:s), or null for every row.
 	 * @return int Rows changed.
 	 */
 	public function anonymize(anonIpTarget $target, ?string $cutoff): int {
-		[$where, $params] = $this->buildWhere($target, $cutoff);
+		// rows first, so an unageable target fails before the salt is checked
+		$rows = $this->pendingRows($target, $cutoff);
 
-		if ($target->mode === anonIpTarget::MODE_CLEAR) {
-			$set = "`{$target->ipColumn}` = :clear_to";
-			$params[':clear_to'] = $target->clearTo;
-		} else {
-			$set = "`{$target->ipColumn}` = " . ipAnonymizer::hashColumnSql("`{$target->ipColumn}`");
-			$params[':anon_salt'] = $this->anonymizer->requireSalt();
-		}
+		// the value written depends on the mode
+		$replacement = $target->mode === anonIpTarget::MODE_CLEAR
+			? sql::value($target->clearTo)
+			: $this->anonymizer->hashColumnExpr($target->ipColumn);
 
-		return $this->queryAffected(
-			"UPDATE `{$target->table}` SET {$set} WHERE {$where}",
-			$params
-		);
+		return $rows->update([$target->ipColumn => $replacement]);
 	}
 
 	/**
-	 * The WHERE shared by the count and the update: not already done, within the target's own
+	 * The rows shared by the count and the update: not already done, within the target's own
 	 * guard, and older than the cutoff when one was given.
 	 *
-	 * @return array{0: string, 1: array} SQL fragment and its bound parameters.
+	 * @param anonIpTarget $target Column being anonymized.
+	 * @param string|null  $cutoff MySQL datetime, or null for every row.
+	 * @return queryBuilder
 	 */
-	private function buildWhere(anonIpTarget $target, ?string $cutoff): array {
-		$column = "`{$target->ipColumn}`";
+	private function pendingRows(anonIpTarget $target, ?string $cutoff): queryBuilder {
+		$query = $this->from($target->table)->whereExpr($this->pendingCondition($target));
 
-		$clauses = [$this->pendingSql($target, $column)];
-		$params = [];
-
-		if ($target->mode === anonIpTarget::MODE_CLEAR && $target->clearTo !== null) {
-			$params[':clear_pending'] = $target->clearTo;
+		// the target's own restriction
+		if ($target->guard !== null) {
+			$query->whereExpr($target->guard);
 		}
 
-		if ($target->guardSql !== '') {
-			$clauses[] = "({$target->guardSql})";
-			$params += $target->guardParams;
-		}
-
+		// age limit
 		if ($cutoff !== null) {
-			if (!$target->canBeAged()) {
-				throw new \LogicException("Target '{$target->key}' cannot be filtered by age.");
-			}
-			$clauses[] = "({$target->cutoffSql})";
-			$params[':cutoff'] = $cutoff;
+			$this->applyCutoff($query, $target, $cutoff);
 		}
 
-		return [implode(' AND ', $clauses), $params];
+		return $query;
 	}
 
-	/** Rows this target has not dealt with yet. */
-	private function pendingSql(anonIpTarget $target, string $column): string {
-		if ($target->mode !== anonIpTarget::MODE_CLEAR) {
-			return ipAnonymizer::notAnonymizedSql($column);
+	/**
+	 * Limit the query to rows older than the cutoff.
+	 *
+	 * @param queryBuilder $query  Query on the target's table.
+	 * @param anonIpTarget $target Target being run.
+	 * @param string       $cutoff MySQL datetime.
+	 * @return void
+	 */
+	private function applyCutoff(queryBuilder $query, anonIpTarget $target, string $cutoff): void {
+		// a target without a date only goes in a full run
+		if (!$target->canBeAged()) {
+			throw new \LogicException("Target '{$target->key}' cannot be filtered by age.");
 		}
 
-		// A clear is done when the column already holds the value it writes. NULL never compares
-		// equal, so each cleared-to value needs its own test.
-		return $target->clearTo === null
-			? "{$column} IS NOT NULL"
-			: "({$column} IS NULL OR {$column} <> :clear_pending)";
+		$target->age->apply($query, $cutoff);
+	}
+
+	/**
+	 * Rows this target has not dealt with yet.
+	 *
+	 * @param anonIpTarget $target Target being run.
+	 * @return sqlExpr
+	 */
+	private function pendingCondition(anonIpTarget $target): sqlExpr {
+		$column = $target->ipColumn;
+
+		// hashed: anything not already a hash
+		if ($target->mode !== anonIpTarget::MODE_CLEAR) {
+			return ipAnonymizer::notAnonymizedExpr($column);
+		}
+
+		// cleared to NULL: NULL never compares equal, so it needs its own test
+		if ($target->clearTo === null) {
+			return sql::op($column, 'IS NOT', sql::keyword('NULL'));
+		}
+
+		// cleared to a value: anything else, NULL included
+		return sql::op(sql::op($column, 'IS', sql::keyword('NULL')), 'OR', sql::op($column, '<>', sql::value($target->clearTo)));
 	}
 }

@@ -339,6 +339,10 @@
 	padding: 0;             /* Remove padding */
 }
 
+.buttonLink:hover {
+	color: var(--color-fg-link-hover);
+}
+
 .alignLeft, .modPagePostContainer {
 	text-align: left;
 }

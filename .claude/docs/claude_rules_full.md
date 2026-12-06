@@ -14,7 +14,10 @@ here and in the subfolder `CLAUDE.md` files, which load only when you work in th
 - Roles, policies and login throttling: `code/Kokonotsuba/policy/CLAUDE.md`
 - Action log types and references: `code/Kokonotsuba/action_log/CLAUDE.md`
 - Rendering, i18n, overboard and the thread fragment cache: `code/Kokonotsuba/renderers/CLAUDE.md`
+- Thread fragment cache variants, stamps and invalidation: `code/Kokonotsuba/cache/thread_fragment/CLAUDE.md`
+- Thumbnailer backends and the retired Pixmicat! wrappers: `code/Kokonotsuba/thumb/CLAUDE.md`
 - IP anonymization details: `module/anonIp/CLAUDE.md`; debug bar: `module/debugBar/CLAUDE.md`
+- OP moderation (thread owners and the mods they appoint): `module/threadMod/CLAUDE.md`
 
 The sections below had no single home, so they stay here word for word.
 

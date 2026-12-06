@@ -5,7 +5,9 @@ namespace Kokonotsuba\post\attachment;
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
 
-use function Kokonotsuba\libraries\pdoPlaceholdersForIn;
+use Kokonotsuba\database\query\conditionGroup;
+use Kokonotsuba\database\query\queryBuilder;
+use Kokonotsuba\database\query\sql;
 
 /** Repository for post attachment file records. */
 class fileRepository extends baseRepository {
@@ -26,10 +28,10 @@ class fileRepository extends baseRepository {
 	 * @return fileEntry|false The hydrated fileEntry, or false if not found.
 	 */
 	public function getFileById(int $fileId): false|fileEntry {
-		$query = $this->buildBaseFileQuery();
-		$query .= " WHERE f.id = :file_id";
-		$fileEntry = $this->queryAsClass($query, [':file_id' => $fileId], '\Kokonotsuba\post\attachment\fileEntry');
-		return $fileEntry;
+		// one file by id
+		return $this->baseFileQuery()
+			->where('f.id', $fileId)
+			->firstAs(fileEntry::class);
 	}
 
 	/**
@@ -39,9 +41,10 @@ class fileRepository extends baseRepository {
 	 * @return fileEntry[]|false Array of hydrated fileEntry objects, or false if none found.
 	 */
 	public function getFilesForPost(int $postUid): false|array {
-		$query = $this->buildBaseFileQuery();
-		$query .= " WHERE f.post_uid = :post_uid";
-		return $this->queryAllAsClass($query, [':post_uid' => $postUid], '\Kokonotsuba\post\attachment\fileEntry');
+		// every file of the post
+		return $this->baseFileQuery()
+			->where('f.post_uid', $postUid)
+			->getAs(fileEntry::class);
 	}
 
 	/**
@@ -53,26 +56,55 @@ class fileRepository extends baseRepository {
 	 * @return fileEntry[]|false Array of hydrated fileEntry objects, or false if none found.
 	 */
 	public function getFilesForThread(string $threadUid, bool $excludeAlreadyDeleted = false): false|array {
-		$query = $this->buildBaseFileQuery();
-		$query .= " WHERE p.thread_uid = :thread_uid";
+		// every file of the thread
+		$query = $this->baseFileQuery()->where('p.thread_uid', $threadUid);
 
+		// skip files already under an open deletion
 		if ($excludeAlreadyDeleted) {
-			$query .= "
-				AND NOT EXISTS (
-					SELECT 1
-					FROM {$this->deletedPostsTable} dp1
-					WHERE dp1.open_flag = 1
-					AND dp1.by_proxy = 0
-					AND p.is_op = 0
-					AND (
-						dp1.file_id = f.id
-						OR (dp1.file_id IS NULL AND dp1.post_uid = p.post_uid)
-					)
-				)
-			";
+			$query->whereNotExists($this->openFileDeletionSubquery($query));
 		}
 
-		return $this->queryAllAsClass($query, [':thread_uid' => $threadUid], '\Kokonotsuba\post\attachment\fileEntry');
+		return $query->getAs(fileEntry::class);
+	}
+
+	/**
+	 * Correlated subquery for an open, non-proxy deletion of a reply's file or of the whole reply.
+	 *
+	 * @param queryBuilder $outer Base file query (aliases f and p).
+	 * @return queryBuilder
+	 */
+	private function openFileDeletionSubquery(queryBuilder $outer): queryBuilder {
+		return $outer->sub($this->deletedPostsTable, 'dp1')
+			->select(sql::value(1))
+			->where('dp1.open_flag', 1)
+			->where('dp1.by_proxy', 0)
+			->where('p.is_op', 0)
+			->whereGroup($this->fileOrWholePostDeleted(...));
+	}
+
+	/**
+	 * Deletion row covers this file, or the whole post when it names no file.
+	 *
+	 * @param conditionGroup $group Group to fill.
+	 * @return void
+	 */
+	private function fileOrWholePostDeleted(conditionGroup $group): void {
+		// this file was deleted
+		$group->whereColumn('dp1.file_id', '=', 'f.id');
+
+		// or the whole post was
+		$group->orWhereGroup($this->wholePostDeleted(...));
+	}
+
+	/**
+	 * Deletion row with no file id for this post.
+	 *
+	 * @param conditionGroup $group Group to fill.
+	 * @return void
+	 */
+	private function wholePostDeleted(conditionGroup $group): void {
+		// post-level deletion of this post
+		$group->whereNull('dp1.file_id')->whereColumn('dp1.post_uid', '=', 'p.post_uid');
 	}
 
 	/**
@@ -82,21 +114,23 @@ class fileRepository extends baseRepository {
 	 * @return fileEntry[]|false Array of hydrated fileEntry objects, or false if none found.
 	 */
 	public function getAttachmentsFromPostUids(array $postUids): false|array {
-		$inClause = pdoPlaceholdersForIn($postUids);
-		$query = $this->buildBaseFileQuery(); 
-		$query .= " WHERE f.post_uid IN $inClause";
-		return $this->queryAllAsClass($query, $postUids, '\Kokonotsuba\post\attachment\fileEntry');
+		// every file of those posts
+		return $this->baseFileQuery()
+			->whereIn('f.post_uid', $postUids)
+			->getAs(fileEntry::class);
 	}
 
 	/**
-	 * Build the shared SELECT/JOIN base for file queries, joining post and deletedPosts tables.
+	 * Shared SELECT/JOIN base for file queries, joining the post and deletedPosts tables.
 	 *
-	 * @return string Base SQL query string (without WHERE clause).
+	 * @return queryBuilder Base query without conditions.
 	 */
-	private function buildBaseFileQuery(): string {
-		return "SELECT DISTINCT f.*, p.boardUID, p.thread_uid  FROM {$this->table} f
-				INNER JOIN {$this->postTable} p ON p.post_uid = f.post_uid
-				LEFT JOIN {$this->deletedPostsTable} dp ON dp.post_uid = f.post_uid ";
+	private function baseFileQuery(): queryBuilder {
+		return $this->from($this->table, 'f')
+			->distinct()
+			->select('f.*', 'p.boardUID', 'p.thread_uid')
+			->join($this->postTable, 'p', 'p.post_uid', '=', 'f.post_uid')
+			->leftJoin($this->deletedPostsTable, 'dp', 'dp.post_uid', '=', 'f.post_uid');
 	}
 
 	/**
@@ -214,24 +248,20 @@ class fileRepository extends baseRepository {
 	 * @return bool True if a matching hash is found.
 	 */
     public function checkDuplicateHash(string $md5Hash, bool $countDeleted = true, ?int $timeRangeInSeconds = null): bool {
-        $query = "SELECT COUNT(*) FROM {$this->table} WHERE file_md5 = :md5_hash";
+        // rows with this hash
+        $query = $this->from()->where('file_md5', $md5Hash);
 
+        // live files only
         if (!$countDeleted) {
-            $query .= " AND is_deleted = 0";
+            $query->where('is_deleted', 0);
         }
 
+        // added within the time range
         if ($timeRangeInSeconds !== null) {
             $timeThreshold = time() - $timeRangeInSeconds;
-            $query .= " AND timestamp_added >= FROM_UNIXTIME(:time_threshold)";
+            $query->where('timestamp_added', '>=', sql::fn('FROM_UNIXTIME', sql::value($timeThreshold)));
         }
 
-        $params = [':md5_hash' => $md5Hash];
-
-        if ($timeRangeInSeconds !== null) {
-            $params[':time_threshold'] = $timeThreshold;
-        }
-
-        $result = $this->queryColumn($query, $params);
-        return $result > 0;
+        return $query->exists();
     }
 }

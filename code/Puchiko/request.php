@@ -66,11 +66,24 @@ function absoluteUrl(string $url, string $scheme, string $host, string $document
 		return $scheme . ':' . $url;
 	}
 
-	$origin = $scheme . '://' . $host;
+	// the path from the root, behind the request's origin
+	return $scheme . '://' . $host . rootRelativeUrl($url, $documentPath);
+}
 
-	// Root-relative: /path
-	if (str_starts_with($url, '/')) {
-		return $origin . $url;
+/**
+ * Turn a document-relative URL into a root-relative one, so it resolves the same from any page
+ * on the site without naming a host. Absolute, protocol-relative and root-relative URLs are
+ * returned untouched. Prefer this to absoluteUrl() for markup and redirects: it never puts the
+ * client's Host header into output that other visitors may be served.
+ *
+ * @param string $url URL to resolve.
+ * @param string $documentPath Path of the current document (SCRIPT_NAME).
+ * @return string
+ */
+function rootRelativeUrl(string $url, string $documentPath = '/'): string {
+	// already carries a scheme, a host or a root
+	if (preg_match('~^[a-z][a-z0-9+.\-]*:~i', $url) === 1 || str_starts_with($url, '/')) {
+		return $url;
 	}
 
 	// Document-relative: resolve against the directory the current document sits in, which is
@@ -81,7 +94,7 @@ function absoluteUrl(string $url, string $scheme, string $host, string $document
 		$directory = '/' . $directory;
 	}
 
-	return $origin . $directory . $url;
+	return $directory . $url;
 }
 
 /**
@@ -95,4 +108,23 @@ function isDirectRequestFor(string $file, array $server): bool {
 	$script = (string)($server['SCRIPT_FILENAME'] ?? '');
 
 	return $script !== '' && $script === $file;
+}
+
+/**
+ * Whether a URL is an absolute http(s) link: the only kind safe to print as an href taken from
+ * user input. Refuses javascript:, data:, vbscript: and the like in any letter case.
+ *
+ * @param string $url URL to check.
+ * @return bool
+ */
+function isHttpUrl(string $url): bool {
+	// the URL must parse at all
+	if (filter_var($url, \FILTER_VALIDATE_URL) === false) {
+		return false;
+	}
+
+	// scheme, lower-cased
+	$scheme = strtolower((string)parse_url($url, PHP_URL_SCHEME));
+
+	return $scheme === 'http' || $scheme === 'https';
 }

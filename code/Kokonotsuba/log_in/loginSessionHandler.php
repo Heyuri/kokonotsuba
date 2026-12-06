@@ -7,6 +7,8 @@ namespace Kokonotsuba\log_in;
 use Kokonotsuba\account\staffAccount;
 use Kokonotsuba\request\request;
 
+use function Puchiko\session\ensureSession;
+
 class loginSessionHandler {
 	private readonly int $loginTimeout; // in seconds
 
@@ -33,8 +35,7 @@ class loginSessionHandler {
 	}
 
 	public function isLoggedIn(): bool {
-		$this->startSession();
-
+		// read only: a visitor without a session cookie never gets one here
 		if (empty($_SESSION['accountUID'])) {
 			return false;
 		}
@@ -56,7 +57,11 @@ class loginSessionHandler {
 	}
 
 	public function logout(): void {
-		$this->startSession();
+		// no running session means nothing stored to destroy
+		if (session_status() !== PHP_SESSION_ACTIVE) {
+			$_SESSION = [];
+			return;
+		}
 
 		$_SESSION = [];
 		if (ini_get("session.use_cookies")) {
@@ -74,10 +79,14 @@ class loginSessionHandler {
 		session_destroy();
 	}
 
+	/**
+	 * Start the session before writing to it.
+	 *
+	 * @return void
+	 */
 	private function startSession(): void {
-		if (session_status() === PHP_SESSION_NONE) {
-			session_start();
-		}
+		// shared helper keeps values set before the start
+		ensureSession();
 	}
 
 	public function updateSessionData(staffAccount $account): void {

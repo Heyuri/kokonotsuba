@@ -79,7 +79,7 @@ class Post implements JsonSerializable {
 	 * @return int Epoch seconds, 0 when the post has no stored time
 	 */
 	public function getRootEpoch(): int {
-		// the query's own conversion, when the post came from getBasePostQuery
+		// the query's own conversion, when the post came from basePostQuery
 		if (isset($this->data['root_epoch'])) {
 			return (int)$this->data['root_epoch'];
 		}
@@ -136,7 +136,7 @@ class Post implements JsonSerializable {
 	/**
 	 * Reports on this post still awaiting review.
 	 *
-	 * Comes from the reports subquery in getBasePostQuery(), which is only added when a reports
+	 * Comes from the reports subquery in basePostQuery::postCentric(), which is only added when a reports
 	 * table is configured — so this reads 0 rather than failing when the module is not installed.
 	 */
 	public function getPendingReportCount(): int { return (int)($this->data['pending_report_count'] ?? 0); }

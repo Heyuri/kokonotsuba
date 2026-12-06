@@ -29,8 +29,18 @@ function getPageForPostPosition(int $postPosition, int $repliesPerPage): int {
  * Generate html for the post name dynamically.
  *
  * $format says how the stored name is held. A plain-text name is escaped here; a LEGACY_HTML one
- * is not, because it was escaped at post time. The default is LEGACY_HTML so callers that render
- * names from somewhere other than a post row keep their existing behaviour.
+ * is not, because it was escaped at post time. There is no default: a caller must say which, so a
+ * raw name is never printed unescaped by omission.
+ *
+ * @param moduleEngine $moduleEngine Engine for the RenderTripcode hook
+ * @param string $name Poster name
+ * @param string $tripcode Regular tripcode
+ * @param string $secure_tripcode Secure tripcode
+ * @param string $capcode Capcode key
+ * @param string $email Email field
+ * @param bool $noticeSage Append SAGE! for sage posts
+ * @param textFormat $format How $name is stored
+ * @return string The name html
  */
 function generatePostNameHtml(
 	moduleEngine $moduleEngine, 
@@ -39,8 +49,8 @@ function generatePostNameHtml(
 	string $secure_tripcode,
 	string $capcode,
 	string $email,
-	bool $noticeSage = false,
-	textFormat $format = textFormat::LEGACY_HTML): string {
+	bool $noticeSage,
+	textFormat $format): string {
 	if($format->fieldsAreHtml()) {
 		// For compatability reasons, names already containing html will just be displayed without any further processing.
 		// Because kokonotsuba previously stored name/trip/capcode html all in the name column, and this can cause double wrapped html

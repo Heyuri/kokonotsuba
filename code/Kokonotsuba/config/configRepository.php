@@ -48,8 +48,11 @@ class configRepository extends baseRepository {
 	 * @return array<int, array<string, mixed>>
 	 */
 	public function getAllOverrides(): array {
+		// every board's stored overrides
+		$rows = $this->from()->select('board_uid', 'conf_values')->get();
+
 		$all = [];
-		foreach ($this->queryAll("SELECT board_uid, conf_values FROM {$this->table}") as $row) {
+		foreach ($rows as $row) {
 			$decoded = empty($row['conf_values']) ? [] : json_decode((string)$row['conf_values'], true);
 			$all[(int)$row['board_uid']] = is_array($decoded) ? $decoded : [];
 		}

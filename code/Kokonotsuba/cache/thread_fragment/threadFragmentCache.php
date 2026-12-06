@@ -29,6 +29,12 @@ final class threadFragmentCache {
 	/** Bumped when the stored shape changes, so files written by older code are never read. */
 	private const FORMAT = 2;
 
+	/**
+	 * Bumped by a commit that changes how posts render (markup, escaping, a security fix), so a
+	 * deploy drops every fragment drawn by the old code without anyone clearing caches by hand.
+	 */
+	private const RENDER_VERSION = 1;
+
 	private const SUBDIR = 'cache/threads/';
 
 	private const EPOCH_DIR = 'epochs/';
@@ -180,14 +186,14 @@ final class threadFragmentCache {
 	}
 
 	/**
-	 * Every stored fragment of the current format. The thread and variant are the file-name tokens,
+	 * Every stored fragment of the current format and render version. The thread and variant are the file-name tokens,
 	 * so a value that had to be hashed into one comes back as its hash.
 	 *
 	 * @return list<array{threadUid: string, variant: string, size: int, mtime: int}>
 	 */
 	public function entries(): array {
 		$entries = [];
-		foreach (glob($this->directory . '*.v' . self::FORMAT . '.html') ?: [] as $file) {
+		foreach (glob($this->directory . '*.' . self::versionToken() . '.html') ?: [] as $file) {
 			$parts = explode('.', basename($file));
 			if (count($parts) !== 5) {
 				continue;
@@ -227,7 +233,16 @@ final class threadFragmentCache {
 	}
 
 	private function path(string $threadUid, string $variant, string $stamp): string {
-		return $this->directory . self::fileToken($threadUid) . '.' . self::fileToken($variant) . '.' . self::fileToken($stamp) . '.v' . self::FORMAT . '.html';
+		return $this->directory . self::fileToken($threadUid) . '.' . self::fileToken($variant) . '.' . self::fileToken($stamp) . '.' . self::versionToken() . '.html';
+	}
+
+	/**
+	 * The file-name part naming the code that wrote a fragment; files of any other version are misses.
+	 *
+	 * @return string Format and render version, e.g. v2r1.
+	 */
+	private static function versionToken(): string {
+		return 'v' . self::FORMAT . 'r' . self::RENDER_VERSION;
 	}
 
 	/** A file-name-safe token: the value itself when it already is one, otherwise a hash of it. */

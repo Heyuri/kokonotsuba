@@ -60,7 +60,7 @@ final class routeTable {
 				$c->get('quoteLinkService'),
 				$c->get('request'),
 				$c->get('banService')
-			), profile: 'posting'),
+			), csrf: csrfRule::SAME_ORIGIN, profile: 'posting'),
 
 			'status' => new routeEntry(fn(appContainer $c) => new statusRoute(
 				$c->get('board'),
@@ -174,7 +174,7 @@ final class routeTable {
 				$c->get('postPolicy'),
 				$c->get('currentUserId'),
 				$c->get('request')
-			)),
+			), csrf: csrfRule::SAME_ORIGIN),
 
 			'rebuild' => new routeEntry(fn(appContainer $c) => new rebuildRoute(
 				$c->get('board'),

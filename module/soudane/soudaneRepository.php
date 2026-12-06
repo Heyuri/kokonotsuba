@@ -4,9 +4,8 @@ namespace Kokonotsuba\Modules\soudane;
 
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
+use Kokonotsuba\database\query\sql;
 use Kokonotsuba\ip\ipAnonymizer;
-
-use function Kokonotsuba\libraries\pdoPlaceholdersForIn;
 
 /** Repository for soudane (yeah/nope) vote records. */
 class soudaneRepository extends baseRepository {
@@ -41,8 +40,12 @@ class soudaneRepository extends baseRepository {
 	 * @return array|false Array of vote rows, or false if none.
 	 */
 	public function fetchVotes(int $postUid, bool $isYeah): false|array {
-		$query = "SELECT post_uid, ip_address, yeah FROM {$this->table} WHERE post_uid = :post_uid AND yeah = :yeah";
-		return $this->queryAll($query, [':post_uid' => $postUid, ':yeah' => (int)$isYeah]);
+		// every vote of this type on the post
+		return $this->from()
+			->select('post_uid', 'ip_address', 'yeah')
+			->where('post_uid', $postUid)
+			->where('yeah', (int)$isYeah)
+			->get();
 	}
 	
 	/**
@@ -54,13 +57,46 @@ class soudaneRepository extends baseRepository {
 	 * @return void
 	 */
 	public function deleteVote(int $postUid, string $ipAddress, bool $isYeah): void {
-		$query = "DELETE FROM {$this->table} WHERE post_uid = :post_uid AND (ip_address = :ip_address OR ip_address = :ip_hash) AND yeah = :yeah LIMIT 1";
-		$this->query($query, [
-			':post_uid'   => $postUid,
-			':ip_address' => $ipAddress,
-			':ip_hash'    => $this->anonymizedForm($ipAddress),
-			':yeah'       => (int)$isYeah,
-		]);
+		// the address as cast, or its anonymized form
+		$ipForms = [$ipAddress, $this->anonymizedForm($ipAddress)];
+
+		// drop one matching vote
+		$this->from()
+			->where('post_uid', $postUid)
+			->whereIn('ip_address', $ipForms)
+			->where('yeah', (int)$isYeah)
+			->limit(1)
+			->delete();
+	}
+
+	/**
+	 * Delete all but the oldest of one voter's votes of a type on a post, so a race between two
+	 * requests that both saw no vote still leaves one.
+	 *
+	 * @param int    $postUid   UID of the post.
+	 * @param string $ipAddress IP address of the voter.
+	 * @param bool   $isYeah    True for a yeah vote, false for a nope vote.
+	 * @return void
+	 */
+	public function deleteDuplicateVotes(int $postUid, string $ipAddress, bool $isYeah): void {
+		// this voter's rows, oldest first
+		$ids = $this->from()
+			->select('id')
+			->where('post_uid', $postUid)
+			->whereIn('ip_address', [$ipAddress, $this->anonymizedForm($ipAddress)])
+			->where('yeah', (int)$isYeah)
+			->orderBy('id')
+			->get() ?: [];
+
+		// every row after the first
+		$extraIds = array_slice(array_map('intval', array_column($ids, 'id')), 1);
+
+		// nothing duplicated
+		if ($extraIds === []) {
+			return;
+		}
+
+		$this->from()->whereIn('id', $extraIds)->delete();
 	}
 
 	/**
@@ -72,8 +108,13 @@ class soudaneRepository extends baseRepository {
 	 * @return array Array of vote rows.
 	 */
 	public function fetchVotesPaginated(int $postUid, int $limit, int $offset): array {
-		$query = "SELECT id, post_uid, ip_address, yeah, date_added FROM {$this->table} WHERE post_uid = :post_uid ORDER BY date_added DESC LIMIT :limit OFFSET :offset";
-		return $this->queryAll($query, [':post_uid' => $postUid, ':limit' => $limit, ':offset' => $offset]);
+		// one page of the post's votes, newest first
+		return $this->from()
+			->select('id', 'post_uid', 'ip_address', 'yeah', 'date_added')
+			->where('post_uid', $postUid)
+			->orderBy('date_added', 'DESC')
+			->limit($limit, $offset)
+			->get();
 	}
 
 	/**
@@ -83,7 +124,7 @@ class soudaneRepository extends baseRepository {
 	 * @return int Total number of votes.
 	 */
 	public function countVotesForPost(int $postUid): int {
-		return $this->count('post_uid = :post_uid', [':post_uid' => $postUid]);
+		return $this->from()->where('post_uid', $postUid)->count();
 	}
 
 	/**
@@ -104,17 +145,14 @@ class soudaneRepository extends baseRepository {
 	 * @return array|false Rows with post_uid and vote_count columns, or false if none.
 	 */
 	public function getVoteCountsByPostUids(array $postUids, bool $isYeah): false|array {
-		$placeholders = pdoPlaceholdersForIn($postUids);
-
-		$query = "
-			SELECT post_uid, COUNT(*) AS vote_count FROM {$this->table} 
-			WHERE post_uid IN $placeholders AND yeah = ?
-			GROUP BY post_uid";
-
-		$params = $postUids;
-		$params[] = (int)$isYeah;
-
-		return $this->queryAll($query, $params);
+		// votes of this type per post
+		return $this->from()
+			->select('post_uid')
+			->selectAs(sql::count(), 'vote_count')
+			->whereIn('post_uid', $postUids)
+			->where('yeah', (int)$isYeah)
+			->groupBy('post_uid')
+			->get();
 	}
 
 	/**

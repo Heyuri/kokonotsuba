@@ -4,6 +4,8 @@ namespace Kokonotsuba\Modules\edit;
 
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
+use Kokonotsuba\database\query\queryBuilder;
+use Kokonotsuba\database\query\sql;
 
 /**
  * A post's edit history: what it said before each edit.
@@ -56,14 +58,12 @@ class postRevisionRepository extends baseRepository {
 	 * @return array[] Revision rows.
 	 */
 	public function getRevisionsForPost(int $postUid): array {
-		return $this->queryAll(
-			"SELECT r.*, a.username AS edited_by_username
-				FROM {$this->table} r
-				LEFT JOIN {$this->accountTable} a ON a.id = r.edited_by
-				WHERE r.post_uid = :post_uid
-				ORDER BY r.edited_at DESC, r.id DESC",
-			[':post_uid' => $postUid]
-		);
+		// every revision of the post, newest first
+		return $this->revisionsWithEditor()
+			->where('r.post_uid', $postUid)
+			->orderBy('r.edited_at', 'DESC')
+			->orderBy('r.id', 'DESC')
+			->get();
 	}
 
 	/**
@@ -72,13 +72,22 @@ class postRevisionRepository extends baseRepository {
 	 * @return array|false The row, or false when there is no such revision.
 	 */
 	public function getRevisionById(int $revisionId): array|false {
-		return $this->queryOne(
-			"SELECT r.*, a.username AS edited_by_username
-				FROM {$this->table} r
-				LEFT JOIN {$this->accountTable} a ON a.id = r.edited_by
-				WHERE r.id = :id",
-			[':id' => $revisionId]
-		);
+		// one revision by id
+		return $this->revisionsWithEditor()
+			->where('r.id', $revisionId)
+			->first();
+	}
+
+	/**
+	 * Builder over revisions (alias r) with the editing account's username.
+	 *
+	 * @return queryBuilder
+	 */
+	private function revisionsWithEditor(): queryBuilder {
+		return $this->from(null, 'r')
+			->select('r.*')
+			->selectAs('a.username', 'edited_by_username')
+			->leftJoin($this->accountTable, 'a', 'a.id', '=', 'r.edited_by');
 	}
 
 	/**
@@ -93,14 +102,21 @@ class postRevisionRepository extends baseRepository {
 		}
 
 		$postUids = array_values(array_map('intval', $postUids));
-		$in = $this->buildInClause($postUids);
 
-		$rows = $this->queryAll(
-			"SELECT r.post_uid, r.edited_at, r.edited_by
-				FROM {$this->table} r
-				WHERE r.id IN (SELECT MAX(id) FROM {$this->table} WHERE post_uid IN {$in} GROUP BY post_uid)",
-			$postUids
-		);
+		// revisions table, aliased for the outer query
+		$query = $this->from(null, 'r');
+
+		// newest revision id of each post
+		$latestIds = $query->sub($this->table)
+			->select(sql::max('id'))
+			->whereIn('post_uid', $postUids)
+			->groupBy('post_uid');
+
+		// the newest revision rows
+		$rows = $query
+			->select('r.post_uid', 'r.edited_at', 'r.edited_by')
+			->whereIn('r.id', $latestIds)
+			->get();
 
 		$edits = [];
 		foreach ($rows as $row) {

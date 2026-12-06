@@ -85,4 +85,27 @@ class messageService {
 	public function deleteMessagesForUser(array $ids, string $userTripCode): void {
 		$this->messageRepository->deleteMessagesForUser($ids, $userTripCode);
 	}
+
+	/**
+	 * Whether a trip or an address has sent as many messages as the window allows.
+	 *
+	 * @param string $senderTripCode Sender trip key.
+	 * @param array<int, string> $ipForms Every stored form of the sender's address.
+	 * @param int $limit Messages allowed per window; 0 means no limit.
+	 * @param int $windowSeconds Window length in seconds.
+	 * @return bool
+	 */
+	public function isOverSendLimit(string $senderTripCode, array $ipForms, int $limit, int $windowSeconds): bool {
+		// limit turned off
+		if ($limit <= 0) {
+			return false;
+		}
+
+		// same clock and format the rows are written with
+		$since = date('Y-m-d H:i:s', time() - $windowSeconds);
+
+		// either the trip or the address being over is enough
+		return $this->messageRepository->countSentByTripSince($senderTripCode, $since) >= $limit
+			|| $this->messageRepository->countSentByIpSince($ipForms, $since) >= $limit;
+	}
 }

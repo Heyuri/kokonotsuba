@@ -9,6 +9,7 @@ use Kokonotsuba\log_in\loginSessionHandler;
 use Kokonotsuba\userRole;
 
 use function Puchiko\strings\sanitizeStr;
+use function Puchiko\session\ensureSession;
 
 //This file contains functions for koko management mode and related features
 /**
@@ -99,9 +100,13 @@ function generateModerateButton(
 
 /**
  * Get or create a CSRF token stored in the session.
+ *
+ * @return string The session's CSRF token
  */
 function getOrCreateCsrfToken(): string {
+	// mint a token, starting the session so it is kept
 	if (empty($_SESSION['csrf_token'])) {
+		ensureSession();
 		$_SESSION['csrf_token'] = bin2hex(random_bytes(32));
 	}
 	return $_SESSION['csrf_token'];

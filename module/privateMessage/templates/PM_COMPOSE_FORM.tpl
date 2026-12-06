@@ -3,6 +3,7 @@
                 <details class="pmReplyForm detailsbox" open><summary>{$SEND_LABEL}</summary>
                     <div class="disclaimer pmEncryptionDiclaimer">{$PM_DISCLAIMER_TEXT}</div>
                     <input name="action" value="submitPm" type="hidden">
+                    {$CSRF_TOKEN}
                     <table class="pmFormTable">
                         <tr>
                             <td class="postblock"><label for="pmRecipient">{$RECIPIENT_LABEL}</label></td>

@@ -4,9 +4,10 @@ namespace Kokonotsuba\Modules\postStats;
 
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
+use Kokonotsuba\database\query\conditionGroup;
+use Kokonotsuba\database\query\queryBuilder;
+use Kokonotsuba\database\query\sql;
 use Throwable;
-
-use function Kokonotsuba\libraries\pdoPlaceholdersForIn;
 
 /**
  * Queries behind the post statistics page.
@@ -53,17 +54,14 @@ class postStatsRepository extends baseRepository {
 			return [];
 		}
 
-		$params = array_values($boardUids);
-		$inClause = pdoPlaceholdersForIn($params);
-
 		try {
-			return $this->queryAll(
-				"SELECT board_uid, day, post_number
-				 FROM {$this->postNumberHistoryTable}
-				 WHERE board_uid IN {$inClause}
-				 ORDER BY board_uid, day",
-				$params
-			);
+			// every reading of the listed boards, by board then day
+			return $this->from($this->postNumberHistoryTable)
+				->select('board_uid', 'day', 'post_number')
+				->whereIn('board_uid', $boardUids)
+				->orderBy('board_uid')
+				->orderBy('day')
+				->get();
 		} catch (Throwable $error) {
 			$this->historyFailed($error);
 
@@ -83,26 +81,38 @@ class postStatsRepository extends baseRepository {
 			return;
 		}
 
-		$values = [];
-		$params = [];
+		// one reading row per board
+		$rows = $this->counterHistoryRows($numbers, $day);
 
-		foreach ($numbers as $uid => $number) {
-			$values[] = '(?, ?, ?)';
-			$params[] = (int)$uid;
-			$params[] = $day;
-			$params[] = (int)$number;
-		}
+		// a reading only ever moves forward
+		$keepHighest = ['post_number' => sql::fn('GREATEST', 'post_number', sql::inserted('post_number'))];
 
 		try {
-			$this->query(
-				"INSERT INTO {$this->postNumberHistoryTable} (board_uid, day, post_number)
-				 VALUES " . implode(', ', $values) . "
-				 ON DUPLICATE KEY UPDATE post_number = GREATEST(post_number, VALUES(post_number))",
-				$params
-			);
+			// upsert today's readings
+			$this->from($this->postNumberHistoryTable)
+				->onDuplicate($keepHighest)
+				->insertMany($rows);
 		} catch (Throwable $error) {
 			$this->historyFailed($error);
 		}
+	}
+
+	/**
+	 * Reading rows for the history table.
+	 *
+	 * @param array<int, int> $numbers board uid => counter value
+	 * @param string $day Day the readings belong to.
+	 * @return array<int, array{board_uid: int, day: string, post_number: int}>
+	 */
+	private function counterHistoryRows(array $numbers, string $day): array {
+		$rows = [];
+
+		// one row per board
+		foreach ($numbers as $uid => $number) {
+			$rows[] = ['board_uid' => (int)$uid, 'day' => $day, 'post_number' => (int)$number];
+		}
+
+		return $rows;
 	}
 
 	/**
@@ -142,14 +152,15 @@ class postStatsRepository extends baseRepository {
 
 		// LEFT JOIN from a one-row derived table so the date still comes back for a board with
 		// no counter row yet, or for no boards at all.
-		$inClause = $boardUids ? pdoPlaceholdersForIn($boardUids) : '(NULL)';
+		$present = $this->selectWithoutTable()->selectAs(sql::value(1), 'present_row');
 
-		$rows = $this->queryAll(
-			"SELECT CURDATE() AS today, TIME_TO_SEC(CURTIME()) AS seconds_today, counter.board_uid, counter.post_number
-			 FROM (SELECT 1) AS present
-			 LEFT JOIN {$this->postNumberTable} AS counter ON counter.board_uid IN {$inClause}",
-			$boardUids
-		);
+		// the date plus each listed board's counter
+		$rows = $this->fromDerived($present, 'present')
+			->selectAs(sql::fn('CURDATE'), 'today')
+			->selectAs(sql::fn('TIME_TO_SEC', sql::fn('CURTIME')), 'seconds_today')
+			->select('counter.board_uid', 'counter.post_number')
+			->leftJoin($this->postNumberTable, 'counter', fn(conditionGroup $on) => $on->whereIn('counter.board_uid', $boardUids))
+			->get();
 
 		$numbers = [];
 		foreach ($rows as $row) {
@@ -176,26 +187,50 @@ class postStatsRepository extends baseRepository {
 			return [];
 		}
 
-		$conditions = [];
-		$params = [];
-		foreach ($cuts as $uid => $cutNo) {
-			$conditions[] = '(boardUID = ? AND `no` > ?)';
-			$params[] = (int)$uid;
-			$params[] = (int)$cutNo;
-		}
-
 		// Consecutive numbers on the same day share no - ROW_NUMBER() within that day.
-		return $this->queryAll(
-			"SELECT boardUID AS board_uid, day, MIN(`no`) AS first_no, MAX(`no`) AS last_no
-			 FROM (
-				SELECT boardUID, `no`, DATE(root) AS day,
-					`no` - ROW_NUMBER() OVER (PARTITION BY boardUID, DATE(root) ORDER BY `no`) AS island
-				FROM {$this->table}
-				WHERE " . implode(' OR ', $conditions) . "
-			 ) numbered
-			 GROUP BY boardUID, day, island
-			 ORDER BY board_uid, first_no",
-			$params
-		);
+		return $this->fromDerived($this->numberedPostsPastCuts($cuts), 'numbered')
+			->selectAs('boardUID', 'board_uid')
+			->select('day')
+			->selectAs(sql::min('no'), 'first_no')
+			->selectAs(sql::max('no'), 'last_no')
+			->groupBy('boardUID', 'day', 'island')
+			->orderBy('board_uid')
+			->orderBy('first_no')
+			->get();
+	}
+
+	/**
+	 * Posts past each board's cut with their day and island key (no minus its rank that day).
+	 *
+	 * @param array $cuts [board uid => highest number already accounted for].
+	 * @return queryBuilder
+	 */
+	private function numberedPostsPastCuts(array $cuts): queryBuilder {
+		// the day a post was made
+		$day = sql::fn('DATE', 'root');
+
+		// rank of the post among its board's posts that day
+		$rank = sql::over(sql::fn('ROW_NUMBER'))->partitionBy('boardUID', $day)->orderBy('no');
+
+		// every post past its board's cut
+		return $this->from()
+			->select('boardUID', 'no')
+			->selectAs($day, 'day')
+			->selectAs(sql::op('no', '-', $rank), 'island')
+			->whereGroup(fn(conditionGroup $group) => $this->addCutConditions($group, $cuts));
+	}
+
+	/**
+	 * OR together one (board, number past the cut) condition per board.
+	 *
+	 * @param conditionGroup $group Group to fill.
+	 * @param array $cuts [board uid => highest number already accounted for].
+	 * @return void
+	 */
+	private function addCutConditions(conditionGroup $group, array $cuts): void {
+		// one condition per board
+		foreach ($cuts as $uid => $cutNo) {
+			$group->orWhereGroup(fn(conditionGroup $cut) => $cut->where('boardUID', (int)$uid)->where('no', '>', (int)$cutNo));
+		}
 	}
 }

@@ -21,6 +21,7 @@ use Kokonotsuba\thread\Thread;
 
 use function Kokonotsuba\libraries\html\buildThreadNavButtons;
 use function Kokonotsuba\libraries\html\drawBoardPager;
+use function Kokonotsuba\libraries\html\pagerPageNumbers;
 use function Kokonotsuba\libraries\html\getPageForPostPosition;
 use function Kokonotsuba\libraries\html\validateAndClampPagination;
 use function Puchiko\strings\html_minify;
@@ -110,7 +111,7 @@ $fuzzer->target(
 		['forget drops every variant of the thread', fn($r) => $r['afterForget']['mine'] === null],
 		['forget leaves other threads alone', fn($r, $a) => $r['sameUid'] || $r['afterForget']['other'] === $a[6]],
 		['no temp files left behind', fn($r) => !array_filter($r['entries'], fn(string $e): bool => str_ends_with($e, '.tmp'))],
-		['every file has the cache file shape', fn($r) => !array_filter($r['entries'], fn(string $e): bool => !preg_match('/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.v\d+\.html$/', $e))],
+		['every file has the cache file shape', fn($r) => !array_filter($r['entries'], fn(string $e): bool => !preg_match('/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.v\d+r\d+\.html$/', $e))],
 		['clear empties the directory', fn($r) => $r['afterClear'] === []],
 	]
 );
@@ -299,16 +300,16 @@ $fuzzer->target(
 	]
 );
 
-// The board pager: one entry per page, the current page marked once, and every link escaped.
+// The board pager: one entry per page in its window, the current page marked once, and every link escaped.
 $fuzzer->target(
 	'rebuild:drawBoardPager',
 	fn(int $perPage, int $total, string $url, int $page, int $static) => drawBoardPager($perPage, $total, $url, $page, $static, 'koko.php', 'index.html'),
 	fn() => [Fuzzer::int(0, 40), Fuzzer::int(0, 600), Fuzzer::pick(['/b/', 'https://x.test/b/', '', '/a"b/', Fuzzer::nastyString(6)]), Fuzzer::int(-3, 60), Fuzzer::pick([-1, 0, 1, 3, 100])],
 	[
 		['returns a string', fn($r) => is_string($r)],
-		['one entry per page', function ($r, $a) {
-			[$pages] = validateAndClampPagination($a[0], $a[1], $a[3]);
-			return substr_count($r, 'class="pagerPageLink"') === $pages;
+		['one entry per windowed page', function ($r, $a) {
+			[$pages, $current] = validateAndClampPagination($a[0], $a[1], $a[3]);
+			return substr_count($r, 'class="pagerPageLink"') === count(array_filter(pagerPageNumbers($current, $pages), 'is_int'));
 		}],
 		['exactly one selected page when there are pages', function ($r, $a) {
 			[$pages] = validateAndClampPagination($a[0], $a[1], $a[3]);

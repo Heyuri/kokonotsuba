@@ -66,10 +66,20 @@ class databaseConnection {
 				throw new InvalidArgumentException("Unsupported driver: {$dbSettings['DATABASE_DRIVER']}");
 		}
 		try {
-			$pdo = new PDO($dsn, $dbSettings['DATABASE_USERNAME'], $dbSettings['DATABASE_PASSWORD'], [
+			// no stacked statements: an injection cannot append "; UPDATE ..."
+			$options = [
 				PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
 				PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-			]);
+				// server-side prepares: values never pass through SQL text
+				PDO::ATTR_EMULATE_PREPARES => false,
+			];
+			if ($dbSettings['DATABASE_DRIVER'] === 'mysql') {
+				// Pdo\Mysql (PHP 8.4+) replaces the deprecated PDO::MYSQL_ATTR_* constants
+				$multiStatements = class_exists('Pdo\\Mysql') ? 'Pdo\\Mysql::ATTR_MULTI_STATEMENTS' : 'PDO::MYSQL_ATTR_MULTI_STATEMENTS';
+				$options[constant($multiStatements)] = false;
+			}
+
+			$pdo = new PDO($dsn, $dbSettings['DATABASE_USERNAME'], $dbSettings['DATABASE_PASSWORD'], $options);
 		} catch (PDOException $e) {
 			throw new RuntimeException('There was a problem connecting to the database.', 0, $e);
 		}
@@ -121,6 +131,9 @@ class databaseConnection {
 	 * PDO throws on failure (ERRMODE_EXCEPTION), which is why execute() can answer true.
 	 */
 	private function run(string $query, array $params): \PDOStatement {
+		// placeholder names are spliced into the SQL text, so refuse any that are not plain identifiers
+		$this->assertSafeParamNames($params);
+
 		$started = hrtime(true);
 		try {
 			$stmt = $this->pdo->prepare($query);
@@ -145,6 +158,29 @@ class databaseConnection {
 	 */
 	public function executeWithRowCount(string $query, array $params = []): int {
 		return $this->run($query, $params)->rowCount();
+	}
+
+	/**
+	 * Refuse a named parameter whose name is not a plain identifier.
+	 *
+	 * Callers build placeholders like ":board_{$index}" and use the same string in the SQL text.
+	 * When $index comes from a request array key, that key is injected SQL. Rejecting it here
+	 * closes the whole class of bug for every repository at once.
+	 *
+	 * @param array $params Bound parameters, named (":name" or "name") or positional (int keys).
+	 * @return void
+	 * @throws \InvalidArgumentException When a parameter name contains anything but [A-Za-z0-9_].
+	 */
+	private function assertSafeParamNames(array $params): void {
+		foreach (array_keys($params) as $key) {
+			// positional and well-formed named keys pass
+			if (is_int($key) || preg_match('/^:?[A-Za-z_][A-Za-z0-9_]*$/D', $key)) {
+				continue;
+			}
+
+			// never echo the key: it may be attacker input
+			throw new \InvalidArgumentException('Unsafe SQL parameter name');
+		}
 	}
 
 	// Bind parameters with proper PDO types (int params as PARAM_INT so LIMIT/OFFSET work)
@@ -214,39 +250,6 @@ class databaseConnection {
 
 	public function lastInsertId() {
 		return $this->pdo->lastInsertId();
-	}
-
-	public function getConnection() {
-		return $this->pdo;
-	}
-
-	public function getNextAutoIncrement(string $tableName) {
-		try {
-			// Prepare the query to fetch AUTO_INCREMENT value from information_schema
-			$query = "SELECT AUTO_INCREMENT 
-					  FROM information_schema.TABLES 
-					  WHERE TABLE_SCHEMA = :databaseName 
-					  AND TABLE_NAME = :tableName";
-	
-			$stmt = $this->run($query, [
-				':databaseName' => $this->dbName,
-				':tableName' => $tableName,
-			]);
-	
-			// Fetch the result
-			$result = $stmt->fetch(PDO::FETCH_ASSOC);
-	
-			if ($result && isset($result['AUTO_INCREMENT'])) {
-				return (int)$result['AUTO_INCREMENT'];
-			}
-	
-			// Return null if AUTO_INCREMENT value is not found
-			return null;
-		} catch (PDOException $e) {
-			// Handle exceptions by logging or re-throwing
-			error_log("Error fetching AUTO_INCREMENT value: " . $e->getMessage());
-			return null;
-		}
 	}
 
 	/**

@@ -40,17 +40,6 @@ final class installerPage {
 			'</p></div></body></html>';
 	}
 
-	/** The page shown once the marker file exists. */
-	public function alreadyInstalled(string $appRoot): void {
-		$this->header();
-		echo '<div class="panel ok"><h2>Already installed</h2>',
-			'<p>This instance has been set up. The installer will not run again.</p>',
-			'<p>Delete it so nothing can probe it:</p>',
-			$this->commandBlock(['rm '.escapeshellarg(rtrim($appRoot, '/').'/install.php')]),
-			'</div>';
-		$this->footer();
-	}
-
 	/** The preflight report: every check, in groups, with a summary of what still blocks the install. */
 	public function report(checkReport $report): void {
 		$failures = count($report->failures());

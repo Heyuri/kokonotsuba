@@ -7,6 +7,7 @@ require_once __DIR__ . '/submissionRepository.php';
 require_once __DIR__ . '/submissionService.php';
 require_once __DIR__ . '/submissionLib.php';
 require_once __DIR__ . '/floodRepository.php';
+require_once __DIR__ . '/floodPoster.php';
 require_once __DIR__ . '/../lockDown/lockDownFlag.php';
 
 use Kokonotsuba\ban\banCheckpoint;
@@ -14,11 +15,11 @@ use Kokonotsuba\database\databaseConnection;
 use Kokonotsuba\error\BoardException;
 use DateTime;
 use DateTimeZone;
-use Kokonotsuba\ip\ipAnonymizer;
+use Kokonotsuba\ip\ipNetwork;
 use Kokonotsuba\module_classes\abstractModuleMain;
 use Kokonotsuba\module_classes\traits\BanCheckpointTrait;
 use Kokonotsuba\module_classes\traits\listeners\RegistBeforeCommitListenerTrait;
-use Kokonotsuba\module_classes\traits\listeners\RegistBeginListenerTrait;
+use Kokonotsuba\module_classes\traits\listeners\RegistGateListenerTrait;
 use Kokonotsuba\Modules\antiFlood\submissionService;
 use Kokonotsuba\Modules\lockDown\lockDownFlag;
 
@@ -33,7 +34,7 @@ use const Kokonotsuba\GLOBAL_BOARD_UID;
 
 class moduleMain extends abstractModuleMain {
 	use BanCheckpointTrait;
-	use RegistBeginListenerTrait;
+	use RegistGateListenerTrait;
 	use RegistBeforeCommitListenerTrait;
 
 	/** Window the board's post rate is measured over, in seconds. */
@@ -42,7 +43,7 @@ class moduleMain extends abstractModuleMain {
 	private submissionService $submissionService;
 	private floodRepository $floodRepository;
 
-	/** Set by RegistBegin, which runs first and is the only hook handed the poster's role. */
+	/** Set by RegistGate, which runs first and is the only hook handed the poster's role. */
 	private bool $posterIsStaff = false;
 
 	public function getName(): string {
@@ -63,12 +64,12 @@ class moduleMain extends abstractModuleMain {
 			$this->moduleContext->getTableName('FILE_TABLE')
 		);
 
-		$this->listenRegistBegin('onRegistBegin');
+		$this->listenRegistGate('onRegistGate');
 		$this->listenRegistBeforeCommit('onBeforeCommit');
 	}
 
 	/** Per-address cooldowns and burst cap, tightened while the board is surging. Staff are exempt. */
-	public function onRegistBegin(array &$registInfo): void {
+	public function onRegistGate(array &$registInfo): void {
 		$this->posterIsStaff = $registInfo['roleLevel']->isStaff();
 		if ($this->posterIsStaff) {
 			return;
@@ -79,7 +80,7 @@ class moduleMain extends abstractModuleMain {
 		$factor = $this->surgeFactor($boardUid, $now);
 
 		$isThread = (bool) $registInfo['isThreadSubmit'];
-		$hasFile = !empty($registInfo['files']);
+		$hasFile = (bool) $registInfo['hasFile'];
 
 		// [seconds, withFile, opOnly]; a check that does not apply to this post is 0
 		$cooldowns = [
@@ -101,29 +102,54 @@ class moduleMain extends abstractModuleMain {
 			return;
 		}
 
+		// the poster: address, IPv6 /64 and browser token
 		$ip = (string) $registInfo['ip'];
-		$hostForms = ipAnonymizer::fromSettings()->storedForms($ip);
+		$poster = floodPoster::from($ip, $this->moduleContext->banService->hashIncomingToken());
 
-		$this->lockAddress($boardUid, $ip);
+		// one post in flight per network and per browser
+		$this->lockPoster($boardUid, $ip, $poster->tokenHash);
 
 		foreach ($cooldowns as [$seconds, $withFile, $opOnly]) {
-			if ($seconds > 0 && $this->floodRepository->postedSince($boardUid, $hostForms, $this->utcAgo($now, $seconds), $withFile, $opOnly)) {
+			if ($seconds > 0 && $this->floodRepository->postedSince($boardUid, $poster, $this->utcAgo($now, $seconds), $withFile, $opOnly)) {
 				throw new BoardException(_T('antiflood_too_fast'), 429);
 			}
 		}
 
-		if ($anyBurst && $this->floodRepository->countPostsFrom($boardUid, $hostForms, $this->utcAgo($now, $burstWindow)) >= $burstPosts) {
+		if ($anyBurst && $this->floodRepository->countPostsFrom($boardUid, $poster, $this->utcAgo($now, $burstWindow)) >= $burstPosts) {
 			$this->muteForBurst($ip, $now);
 			throw new BoardException(_T('antiflood_too_fast'), 429);
 		}
 	}
 
 	/**
-	 * One post per address in flight at a time, so parallel requests cannot all pass the checks
-	 * before any of them commits. Held until the request ends, after the commit.
+	 * One post per network (address, or IPv6 /64) and per browser token in flight at a time, so
+	 * parallel requests cannot all pass the checks before any of them commits.
+	 *
+	 * @param int $boardUid Board uid.
+	 * @param string $ip Poster's address.
+	 * @param string $tokenHash Visitor token hash, '' for none.
+	 * @return void
 	 */
-	private function lockAddress(int $boardUid, string $ip): void {
-		$name = 'koko_flood:' . $boardUid . ':' . sha1($ip);
+	private function lockPoster(int $boardUid, string $ip, string $tokenHash): void {
+		// the network
+		$this->takeFloodLock($boardUid, 'ip:' . ipNetwork::rateKey($ip));
+
+		// the browser, when it has a token
+		if ($tokenHash !== '') {
+			$this->takeFloodLock($boardUid, 'token:' . $tokenHash);
+		}
+	}
+
+	/**
+	 * Take one named flood lock, held until the request ends, after the commit.
+	 *
+	 * @param int $boardUid Board uid.
+	 * @param string $key What the lock is for.
+	 * @return void
+	 * @throws BoardException When another request holds it.
+	 */
+	private function takeFloodLock(int $boardUid, string $key): void {
+		$name = 'koko_flood:' . $boardUid . ':' . sha1($key);
 
 		if (!$this->floodRepository->tryLock($name)) {
 			throw new BoardException(_T('antiflood_too_fast'), 429);
@@ -142,9 +168,12 @@ class moduleMain extends abstractModuleMain {
 
 		$banService = $this->getBanService();
 
-		$this->moduleContext->transactionManager->afterRollback(static function () use ($banService, $ip, $now, $seconds) {
+		// an IPv6 poster is muted on the whole /64 they could rotate through
+		$pattern = ipNetwork::banPatternFor($ip);
+
+		$this->moduleContext->transactionManager->afterRollback(static function () use ($banService, $pattern, $now, $seconds) {
 			$banService->fileBan(
-				$ip,
+				$pattern,
 				GLOBAL_BOARD_UID,
 				[banCheckpoint::POST->value],
 				$now + $seconds,

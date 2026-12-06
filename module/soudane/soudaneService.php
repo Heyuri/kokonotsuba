@@ -110,6 +110,9 @@ class soudaneService {
 
 		// call the repo to add a new vote to the table
 		$this->soudaneRepository->insertVote($postUid, $ipAddress, $isYeah);
+
+		// two racing requests can both insert: keep only the first of this voter's rows
+		$this->soudaneRepository->deleteDuplicateVotes($postUid, $ipAddress, $isYeah);
 	}
 
 	/**

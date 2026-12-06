@@ -4,6 +4,9 @@ namespace Kokonotsuba\Modules\privateMessage;
 
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
+use Kokonotsuba\database\query\queryBuilder;
+use Kokonotsuba\database\query\sql;
+use Kokonotsuba\database\query\sqlExpr;
 
 class messageRepository extends baseRepository {
 	public function __construct(
@@ -51,114 +54,108 @@ class messageRepository extends baseRepository {
 	}
 
 	public function getMessagesForTripCode(string $tripCode, string $contactTrip, int $offset, int $limit): array {
-		$query = "SELECT * FROM {$this->table} 
-				WHERE (sender_tripcode = :trip_sender AND recipient_tripcode = :contact_recipient) 
-				   OR (sender_tripcode = :contact_sender AND recipient_tripcode = :trip_recipient)
-				ORDER BY date_sent ASC";
-
-		$params = [
-			':trip_sender' => $tripCode,
-			':contact_recipient' => $contactTrip,
-			':contact_sender' => $contactTrip,
-			':trip_recipient' => $tripCode,
-		];
-
-		$this->paginate($query, $params, $limit, $offset);
-		return $this->queryAll($query, $params);
+		// both directions of the conversation, oldest first
+		return $this->from()
+			->whereExpr($this->conversationVisibleTo($tripCode, $contactTrip))
+			->orderBy('date_sent', 'ASC')
+			->limit($limit, $offset)
+			->get();
 	}
 
 	public function getConversationCount(string $tripCode, string $contactTrip): int {
-		return $this->count(
-			"(sender_tripcode = :trip_sender AND recipient_tripcode = :contact_recipient) 
-			 OR (sender_tripcode = :contact_sender AND recipient_tripcode = :trip_recipient)",
-			[
-				':trip_sender' => $tripCode,
-				':contact_recipient' => $contactTrip,
-				':contact_sender' => $contactTrip,
-				':trip_recipient' => $tripCode,
-			]
-		);
+		// both directions of the conversation
+		return $this->from()
+			->whereExpr($this->conversationVisibleTo($tripCode, $contactTrip))
+			->count();
 	}
 
 	public function getLatestUniqueMessages(string $userTripCode): array {
-		$query = "
-			SELECT 
-				id, 
-				sender_tripcode, 
-				sender_name,
-				recipient_tripcode, 
-				message_body, 
-				message_subject, 
-				date_sent, 
-				is_read,
-				contact_tripcode
-			FROM (
-				SELECT 
-					id, 
-					sender_tripcode, 
-					sender_name,
-					recipient_tripcode, 
-					message_body, 
-					message_subject, 
-					date_sent, 
-					is_read,
-					CASE 
-						WHEN sender_tripcode = :user_trip_case THEN recipient_tripcode 
-						ELSE sender_tripcode 
-					END as contact_tripcode,
-					ROW_NUMBER() OVER (
-						PARTITION BY CASE 
-							WHEN sender_tripcode = :user_trip_partition THEN recipient_tripcode 
-							ELSE sender_tripcode 
-						END
-						ORDER BY date_sent DESC, id DESC
-					) as rn
-				FROM {$this->table}
-				WHERE sender_tripcode = :user_trip_sender 
-				   OR recipient_tripcode = :user_trip_recipient
-			) sub
-			WHERE rn = 1
-			ORDER BY date_sent DESC
-		";
+		// columns every conversation row carries
+		$columns = ['id', 'sender_tripcode', 'sender_name', 'recipient_tripcode', 'message_body', 'message_subject', 'date_sent', 'is_read'];
 
-		$params = [
-			':user_trip_case' => $userTripCode,
-			':user_trip_partition' => $userTripCode,
-			':user_trip_sender' => $userTripCode,
-			':user_trip_recipient' => $userTripCode,
-		];
+		// newest message per contact, newest conversation first
+		return $this->fromDerived($this->rankedMessagesFor($userTripCode, $columns), 'sub')
+			->select(...$columns)
+			->select('contact_tripcode')
+			->where('rn', 1)
+			->orderBy('date_sent', 'DESC')
+			->get();
+	}
 
-		return $this->queryAll($query, $params);
+	/**
+	 * A user's messages tagged with the other party and ranked newest first per party.
+	 *
+	 * @param string   $userTripCode User's trip key.
+	 * @param string[] $columns      Message columns to carry through.
+	 * @return queryBuilder
+	 */
+	private function rankedMessagesFor(string $userTripCode, array $columns): queryBuilder {
+		// rank within each conversation, newest first
+		$rank = sql::over(sql::fn('ROW_NUMBER'))
+			->partitionBy($this->contactTripFor($userTripCode))
+			->orderBy('date_sent', 'DESC')
+			->orderBy('id', 'DESC');
+
+		// every message the user sent or received
+		return $this->from()
+			->select(...$columns)
+			->selectAs($this->contactTripFor($userTripCode), 'contact_tripcode')
+			->selectAs($rank, 'rn')
+			->whereExpr($this->visibleTo($userTripCode));
+	}
+
+	/**
+	 * The other party of a message, seen from the given user.
+	 *
+	 * @param string $userTripCode User's trip key.
+	 * @return sqlExpr
+	 */
+	private function contactTripFor(string $userTripCode): sqlExpr {
+		// recipient when the user sent it, otherwise the sender
+		return sql::case()
+			->when(sql::op('sender_tripcode', '=', sql::value($userTripCode)), sql::col('recipient_tripcode'))
+			->else(sql::col('sender_tripcode'));
+	}
+
+	/**
+	 * Condition matching messages from one trip to another.
+	 *
+	 * @param string $senderTripCode    Sender trip key.
+	 * @param string $recipientTripCode Recipient trip key.
+	 * @return sqlExpr
+	 */
+	private function sentBetween(string $senderTripCode, string $recipientTripCode): sqlExpr {
+		// sender and recipient both match
+		return sql::op(
+			sql::op('sender_tripcode', '=', sql::value($senderTripCode)),
+			'AND',
+			sql::op('recipient_tripcode', '=', sql::value($recipientTripCode))
+		);
 	}
 
 	public function markMessagesAsRead(string $recipientTripCode, string $senderTripCode): void {
-		$this->query(
-			"UPDATE {$this->table} SET is_read = 1 
-			 WHERE recipient_tripcode = :recipient AND sender_tripcode = :sender AND is_read = 0",
-			[':recipient' => $recipientTripCode, ':sender' => $senderTripCode]
-		);
+		// unread messages in this direction
+		$this->from()
+			->where('recipient_tripcode', $recipientTripCode)
+			->where('sender_tripcode', $senderTripCode)
+			->where('is_read', 0)
+			->update(['is_read' => 1]);
 	}
 
 	public function getAllMessagesForUser(string $userTripCode, int $offset, int $limit): array {
-		$query = "SELECT * FROM {$this->table} 
-				WHERE sender_tripcode = :trip_sender 
-				   OR recipient_tripcode = :trip_recipient
-				ORDER BY date_sent DESC";
-
-		$params = [
-			':trip_sender' => $userTripCode,
-			':trip_recipient' => $userTripCode,
-		];
-
-		$this->paginate($query, $params, $limit, $offset);
-		return $this->queryAll($query, $params);
+		// everything the user sent or received and has not deleted, newest first
+		return $this->from()
+			->whereExpr($this->visibleTo($userTripCode))
+			->orderBy('date_sent', 'DESC')
+			->limit($limit, $offset)
+			->get();
 	}
 
 	public function getAllMessagesCountForUser(string $userTripCode): int {
-		return $this->count(
-			"sender_tripcode = :trip_sender OR recipient_tripcode = :trip_recipient",
-			[':trip_sender' => $userTripCode, ':trip_recipient' => $userTripCode]
-		);
+		// sent or received by the user and not deleted on their side
+		return $this->from()
+			->whereExpr($this->visibleTo($userTripCode))
+			->count();
 	}
 
 	public function getMessageById(int $messageId): ?array {
@@ -170,10 +167,11 @@ class messageRepository extends baseRepository {
 	}
 
 	public function getAllMessages(int $offset, int $limit): array {
-		$query = "SELECT * FROM {$this->table} ORDER BY date_sent DESC";
-		$params = [];
-		$this->paginate($query, $params, $limit, $offset);
-		return $this->queryAll($query, $params);
+		// every message, newest first
+		return $this->from()
+			->orderBy('date_sent', 'DESC')
+			->limit($limit, $offset)
+			->get();
 	}
 
 	public function getAllMessagesCount(): int {
@@ -181,37 +179,151 @@ class messageRepository extends baseRepository {
 	}
 
 	public function getUnreadMessageCount(string $recipientTripCode): int {
-		return $this->count(
-			"recipient_tripcode = :recipient AND is_read = 0",
-			[':recipient' => $recipientTripCode]
-		);
+		// unread messages addressed to the user
+		return $this->from()
+			->where('recipient_tripcode', $recipientTripCode)
+			->where('recipient_deleted', 0)
+			->where('is_read', 0)
+			->count();
 	}
 
 	public function deleteMessages(array $ids): void {
 		$this->deleteWhereIn('id', $ids);
 	}
 
-	// Delete only the messages the user is actually party to, so a user can't
-	// remove conversations they aren't part of by forging ids in the POST.
+	/**
+	 * Delete messages on the user's side only. Each side hides its own copy; a row goes
+	 * once both sides have deleted it. Ids the user is not party to are ignored, so a
+	 * forged POST cannot touch other conversations.
+	 *
+	 * @param array<int, int> $ids Message ids.
+	 * @param string $userTripCode User's trip key.
+	 * @return void
+	 */
 	public function deleteMessagesForUser(array $ids, string $userTripCode): void {
+		// nothing selected
 		if (empty($ids)) {
 			return;
 		}
 
-		$placeholders = [];
-		$params = [':trip_sender' => $userTripCode, ':trip_recipient' => $userTripCode];
-		foreach (array_values($ids) as $i => $id) {
-			$key = ":id_{$i}";
-			$placeholders[] = $key;
-			$params[$key] = $id;
-		}
-		$in = '(' . implode(', ', $placeholders) . ')';
+		// hide the copies the user sent
+		$this->markDeletedFor($ids, 'sender_tripcode', 'sender_deleted', $userTripCode);
 
-		$this->query(
-			"DELETE FROM {$this->table}
-			 WHERE id IN {$in}
-			   AND (sender_tripcode = :trip_sender OR recipient_tripcode = :trip_recipient)",
-			$params
+		// hide the copies the user received
+		$this->markDeletedFor($ids, 'recipient_tripcode', 'recipient_deleted', $userTripCode);
+
+		// drop rows neither side can see any more
+		$this->from()
+			->whereIn('id', $ids)
+			->where('sender_deleted', 1)
+			->where('recipient_deleted', 1)
+			->delete();
+	}
+
+	/**
+	 * Set one side's deleted flag on the given ids where the user is that side.
+	 *
+	 * @param array<int, int> $ids Message ids.
+	 * @param string $tripColumn sender_tripcode or recipient_tripcode.
+	 * @param string $flagColumn The matching *_deleted column.
+	 * @param string $userTripCode User's trip key.
+	 * @return void
+	 */
+	private function markDeletedFor(array $ids, string $tripColumn, string $flagColumn, string $userTripCode): void {
+		$this->from()
+			->whereIn('id', $ids)
+			->where($tripColumn, $userTripCode)
+			->update([$flagColumn => 1]);
+	}
+
+	/**
+	 * Messages a trip sent since a time, for the send limit.
+	 *
+	 * @param string $senderTripCode Sender trip key.
+	 * @param string $since Y-m-d H:i:s lower bound.
+	 * @return int
+	 */
+	public function countSentByTripSince(string $senderTripCode, string $since): int {
+		return $this->from()
+			->where('sender_tripcode', $this->normalizeTripCode($senderTripCode))
+			->where('date_sent', '>=', $since)
+			->count();
+	}
+
+	/**
+	 * Messages sent from an address since a time, for the send limit.
+	 *
+	 * @param array<int, string> $ipForms Every stored form of the address (raw and anonymized).
+	 * @param string $since Y-m-d H:i:s lower bound.
+	 * @return int
+	 */
+	public function countSentByIpSince(array $ipForms, string $since): int {
+		return $this->from()
+			->whereIn('ip_address', $ipForms)
+			->where('date_sent', '>=', $since)
+			->count();
+	}
+
+	/**
+	 * Whether the user may still see a message: they are a party and have not deleted it.
+	 *
+	 * @param array<string, mixed> $message Message row.
+	 * @param string $userTripCode User's trip key.
+	 * @return bool
+	 */
+	public static function isVisibleTo(array $message, string $userTripCode): bool {
+		$sentAndKept = $message['sender_tripcode'] === $userTripCode && empty($message['sender_deleted']);
+
+		$receivedAndKept = $message['recipient_tripcode'] === $userTripCode && empty($message['recipient_deleted']);
+
+		return $sentAndKept || $receivedAndKept;
+	}
+
+	/**
+	 * Condition matching messages the user sent or received and has not deleted.
+	 *
+	 * @param string $userTripCode User's trip key.
+	 * @return sqlExpr
+	 */
+	private function visibleTo(string $userTripCode): sqlExpr {
+		// either side is the user, counting only their own undeleted copy
+		return sql::op(
+			$this->sideKept('sender_tripcode', 'sender_deleted', $userTripCode),
+			'OR',
+			$this->sideKept('recipient_tripcode', 'recipient_deleted', $userTripCode)
+		);
+	}
+
+	/**
+	 * Condition matching both directions of a conversation, as seen by the user.
+	 *
+	 * @param string $userTripCode User's trip key.
+	 * @param string $contactTrip The other party's trip key.
+	 * @return sqlExpr
+	 */
+	private function conversationVisibleTo(string $userTripCode, string $contactTrip): sqlExpr {
+		// what the user sent and kept
+		$sent = sql::op($this->sentBetween($userTripCode, $contactTrip), 'AND', sql::op('sender_deleted', '=', sql::value(0)));
+
+		// what the user received and kept
+		$received = sql::op($this->sentBetween($contactTrip, $userTripCode), 'AND', sql::op('recipient_deleted', '=', sql::value(0)));
+
+		return sql::op($sent, 'OR', $received);
+	}
+
+	/**
+	 * Condition: the user is this side of the message and has not deleted it.
+	 *
+	 * @param string $tripColumn sender_tripcode or recipient_tripcode.
+	 * @param string $flagColumn The matching *_deleted column.
+	 * @param string $userTripCode User's trip key.
+	 * @return sqlExpr
+	 */
+	private function sideKept(string $tripColumn, string $flagColumn, string $userTripCode): sqlExpr {
+		return sql::op(
+			sql::op($tripColumn, '=', sql::value($userTripCode)),
+			'AND',
+			sql::op($flagColumn, '=', sql::value(0))
 		);
 	}
 }

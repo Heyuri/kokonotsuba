@@ -3,6 +3,7 @@
 namespace Kokonotsuba\Modules\search;
 
 use Kokonotsuba\database\databaseConnection;
+use Kokonotsuba\database\filter\filterSet;
 use Kokonotsuba\module_classes\abstractModuleMain;
 use Kokonotsuba\module_classes\traits\listeners\TopLinksListenerTrait;
 use Kokonotsuba\module_classes\traits\listeners\ModuleHeaderListenerTrait;
@@ -13,7 +14,6 @@ use Kokonotsuba\template\templateEngine;
 
 use function Kokonotsuba\libraries\_T;
 use function Puchiko\strings\buildSmartQuery;
-use function Kokonotsuba\libraries\getFiltersFromRequest;
 use function Kokonotsuba\libraries\createAssocArrayFromBoardArray;
 use function Kokonotsuba\libraries\html\generateBoardListCheckBoxHTML;
 use function Kokonotsuba\libraries\stripExtension;
@@ -86,7 +86,16 @@ class moduleMain extends abstractModuleMain {
 		];
 
 		// get filters from request
-		$filtersFromRequest = getFiltersFromRequest($this->modulePageUrl, $isSubmission, $defaultFilters, $this->moduleContext->request);
+		// read and clean the form (no SQL rules: the search repository builds its own query)
+		$filterForm = new filterSet([]);
+		$filtersFromRequest = $filterForm->fromRequest($this->moduleContext->request, $defaultFilters);
+		$filterForm->redirectIfSubmitted($this->modulePageUrl, $isSubmission, $defaultFilters, $filtersFromRequest);
+
+		// get selected boards from request, limited to the boards this viewer may search, each once
+		$boardUids = $this->resolveRequestedBoardUids($boards);
+
+		// links carry the cleaned list, never the raw (possibly padded) one
+		$filtersFromRequest['board'] = $boardUids;
 
 		// build clean url
 		$cleanUrl = buildSmartQuery($this->modulePageUrl, $defaultFilters, $filtersFromRequest, true);
@@ -119,15 +128,6 @@ class moduleMain extends abstractModuleMain {
 			'no' => $this->moduleContext->request->getParameter('searchPostNumber', 'GET', ''),
 			'tag' => $this->moduleContext->request->getParameter('searchTag', 'GET', ''),
 		];
-
-		// get selected boards from request
-		$boardUids = $this->moduleContext->request->getParameter('board', 'GET') ?? $this->getUidsFromBoards($boards);
-
-		// convert to array of integers
-		if (!is_array($boardUids) && !empty($boardUids)) {
-			// convert to array of integers
-			$boardUids = explode(' ', $boardUids);
-		}
 
 		// the From/To days are picked in this board's local time; convert them to the
 		// UTC bounds the posts table stores
@@ -457,7 +457,10 @@ class moduleMain extends abstractModuleMain {
 
 			$out = '<div id="searchresult">' . $resultList . '</div>';
 	
-			$out .= drawPager($searchPostsPerPage, $totalPostHits, $searchUrl, $this->moduleContext->request);
+			// the pager stops where the service stops serving pages
+			$pagedHits = min($totalPostHits, postSearchService::MAX_PAGE * $searchPostsPerPage);
+
+			$out .= drawPager($searchPostsPerPage, $pagedHits, $searchUrl, $this->moduleContext->request);
 			return $out;
 		} else {
 			return $this->renderNoResultsMessage();
@@ -475,5 +478,40 @@ class moduleMain extends abstractModuleMain {
 		}
 		return $boardUids;
 	}
-	
+
+	/**
+	 * Read the requested board UIDs and keep only those the viewer may search.
+	 *
+	 * The result is a reindexed list of ints, so no request key ever reaches a placeholder name.
+	 * An absent or fully rejected selection falls back to every allowed board.
+	 *
+	 * @param array $boards Boards this viewer may search.
+	 * @return int[] Board UIDs to search.
+	 */
+	private function resolveRequestedBoardUids(array $boards): array {
+		// boards the viewer is allowed to search
+		$allowedUids = array_map('intval', $this->getUidsFromBoards($boards));
+
+		// raw selection from the query string
+		$requested = $this->moduleContext->request->getParameter('board', 'GET');
+
+		// a plain string is a space separated list
+		if (is_string($requested)) {
+			$requested = explode(' ', $requested);
+		}
+
+		// nothing usable selected
+		if (!is_array($requested)) {
+			return $allowedUids;
+		}
+
+		// keep digit-only values, as ints
+		$requestedUids = array_map('intval', array_filter($requested, 'is_numeric'));
+
+		// drop boards the viewer cannot see and reindex
+		$selected = array_values(array_intersect($allowedUids, $requestedUids));
+
+		return empty($selected) ? $allowedUids : $selected;
+	}
+
 }

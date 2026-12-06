@@ -4,7 +4,8 @@ namespace Kokonotsuba\news;
 
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
-use Kokonotsuba\database\SqlExpression;
+use Kokonotsuba\database\query\queryBuilder;
+use Kokonotsuba\database\query\sql;
 
 /** Front page news entries, newest first. */
 class newsRepository extends baseRepository {
@@ -22,25 +23,52 @@ class newsRepository extends baseRepository {
 	 * @return newsEntry[]
 	 */
 	public function listEntries(bool $includeDrafts, int $limit, int $offset): array {
-		$query = $this->selectSql() . ($includeDrafts ? '' : ' WHERE n.is_published = 1')
-			. ' ORDER BY n.created_at DESC, n.id DESC';
-		$params = [];
-		$this->paginate($query, $params, $limit, $offset);
+		// every entry with its author
+		$query = $this->entriesWithAuthor();
 
-		return array_map(newsEntry::fromRow(...), $this->queryAll($query, $params));
+		// hide drafts
+		if (!$includeDrafts) {
+			$query->where('n.is_published', 1);
+		}
+
+		// one page, newest first
+		$rows = $query
+			->orderBy('n.created_at', 'DESC')
+			->orderBy('n.id', 'DESC')
+			->limit($limit, $offset)
+			->get();
+
+		return array_map(newsEntry::fromRow(...), $rows);
 	}
 
+	/**
+	 * Number of entries, drafts included only when asked.
+	 *
+	 * @param bool $includeDrafts Count unpublished entries too.
+	 * @return int
+	 */
 	public function countEntries(bool $includeDrafts): int {
-		return $this->count($includeDrafts ? '' : 'is_published = 1');
+		$query = $this->from();
+
+		// drafts only when asked for
+		if (!$includeDrafts) {
+			$query->where('is_published', 1);
+		}
+
+		return $query->count();
 	}
 
 	/** Whether an entry with this subject was posted at this time, so an import can skip it. */
 	public function hasEntry(string $subject, string $createdAt): bool {
-		return $this->count('subject = :subject AND created_at = :created_at', [':subject' => $subject, ':created_at' => $createdAt]) > 0;
+		return $this->from()
+			->where('subject', $subject)
+			->where('created_at', $createdAt)
+			->exists();
 	}
 
 	public function findEntry(int $id): ?newsEntry {
-		$row = $this->queryOne($this->selectSql() . ' WHERE n.id = :id', [':id' => $id]);
+		// one entry by id
+		$row = $this->entriesWithAuthor()->where('n.id', $id)->first();
 
 		return $row ? newsEntry::fromRow($row) : null;
 	}
@@ -69,7 +97,7 @@ class newsRepository extends baseRepository {
 			'byline' => $byline,
 			'email' => $email,
 			'is_published' => (int)$isPublished,
-			'updated_at' => SqlExpression::now(),
+			'updated_at' => sql::now(),
 		], 'id', $id);
 	}
 
@@ -77,8 +105,15 @@ class newsRepository extends baseRepository {
 		$this->deleteWhere('id', $id);
 	}
 
-	private function selectSql(): string {
-		return "SELECT n.*, a.username AS author_name FROM {$this->table} n"
-			. " LEFT JOIN {$this->accountTable} a ON a.id = n.author_id";
+	/**
+	 * Builder over news entries (alias n) with the author's username as author_name.
+	 *
+	 * @return queryBuilder
+	 */
+	private function entriesWithAuthor(): queryBuilder {
+		return $this->from(null, 'n')
+			->select('n.*')
+			->selectAs('a.username', 'author_name')
+			->leftJoin($this->accountTable, 'a', 'a.id', '=', 'n.author_id');
 	}
 }

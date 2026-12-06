@@ -6,12 +6,12 @@ Mod_Readonly - Add this to the boards config to make it admin-only
 namespace Kokonotsuba\Modules\readOnly;
 
 use Kokonotsuba\module_classes\abstractModuleMain;
-use Kokonotsuba\module_classes\traits\listeners\RegistBeginListenerTrait;
+use Kokonotsuba\module_classes\traits\listeners\RegistGateListenerTrait;
 use Kokonotsuba\error\BoardException;
 use Kokonotsuba\userRole;
 
 class moduleMain extends abstractModuleMain {
-	use RegistBeginListenerTrait;
+	use RegistGateListenerTrait;
 
 	private $ALLOWREPLY, $MINIMUM_ROLE; // Allow replies
 
@@ -19,7 +19,7 @@ class moduleMain extends abstractModuleMain {
 		$this->ALLOWREPLY = $this->getModuleConfig('ALLOW_REPLY');
 		$this->MINIMUM_ROLE = $this->getModuleConfig('MINIMUM_ROLE', userRole::LEV_MODERATOR);
 
-		$this->listenRegistBegin('onRegistBegin');
+		$this->listenRegistGate('onRegistGate');
 	}
 
 	public function getName(): string {
@@ -30,7 +30,7 @@ class moduleMain extends abstractModuleMain {
 		return 'VERSION 9001';
 	}
 
-	public function onRegistBegin(array &$registInfo): void {
+	public function onRegistGate(array &$registInfo): void {
 		$roleLevel = $registInfo['roleLevel'];
 		$isNewThread = $registInfo['isThreadSubmit'];
 

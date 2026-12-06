@@ -2,7 +2,6 @@
 
 namespace Kokonotsuba\Modules\onlineCounter;
 
-use Kokonotsuba\ip\IPAddress;
 use Kokonotsuba\module_classes\abstractModuleMain;
 use Kokonotsuba\module_classes\traits\listeners\PostMenuListListenerTrait;
 use Kokonotsuba\module_classes\traits\listeners\IncludeScriptTrait;
@@ -48,140 +47,172 @@ class moduleMain extends abstractModuleMain {
 		$this->includeStylesheet('onlineCounter.css', $moduleHeader);
 	}
 
+	/** Rows the counter file may hold; past it the oldest are dropped. */
+	private const MAX_ROWS = 20000;
+
+	/** Seconds before the same visitor's row is rewritten. */
+	private const REFRESH_SECONDS = 60;
+
 	/**
-	 * Tracks active users based on their IP addresses and a timeout period.
-	 * The method logs each user's activity, removes inactive ones, and returns the count of active users.
+	 * Record the visitor and return how many distinct visitors were active within the timeout.
+	 * Visitors are stored as keyed hashes of their /24 (IPv4) or /64 (IPv6), never raw addresses.
+	 *
+	 * @return int
 	 */
-	private function getUserCount() {
-		// Ensure the counter file exists
-		touch($this->usercounter);
+	private function getUserCount(): int {
+		// a separate lock file: the data file is swapped by rename, so a lock on it locks nothing
+		$lock = @fopen($this->usercounter . '.lock', 'c');
+		if (!$lock) {
+			return 0;
+		}
 
-		// Open file for both reading and writing; "c+" creates it if missing
-		$fp = fopen($this->usercounter, "c+");
-		if (!$fp) return 0;
+		flock($lock, LOCK_EX);
 
-		// Lock file to prevent concurrent access (important under high traffic)
-		flock($fp, LOCK_EX);
+		// active rows, this visitor's included
+		$activeUsers = $this->recordVisit($this->readActiveUsers(time()), time());
 
-		// Read all lines from the counter file (ignore empty lines)
-		$usr_arr = file($this->usercounter, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+		flock($lock, LOCK_UN);
+		fclose($lock);
 
-		$currentTime = time();
-
-		// get IP object
-		$addr = $this->moduleContext->request->userIp();
-		
-		// get addr string
-		$addrString = $addr->__toString();
-
-		// Clean and rebuild the list of active users
-		$activeUsers = $this->filterActiveUsers($usr_arr, $currentTime, $addrString);
-
-		// Add or update the current user's timestamp
-		$activeUsers[$addrString] = $currentTime;
-
-		// Rewrite the entire file with the updated list
-		$this->writeActiveUsers($activeUsers);
-
-		// Release file lock and close handle
-		flock($fp, LOCK_UN);
-		fclose($fp);
-
-		// Return total active user count
-		return $this->countUniqueUsers($activeUsers);
+		return count($activeUsers);
 	}
 
 	/**
-	 * Filters the list of user entries, keeping only those still active within the timeout.
-	 * 
-	 * @param array $usr_arr Lines read from the user counter file.
-	 * @param int $currentTime Current timestamp in minutes.
-	 * @param string $currentAddr IP address of the current user.
-	 * @return array Array of active users in [ip => timestamp] format.
+	 * Add or refresh this visitor's row, writing the file only when something changed.
+	 *
+	 * @param array<string, int> $activeUsers Active rows, key => timestamp.
+	 * @param int $currentTime Now.
+	 * @return array<string, int> Rows after the visit.
 	 */
-	private function filterActiveUsers($usr_arr, $currentTime, $currentAddr) {
-		$activeUsers = [];
+	private function recordVisit(array $activeUsers, int $currentTime): array {
+		$key = $this->visitorKey();
 
-		foreach ($usr_arr as $line) {
-			$line = trim($line);
-			if (empty($line)) continue;
-
-			// Safely split the line into IP and timestamp
-			list($ip_addr, $stamp) = explode("|", $line) + [null, null];
-
-			// Validate and retain only active, non-duplicate IPs
-			if (is_numeric($stamp) && ($currentTime - $stamp) < ($this->timeout * 60) && $ip_addr != $currentAddr) {
-				$activeUsers[$ip_addr] = $stamp;
-			}
+		// seen recently: nothing to write
+		if (isset($activeUsers[$key]) && $currentTime - $activeUsers[$key] < self::REFRESH_SECONDS) {
+			return $activeUsers;
 		}
+
+		$activeUsers[$key] = $currentTime;
+
+		// newest last, capped
+		$activeUsers = $this->capRows($activeUsers);
+
+		$this->writeActiveUsers($activeUsers);
 
 		return $activeUsers;
 	}
 
 	/**
-	 * Counts unique active users, grouping IPv4 addresses by /24
-	 * to prevent dynamic IPs from inflating the total.
+	 * Keep only the newest MAX_ROWS rows.
 	 *
-	 * @param array $activeUsers Associative array in [ip => timestamp] format.
-	 * @return int Number of unique users.
+	 * @param array<string, int> $activeUsers Rows.
+	 * @return array<string, int>
 	 */
-	private function countUniqueUsers(array $activeUsers): int {
-		$uniqueUsers = [];
-
-		// get IPs
-		$activeIPs = array_keys($activeUsers);
-
-		foreach ($activeIPs as $ip) {
-			if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
-				// Group IPv4 addresses by first three octets (/24)
-				$parts = explode('.', $ip);
-				$key = $parts[0] . '.' . $parts[1] . '.' . $parts[2];
-			} else {
-				// IPv6 addresses are counted individually
-				$key = $ip;
-			}
-
-			// Only count the first user seen per group
-			if (!isset($uniqueUsers[$key])) {
-				$uniqueUsers[$key] = true;
-			}
+	private function capRows(array $activeUsers): array {
+		// under the cap
+		if (count($activeUsers) <= self::MAX_ROWS) {
+			return $activeUsers;
 		}
 
-		return count($uniqueUsers);
+		asort($activeUsers);
+
+		return array_slice($activeUsers, -self::MAX_ROWS, null, true);
 	}
 
 	/**
-	 * Safely writes the current list of active users to the counter file.
+	 * The visitor's stored key: an HMAC of its /24 or /64, so the file never holds an address
+	 * and rotating through one IPv6 /64 counts once.
 	 *
-	 * This function performs an atomic write operation to prevent file corruption
-	 * or data loss during concurrent access or unexpected process termination.
-	 * It first writes the updated user data to a temporary file, then replaces
-	 * the original counter file using a rename operation — which is atomic
-	 * on most file systems.
+	 * @return string
+	 */
+	private function visitorKey(): string {
+		$ip = $this->moduleContext->request->userIp()->__toString();
+
+		return substr(hash_hmac('sha256', $this->networkOf($ip), (string)$this->getConfig('TRIPSALT', '')), 0, 20);
+	}
+
+	/**
+	 * The /24 of an IPv4 address or the /64 of an IPv6 one, as text.
 	 *
-	 * Each user entry is written in the format "ip|timestamp", one per line.
-	 * The timestamp should represent the user's last active time in seconds.
+	 * @param string $ip Address.
+	 * @return string
+	 */
+	private function networkOf(string $ip): string {
+		$packed = @inet_pton($ip);
+
+		// not an address: use it as given
+		if ($packed === false) {
+			return $ip;
+		}
+
+		// first three or first eight bytes
+		return bin2hex(substr($packed, 0, strlen($packed) === 4 ? 3 : 8));
+	}
+
+	/**
+	 * Read the rows still inside the timeout. Rows past MAX_ROWS are never read.
 	 *
-	 * @param array $activeUsers Associative array of active users in [ip => timestamp] format.
-	 *                           Keys are IP addresses, and values are integer timestamps.
+	 * @param int $currentTime Now.
+	 * @return array<string, int> key => timestamp.
+	 */
+	private function readActiveUsers(int $currentTime): array {
+		$fp = @fopen($this->usercounter, 'r');
+
+		// no file yet
+		if (!$fp) {
+			return [];
+		}
+
+		$activeUsers = [];
+
+		// line by line, bounded
+		for ($i = 0; $i <= self::MAX_ROWS && ($line = fgets($fp, 256)) !== false; $i++) {
+			$this->keepActiveLine($activeUsers, $line, $currentTime);
+		}
+
+		fclose($fp);
+
+		return $activeUsers;
+	}
+
+	/**
+	 * Add one "key|timestamp" line to the rows if it is still inside the timeout.
 	 *
+	 * @param array<string, int> &$activeUsers Rows.
+	 * @param string $line Line from the file.
+	 * @param int $currentTime Now.
+	 * @return void
+	 */
+	private function keepActiveLine(array &$activeUsers, string $line, int $currentTime): void {
+		[$key, $stamp] = explode('|', trim($line)) + [null, null];
+
+		// malformed or expired
+		if ($key === null || $key === '' || !is_numeric($stamp) || ($currentTime - (int)$stamp) >= ($this->timeout * 60)) {
+			return;
+		}
+
+		$activeUsers[$key] = (int)$stamp;
+	}
+
+	/**
+	 * Write the rows to a temporary file and rename it over the counter file.
+	 *
+	 * @param array<string, int> $activeUsers Rows, key => timestamp.
 	 * @return void
 	 */
 	private function writeActiveUsers(array $activeUsers): void {
-		// Create a temporary file for atomic replacement
-		$tempFile = $this->usercounter . '.tmp';
-		$fpTmp = fopen($tempFile, 'w');
+		$lines = '';
 
-		// Write all active users to the temporary file
-		foreach ($activeUsers as $ip => $stamp) {
-			fputs($fpTmp, "$ip|$stamp\n");
+		// one "key|timestamp" per line
+		foreach ($activeUsers as $key => $stamp) {
+			$lines .= "{$key}|{$stamp}\n";
 		}
 
-		// Close temporary file handle
-		fclose($fpTmp);
-
-		// Atomically replace the original file with the new one
-		rename($tempFile, $this->usercounter);
+		// atomic replace
+		$tempFile = $this->usercounter . '.tmp';
+		if (file_put_contents($tempFile, $lines) !== false) {
+			rename($tempFile, $this->usercounter);
+		}
 	}
 	
 	private function onRenderPostMenuList(string &$hookPostInfoHtml): void {

@@ -145,23 +145,4 @@ class capcodeService {
 			$this->capcodeRepository->delete($id);
 		});
 	}
-
-	/**
-	 * Retrieve the next AUTO_INCREMENT value for the capcode table.
-	 *
-	 * @return int|null Next auto-increment ID, or null if unavailable.
-	 */
-	public function getNextId(): ?int {
-		// init id to be set in transaction
-		$id = null;
-
-		// run through transaction
-		$this->inTransaction(function () use (&$id) {
-			// Retrieve the next AUTO_INCREMENT value
-			$id = $this->capcodeRepository->getNextAutoIncrement();
-		});
-
-		// return the id
-		return $id;
-	}
 }

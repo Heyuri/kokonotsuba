@@ -4,7 +4,7 @@ namespace Kokonotsuba\front_pages;
 
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
-use Kokonotsuba\database\SqlExpression;
+use Kokonotsuba\database\query\sql;
 
 /** Front page pages, in navigation order. */
 class frontPageRepository extends baseRepository {
@@ -14,29 +14,36 @@ class frontPageRepository extends baseRepository {
 
 	/** @return frontPage[] published pages shown in the navigation */
 	public function listNavPages(): array {
-		return $this->listWhere('is_published = 1 AND show_in_nav = 1');
+		// published pages flagged for the navigation
+		return $this->listPages(true);
 	}
 
 	/** @return frontPage[] every page, drafts included */
 	public function listAllPages(): array {
-		return $this->listWhere('');
+		// every page
+		return $this->listPages(false);
 	}
 
 	public function findBySlug(string $slug): ?frontPage {
-		$row = $this->queryOne("SELECT * FROM {$this->table} WHERE slug = :slug", [':slug' => $slug]);
+		// the page with this slug
+		$row = $this->from()->where('slug', $slug)->first();
 
 		return $row ? frontPage::fromRow($row) : null;
 	}
 
 	public function findById(int $id): ?frontPage {
-		$row = $this->queryOne("SELECT * FROM {$this->table} WHERE id = :id", [':id' => $id]);
+		// the page with this id
+		$row = $this->from()->where('id', $id)->first();
 
 		return $row ? frontPage::fromRow($row) : null;
 	}
 
 	/** Whether another page already has this slug. */
 	public function slugTaken(string $slug, ?int $exceptId = null): bool {
-		return $this->count('slug = :slug AND id <> :id', [':slug' => $slug, ':id' => $exceptId ?? 0]) > 0;
+		return $this->from()
+			->where('slug', $slug)
+			->where('id', '<>', $exceptId ?? 0)
+			->exists();
 	}
 
 	/** @return int the new page's id */
@@ -62,7 +69,7 @@ class frontPageRepository extends baseRepository {
 			'is_published' => (int)$isPublished,
 			'show_in_nav' => (int)$showInNav,
 			'nav_order' => $navOrder,
-			'updated_at' => SqlExpression::now(),
+			'updated_at' => sql::now(),
 		], 'id', $id);
 	}
 
@@ -70,10 +77,28 @@ class frontPageRepository extends baseRepository {
 		$this->deleteWhere('id', $id);
 	}
 
-	/** @return frontPage[] */
-	private function listWhere(string $where): array {
-		$query = "SELECT * FROM {$this->table}" . ($where !== '' ? " WHERE {$where}" : '') . ' ORDER BY nav_order ASC, title ASC, id ASC';
+	/**
+	 * Pages in navigation order.
+	 *
+	 * @param bool $navOnly Only published pages shown in the navigation.
+	 * @return frontPage[]
+	 */
+	private function listPages(bool $navOnly): array {
+		// every page
+		$query = $this->from();
 
-		return array_map(frontPage::fromRow(...), $this->queryAll($query));
+		// narrow to the navigation's pages
+		if ($navOnly) {
+			$query->where('is_published', 1)->where('show_in_nav', 1);
+		}
+
+		// navigation order
+		$rows = $query
+			->orderBy('nav_order')
+			->orderBy('title')
+			->orderBy('id')
+			->get();
+
+		return array_map(frontPage::fromRow(...), $rows);
 	}
 }

@@ -92,6 +92,11 @@ class modeHandler {
 			requirePostWithCsrf($request);
 		}
 
+		// token-less forms still refuse cross-site posts
+		if ($entry->csrf === csrfRule::SAME_ORIGIN) {
+			sameOriginGuard::assertSameOriginPost($request);
+		}
+
 		// Start Excimer profiler if enabled and this route is profiled
 		$profiler = null;
 		if (!empty($globalConfig['EXCIMER_PROFILING'])) {

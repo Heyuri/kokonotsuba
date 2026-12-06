@@ -5,13 +5,16 @@ namespace Kokonotsuba\post\deletion;
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
 use Kokonotsuba\database\OrderFieldWhitelistTrait;
+use Kokonotsuba\database\query\basePostQuery;
+use Kokonotsuba\database\query\conditionGroup;
+use Kokonotsuba\database\query\postQueryTables;
+use Kokonotsuba\database\query\queryBuilder;
+use Kokonotsuba\database\query\sql;
+use Kokonotsuba\database\query\sqlExpr;
 
-use function Kokonotsuba\libraries\getBasePostQuery;
 use function Kokonotsuba\libraries\mergeDeletedPostRows;
 use function Kokonotsuba\libraries\mergeMultiplePostRows;
-use function Kokonotsuba\libraries\pdoNamedPlaceholdersForIn;
-use function Kokonotsuba\libraries\pdoPlaceholdersForIn;
-use function Kokonotsuba\libraries\applyLikeIPFilter;
+use Kokonotsuba\database\filter\deletedPostFilters;
 
 /** Repository for tracking soft-deleted and purged post records, with paged retrieval and restoration support. */
 class deletedPostsRepository extends baseRepository {
@@ -72,20 +75,10 @@ class deletedPostsRepository extends baseRepository {
 	 * @return void
 	 */
 	public function restorePostData(int $deletedPostId, int $accountId): void {
-		// query to mark posts as restored
-		$query = $this->getBaseRestoreQuery();
-
-		// append where clause
-		$query .= " WHERE id = :deleted_post_id";
-
-		// parameters
-		$params = [
-			':account_id' => $accountId,
-			':deleted_post_id' => $deletedPostId
-		];
-
-		// execute the query
-		$this->query($query, $params); 
+		// mark the deletion record as restored
+		$this->from()
+			->where('id', $deletedPostId)
+			->update($this->restoreAssignments($accountId, ''));
 	}
 
 	/**
@@ -96,20 +89,12 @@ class deletedPostsRepository extends baseRepository {
 	 * @return void
 	 */
 	public function restoreFileOnlyEntriesByPostUid(int $postUid, int $accountId): void {
-		// query to mark open file-only entries as restored
-		$query = $this->getBaseRestoreQuery();
-
-		// append where clause
-		$query .= " WHERE post_uid = :post_uid AND file_only = 1 AND open_flag = 1";
-
-		// parameters
-		$params = [
-			':account_id' => $accountId,
-			':post_uid' => $postUid
-		];
-
-		// execute the query
-		$this->query($query, $params);
+		// mark open file-only entries as restored
+		$this->from()
+			->where('post_uid', $postUid)
+			->where('file_only', 1)
+			->where('open_flag', 1)
+			->update($this->restoreAssignments($accountId, ''));
 	}
 
 	/**
@@ -120,37 +105,28 @@ class deletedPostsRepository extends baseRepository {
 	 * @return void
 	 */
 	public function restorePostsByThreadUid(string $threadUid, int $accountId): void {
-		// query to mark posts as restored by thread uid
-		$query = "
-			UPDATE {$this->table} dp
-			INNER JOIN {$this->postTable} p ON p.post_uid = dp.post_uid
-			SET dp.restored_at = CURRENT_TIMESTAMP,
-				dp.restored_by = :account_id,
-				dp.file_only = 0
-			WHERE p.thread_uid = :thread_uid
-			AND (dp.by_proxy = 1
-			OR p.is_op = 1)
-		";
-
-		// parameters
-		$params = [
-			':thread_uid' => $threadUid,
-			':account_id' => $accountId
-		];
-
-		// execute restore query
-		$this->query($query, $params);
+		// proxy-deleted replies and the OP of the thread
+		$this->from(null, 'dp')
+			->join($this->postTable, 'p', 'p.post_uid', '=', 'dp.post_uid')
+			->where('p.thread_uid', $threadUid)
+			->whereGroup(fn($group) => $group->where('dp.by_proxy', 1)->orWhere('p.is_op', 1))
+			->update($this->restoreAssignments($accountId, 'dp.'));
 	}
 
-	private function getBaseRestoreQuery(): string {
-		// query to restore posts
-		$query = "UPDATE {$this->table} 
-				SET restored_at = CURRENT_TIMESTAMP,
-					restored_by = :account_id,
-					file_only = 0";
-
-		// return query
-		return $query;
+	/**
+	 * SET assignments that mark deletion records as restored.
+	 *
+	 * @param int    $accountId Account performing the restore.
+	 * @param string $prefix    Column prefix ('' or an alias followed by a dot).
+	 * @return array<string, mixed> column => value or sqlExpr
+	 */
+	private function restoreAssignments(int $accountId, string $prefix): array {
+		// stamp the restore time and account, and clear the file-only flag
+		return [
+			$prefix . 'restored_at' => sql::fn('CURRENT_TIMESTAMP'),
+			$prefix . 'restored_by' => $accountId,
+			$prefix . 'file_only' => 0,
+		];
 	}
 
 	/**
@@ -161,23 +137,24 @@ class deletedPostsRepository extends baseRepository {
 	 * @return void
 	 */
 	public function purgeDeletedPostById(int $deletedPostId): void {
-		// query to purge the post
 		// there's a foreign key with ON DELETE CASCADE on the deleted posts table so we only need to delete the post from the post table and it'll handle the associated row on its own
-		$query = "DELETE FROM {$this->postTable}
-			WHERE post_uid = (
-				SELECT post_uid
-				FROM {$this->table}
-				WHERE id = :deleted_post_id
-			);
-		";
+		$this->purgePostsByDeletionIds([$deletedPostId]);
+	}
 
-		// params
-		$params = [
-			':deleted_post_id' => $deletedPostId
-		];
+	/**
+	 * Delete the posts behind the given deletion record IDs from the posts table.
+	 *
+	 * @param int[] $deletedPostIds Deletion record IDs.
+	 * @return void
+	 */
+	private function purgePostsByDeletionIds(array $deletedPostIds): void {
+		// post uids behind the deletion records
+		$postUids = $this->from()->select('post_uid')->whereIn('id', $deletedPostIds);
 
-		// execute the query
-		$this->query($query, $params); 
+		// delete those posts; the cascade removes the deletion rows
+		$this->from($this->postTable)
+			->whereIn('post_uid', $postUids)
+			->delete();
 	}
 
 	/**
@@ -187,28 +164,56 @@ class deletedPostsRepository extends baseRepository {
 	 * @return array|false Array of merged post data arrays, or false if none found.
 	 */
 	public function getPostsByIdList(array $postUids): array|false {
-		// base query to get the posts data by deleted post id
-		$query = getBasePostQuery($this->postTable, $this->table, $this->fileTable, $this->threadTable, $this->soudaneTable, $this->noteTable, $this->accountTable,  true);
-		
-		// generate IN clause for post uids
-		$inClause = pdoPlaceholdersForIn($postUids);
+		// the posts behind those deletion ids
+		$deletedPostUids = $this->from()
+			->select('post_uid')
+			->whereIn('id', $postUids);
 
-		// append WHERE clause
-		$query .= " WHERE p.post_uid IN (
-					SELECT post_uid FROM {$this->table} WHERE id IN $inClause
-				)";
+		// full post query, deleted posts included
+		$query = basePostQuery::postCentric($this->selectWithoutTable(), $this->postQueryTables(), true)
+			->whereIn('p.post_uid', $deletedPostUids);
 
-		// parameters
-		$params = $postUids;
+		// fetch and merge attachment rows
+		return mergeMultiplePostRows($query->get());
+	}
 
-		// fetch the posts as an array
-		$posts = $this->queryAll($query, $params);
+	/**
+	 * Table names for the shared post queries.
+	 *
+	 * @return postQueryTables
+	 */
+	private function postQueryTables(): postQueryTables {
+		return new postQueryTables(
+			$this->postTable,
+			$this->table,
+			$this->fileTable,
+			$this->threadTable,
+			$this->soudaneTable,
+			$this->noteTable,
+			$this->accountTable,
+		);
+	}
 
-		// merge attachment rows
-		$posts = mergeMultiplePostRows($posts);
+	/**
+	 * Deletion-centric query (alias dp): each deletion row with its post, attachment, accounts and notes.
+	 *
+	 * @return queryBuilder
+	 */
+	private function deletionRowQuery(): queryBuilder {
+		return basePostQuery::deletionCentric($this->selectWithoutTable(), $this->postQueryTables());
+	}
 
-		// return posts
-		return $posts;
+	/**
+	 * Run a deletion-centric query and return its first merged deletion entry.
+	 *
+	 * @param queryBuilder $query Query from deletionRowQuery().
+	 * @return DeletedPost|false
+	 */
+	private function firstMergedDeletion(queryBuilder $query): DeletedPost|false {
+		// one entry per deleted_post_id, notes and attachments folded in
+		$deletedPost = mergeDeletedPostRows($query->get());
+
+		return $deletedPost[0] ?? false;
 	}
 
 	/**
@@ -242,127 +247,28 @@ class deletedPostsRepository extends baseRepository {
 		// Validate direction
 		$direction = self::sortDirection($direction);
 
-		// Parameters get accumulated here
-		$params = [];
-
-		// Step 1: build WHERE and JOIN clauses for deleted_posts
-		$filterResult = $this->buildDeletedPostsFilter($restoredOnly, $accountId, $params, $filters);
-		$filterClause = $filterResult['where'];
-		$joinClause = $filterResult['join'];
-
-		// Step 2: get a page of post_uid values representing logical deleted posts
+		// Step 1: get a page of post_uid values representing logical deleted posts
 		$postUids = $this->getPagedPostUids(
 			$amount,
 			$offset,
 			$orderBy,
 			$direction,
-			$filterClause,
-			$params,
-			$joinClause
+			$this->filteredDeletedPostsQuery($restoredOnly, $accountId, $filters)
 		);
 
 		if (!$postUids) {
 			return false;
 		}
 
-		// Step 3: fetch all deleted_posts rows for those post_uids
-		$rows = $this->fetchDeletedPostsForUids(
-			$postUids,
-			$filterClause,
-			$orderBy,
-			$direction,
-			$params
-		);
+		// Step 2: fetch all deleted_posts rows for those post_uids, under the same filters
+		$filteredRows = $this->deletionRowQuery();
+		$this->applyListingFilters($filteredRows, $restoredOnly, $accountId, $filters);
+		$rows = $this->fetchDeletedPostsForUids($filteredRows, $postUids, $orderBy, $direction);
 
-		// Step 4: merge into proper post entries with attachments + deletion metadata
+		// Step 3: merge into proper post entries with attachments + deletion metadata
 		$merged = mergeDeletedPostRows($rows);
 
 		return $merged ?: false;
-	}
-
-	/**
-	 * Build the WHERE clause that filters deleted_posts rows.
-	 *
-	 * This determines whether we show open or restored entries, and optionally
-	 * filters by which account deleted the entry. The method appends parameters
-	 * into $params by reference.
-	 *
-	 * @param bool      $restoredOnly  If true, return only restored rows; otherwise only open rows.
-	 * @param int|null  $accountId     Optional filter for dp.deleted_by.
-	 * @param array     $params        Parameter array passed by reference.
-	 *
-	 * @return array{where: string, join: string}
-	 */
-	private function buildDeletedPostsFilter(bool $restoredOnly, ?int $accountId, array &$params, array $filters = []): array {
-		$parts = [];
-		$needsPostJoin = false;
-
-		// Choose open vs restored deleted entries.
-		if (!$restoredOnly) {
-			$parts[] = 'dp.open_flag = 1';	// include only non-restored
-		} else {
-			$parts[] = 'dp.open_flag = 0';	// include only restored
-		}
-
-		// Always exclude proxy records.
-		$parts[] = 'dp.by_proxy = 0';
-
-		// Optionally filter by the deleting account.
-		if ($accountId !== null) {
-			$parts[] = 'dp.deleted_by = :account_id';
-			$params[':account_id'] = $accountId;
-		}
-
-		// Filter by deletion source (staff vs user self-deletion).
-		if (!empty($filters['deleted_by_type'])) {
-			if ($filters['deleted_by_type'] === 'staff') {
-				$parts[] = 'dp.deleted_by IS NOT NULL';
-			} elseif ($filters['deleted_by_type'] === 'user') {
-				$parts[] = 'dp.deleted_by IS NULL';
-			}
-		}
-
-		// Filter by post type (OP vs reply).
-		if (!empty($filters['post_type'])) {
-			$needsPostJoin = true;
-			if ($filters['post_type'] === 'op') {
-				$parts[] = 'p.is_op = 1';
-			} elseif ($filters['post_type'] === 'reply') {
-				$parts[] = 'p.is_op = 0';
-			}
-		}
-
-		// Filter by IP address.
-		if (!empty($filters['ip_address']) && is_string($filters['ip_address'])) {
-			$needsPostJoin = true;
-			$likePattern = applyLikeIPFilter($filters['ip_address']);
-			if ($likePattern !== null) {
-				$parts[] = 'p.host LIKE :ip_like';
-				$params[':ip_like'] = $likePattern;
-			}
-		}
-
-		// Filter by staff username who performed the deletion.
-		$needsAccountJoin = false;
-		if (!empty($filters['staff_username']) && is_string($filters['staff_username'])) {
-			$needsAccountJoin = true;
-			$parts[] = 'da.username LIKE :staff_username';
-			$params[':staff_username'] = '%' . $filters['staff_username'] . '%';
-		}
-
-		// Build final WHERE string.
-		$whereClause = $parts ? ' WHERE ' . implode(' AND ', $parts) : '';
-
-		// Build JOIN clauses for tables needed by the filters.
-		$joinClause = '';
-		if ($needsPostJoin) {
-			$joinClause .= " INNER JOIN {$this->postTable} p ON p.post_uid = dp.post_uid";
-		}
-		if ($needsAccountJoin) {
-			$joinClause .= " INNER JOIN {$this->accountTable} da ON dp.deleted_by = da.id";
-		}
-
-		return ['where' => $whereClause, 'join' => $joinClause];
 	}
 
 	/**
@@ -373,9 +279,8 @@ class deletedPostsRepository extends baseRepository {
 	 * @param int    $amount       Number of entries to load.
 	 * @param int    $offset       Starting offset.
 	 * @param string $orderBy      Column name to order by (validated beforehand).
-	 * @param string $direction    ASC or DESC.
-	 * @param string $filterClause The WHERE clause generated by buildDeletedPostsFilter().
-	 * @param array  $params       Bound parameters for the query.
+	 * @param string       $direction ASC or DESC.
+	 * @param queryBuilder $query     Filtered deleted-posts query from filteredDeletedPostsQuery().
 	 *
 	 * @return array|false         A flat array of post_uid values, or false if none.
 	 */
@@ -384,96 +289,117 @@ class deletedPostsRepository extends baseRepository {
 		int $offset,
 		string $orderBy,
 		string $direction,
-		string $filterClause,
-		array $params,
-		string $joinClause = ''
+		queryBuilder $query
 	): array|false {
-
-		// Map orderBy field into the appropriate grouped expression.
-		switch ($orderBy) {
-			case 'post_uid':
-				$sortExpr = 'dp.post_uid';
-				break;
-			case 'deleted_at':
-				$sortExpr = 'MAX(dp.deleted_at)';
-				break;
-			case 'restored_at':
-				$sortExpr = 'MAX(dp.restored_at)';
-				break;
-			case 'id':
-			default:
-				$sortExpr = 'MAX(dp.id)';
-				break;
-		}
-
-		// Query returns one post_uid per logical deleted entry.
-		$query = "
-			SELECT dp.post_uid
-			FROM {$this->table} dp
-			{$joinClause}
-			{$filterClause}
-			GROUP BY dp.post_uid
-			ORDER BY {$sortExpr} {$direction}
-		";
-
-		$this->paginate($query, $params, $amount, $offset);
+		// one post_uid per logical deleted entry, one page of them
+		$postUids = $query
+			->select('dp.post_uid')
+			->groupBy('dp.post_uid')
+			->orderBy($this->groupedSortExpression($orderBy), $direction)
+			->limit($amount, $offset)
+			->pluck();
 
 		// Flat list of post_uid values, or false when the page is empty
-		return $this->queryFlatColumn($query, $params) ?: false;
+		return $postUids ?: false;
+	}
+
+	/**
+	 * Map a validated order field onto its grouped-by-post_uid expression.
+	 *
+	 * @param string $orderBy Validated order field.
+	 * @return sqlExpr Sort expression.
+	 */
+	private function groupedSortExpression(string $orderBy): sqlExpr {
+		// post_uid is the group key itself, every other field takes the newest row
+		return match ($orderBy) {
+			'post_uid' => sql::col('dp.post_uid'),
+			'deleted_at' => sql::max('dp.deleted_at'),
+			'restored_at' => sql::max('dp.restored_at'),
+			default => sql::max('dp.id'),
+		};
+	}
+
+	/**
+	 * Deleted-posts query (alias dp) with the tables the filters need and the listing filters applied.
+	 *
+	 * @param bool     $restoredOnly If true, only restored rows; otherwise only open rows.
+	 * @param int|null $accountId    Optional filter for dp.deleted_by.
+	 * @param array    $filters      deleted_by_type, post_type, ip_address, staff_username.
+	 * @return queryBuilder Filtered query.
+	 */
+	private function filteredDeletedPostsQuery(bool $restoredOnly, ?int $accountId, array $filters): queryBuilder {
+		$query = $this->from(null, 'dp');
+
+		// the post and account tables, when a filter reads them
+		$this->joinFilterTables($query, $filters);
+
+		// open vs restored, account and request filters
+		$this->applyListingFilters($query, $restoredOnly, $accountId, $filters);
+
+		return $query;
+	}
+
+	/**
+	 * The listing conditions shared by the page query and the row fetch: open vs restored, never
+	 * proxy records, the deleting account, and the request filters (on dp, p and da).
+	 *
+	 * @param conditionGroup $where    Query with dp, and p / da where the filters need them.
+	 * @param bool     $restoredOnly If true, only restored rows; otherwise only open rows.
+	 * @param int|null $accountId    Optional filter for dp.deleted_by.
+	 * @param array    $filters      deleted_by_type, post_type, ip_address, staff_username.
+	 * @return void
+	 */
+	private function applyListingFilters(conditionGroup $where, bool $restoredOnly, ?int $accountId, array $filters): void {
+		// open vs restored, never proxy records
+		$where->where('dp.open_flag', $restoredOnly ? 0 : 1)
+			->where('dp.by_proxy', 0);
+
+		// optionally filter by the deleting account
+		if ($accountId !== null) {
+			$where->where('dp.deleted_by', $accountId);
+		}
+
+		// request filters (deletion source, post type, IP, staff name)
+		deletedPostFilters::rules()->apply($where, $filters);
+	}
+
+	/**
+	 * Join the tables the request filters read.
+	 *
+	 * @param queryBuilder $query Deleted-posts query (alias dp).
+	 * @param array $filters Filter values.
+	 * @return void
+	 */
+	private function joinFilterTables(queryBuilder $query, array $filters): void {
+		// the post behind each deletion row
+		if (deletedPostFilters::needsPostJoin($filters)) {
+			$query->join($this->postTable, 'p', 'p.post_uid', '=', 'dp.post_uid');
+		}
+
+		// the deleting account
+		if (deletedPostFilters::needsAccountJoin($filters)) {
+			$query->join($this->accountTable, 'da', 'dp.deleted_by', '=', 'da.id');
+		}
 	}
 
 	/**
 	 * Given a page of post_uid values, fetch all deleted_posts rows (post-level
 	 * and attachment-level) for those posts. Then the caller merges them.
 	 *
-	 * @param array  $postUids     Array of post_uid integers.
-	 * @param string $filterClause WHERE clause for deleted_posts.
-	 * @param string $orderBy      Validated order-by field.
-	 * @param string $direction    ASC/DESC.
-	 * @param array  $params       Parameters including filters from step 1.
+	 * @param queryBuilder $query     Deletion-centric query with the listing filters applied.
+	 * @param array        $postUids  Array of post_uid integers.
+	 * @param string       $orderBy   Validated order-by field.
+	 * @param string       $direction ASC/DESC.
 	 *
-	 * @return array               Raw SQL rows for merging.
+	 * @return array               Raw rows for merging.
 	 */
-	private function fetchDeletedPostsForUids(
-		array $postUids,
-		string $filterClause,
-		string $orderBy,
-		string $direction,
-		array $params
-	): array {
-
-		// Build named placeholders for dp.post_uid IN (...)
-		$named = pdoNamedPlaceholdersForIn($postUids, 'uid');
-		$inClause = $named['placeholders'];
-
-		// Merge IN parameters with filter parameters
-		$params = array_merge($params, $named['params']);
-
-		// Base SELECT/JOIN for deleted-posts rows
-		$query = getBasePostQuery(
-			$this->postTable,
-			$this->table,
-			$this->fileTable,
-			$this->threadTable,
-			$this->soudaneTable,
-			$this->noteTable,
-			$this->accountTable,
-			true,
-			true
-		);
-
-		// Apply filters + restrict to the selected post_uid list
-		if ($filterClause) {
-			$query .= " {$filterClause} AND dp.post_uid IN ($inClause)";
-		} else {
-			$query .= " WHERE dp.post_uid IN ($inClause)";
-		}
-
-		// Deterministic ordering of the detailed rows
-		$query .= " ORDER BY dp.{$orderBy} {$direction}, dp.id {$direction}";
-
-		// Retrieve all rows for mergeMultiplePostRows()
-		return $this->queryAll($query, $params);
+	private function fetchDeletedPostsForUids(queryBuilder $query, array $postUids, string $orderBy, string $direction): array {
+		// restrict to the selected post_uid list, with a deterministic order of the detailed rows
+		return $query
+			->whereIn('dp.post_uid', $postUids)
+			->orderBy("dp.{$orderBy}", $direction)
+			->orderBy('dp.id', $direction)
+			->get();
 	}
 
 	/**
@@ -483,40 +409,8 @@ class deletedPostsRepository extends baseRepository {
 	 * @return DeletedPost|false Merged deletion row, or false if not found.
 	 */
 	public function getDeletedPostRowById(int $deletedPostId): DeletedPost|false {
-		// Get the query for deleted posts
-		$query = $this->buildDeletedPostByIdQuery();
-
-		// parameters
-		$params = [
-			':id' => $deletedPostId
-		];
-
-		// fetch rows (notes/attachments produce multiple rows per dp entry)
-		$deletedPost = $this->queryAll($query, $params);
-
-		// merge by deleted_post_id to preserve the specific dp entry
-		$deletedPost = mergeDeletedPostRows($deletedPost);
-
-		// return data
-		return $deletedPost[0] ?? false;
-	}
-
-	private function buildDeletedPostByIdQuery(): string {
-		$query = getBasePostQuery(
-			$this->postTable,
-			$this->table,
-			$this->fileTable,
-			$this->threadTable,
-			$this->soudaneTable,
-			$this->noteTable,
-			$this->accountTable,
-			true,
-			true
-		);
-
-		$query .= " WHERE dp.id = :id";
-		
-		return $query;
+		// the deletion row by id (notes/attachments produce multiple rows per dp entry)
+		return $this->firstMergedDeletion($this->deletionRowQuery()->where('dp.id', $deletedPostId));
 	}
 
 	/**
@@ -527,24 +421,15 @@ class deletedPostsRepository extends baseRepository {
 	 * @return DeletedPost|false Lightweight DeletedPost, or false if not found.
 	 */
 	public function getDeletedPostCoreById(int $deletedPostId): DeletedPost|false {
-		$query = "
-			SELECT
-				dp.id           AS deleted_post_id,
-				dp.post_uid,
-				dp.by_proxy,
-				dp.open_flag,
-				dp.file_id,
-				dp.file_only    AS file_only_deleted,
-				p.is_op,
-				p.thread_uid,
-				p.no,
-				p.boardUID
-			FROM {$this->table} dp
-			LEFT JOIN {$this->postTable} p ON p.post_uid = dp.post_uid
-			WHERE dp.id = :id
-		";
-
-		$row = $this->queryOne($query, [':id' => $deletedPostId]);
+		// deletion row plus the few post columns purge/restore need
+		$row = $this->from(null, 'dp')
+			->selectAs('dp.id', 'deleted_post_id')
+			->select('dp.post_uid', 'dp.by_proxy', 'dp.open_flag', 'dp.file_id')
+			->selectAs('dp.file_only', 'file_only_deleted')
+			->select('p.is_op', 'p.thread_uid', 'p.no', 'p.boardUID')
+			->leftJoin($this->postTable, 'p', 'p.post_uid', '=', 'dp.post_uid')
+			->where('dp.id', $deletedPostId)
+			->first();
 
 		return $row ? new DeletedPost($row) : false;
 	}
@@ -555,7 +440,7 @@ class deletedPostsRepository extends baseRepository {
 	 * @return int Total count.
 	 */
 	public function getTotalAmountOfDeletedPosts(): int {
-		return $this->count('open_flag = 1 AND by_proxy = 0');
+		return $this->openRecords()->count();
 	}
 
 	/**
@@ -565,10 +450,18 @@ class deletedPostsRepository extends baseRepository {
 	 * @return int Total count.
 	 */
 	public function getTotalAmountOfDeletedPostsByAccountId(int $accountId): int {
-		return $this->count(
-			'deleted_by = :account_id AND open_flag = 1 AND by_proxy = 0',
-			[':account_id' => $accountId]
-		);
+		return $this->openRecords()->where('deleted_by', $accountId)->count();
+	}
+
+	/**
+	 * Open deletion records made directly rather than by proxy.
+	 *
+	 * @return queryBuilder
+	 */
+	private function openRecords(): queryBuilder {
+		return $this->from()
+			->where('open_flag', 1)
+			->where('by_proxy', 0);
 	}
 
 	/**
@@ -579,40 +472,18 @@ class deletedPostsRepository extends baseRepository {
 	 * @return int Total count.
 	 */
 	public function getTotalAmount(?int $accountId = null, bool $restoredOnly = false): int {
-		// query to get the total amount
-		$query = "SELECT COUNT(*) FROM {$this->table}";
+		// open (1) or restored (0) rows, never proxy records
+		$query = $this->from()
+			->where('open_flag', $restoredOnly ? 0 : 1)
+			->where('by_proxy', 0);
 
-		// init params
-		$params = [];
-
-		// only count deleted posts
-		if(!$restoredOnly) {
-			// search for rows where open_flag is 1 (open, not restored)
-			$whereClause = " WHERE open_flag = 1 AND by_proxy = 0";
-		}
-		// only count restored posts
-		else {
-			// search for rows where open_flag is 0 (restored)
-			$whereClause = " WHERE open_flag = 0 AND by_proxy = 0";
-		}
-
-		// if an account id is selected then append the account id to the search query for who deleted it
+		// if an account id is selected then filter on who deleted it
 		if($accountId) {
-			// append to where clause
-			$whereClause .= " AND deleted_by = :account_id";
-
-			// add account id paramter
-			$params[':account_id'] = $accountId;
+			$query->where('deleted_by', $accountId);
 		}
-
-		// append where clause to query
-		$query .= $whereClause;
 
 		// fetch the count value
-		$totalAmount = $this->queryColumn($query, $params);
-
-		// return it
-		return $totalAmount;
+		return $query->count();
 	}
 
 	/**
@@ -624,20 +495,10 @@ class deletedPostsRepository extends baseRepository {
 	 * @return int Total count.
 	 */
 	public function getTotalAmountFiltered(bool $restoredOnly = false, ?int $accountId = null, array $filters = []): int {
-		// build the filter clauses
-		$params = [];
-		$filterResult = $this->buildDeletedPostsFilter($restoredOnly, $accountId, $params, $filters);
-		$whereClause = $filterResult['where'];
-		$joinClause = $filterResult['join'];
-
 		// count distinct post_uids to match pagination grouping
-		$query = "SELECT COUNT(DISTINCT dp.post_uid) FROM {$this->table} dp {$joinClause} {$whereClause}";
-
-		// fetch the count value
-		$totalAmount = $this->queryColumn($query, $params);
-
-		// return it
-		return $totalAmount;
+		return (int)$this->filteredDeletedPostsQuery($restoredOnly, $accountId, $filters)
+			->selectAs(sql::countDistinct('dp.post_uid'), 'total')
+			->value();
 	}
 
 	/**
@@ -648,24 +509,11 @@ class deletedPostsRepository extends baseRepository {
 	 * @return bool True if the record exists and belongs to the account.
 	 */
 	public function deletedPostExistsByAccountId(int $deletedPostId, int $accountId): bool {
-		// query to check if the deleted post row exists
-		$query = "
-			SELECT 1 FROM {$this->table}
-			WHERE id = :deleted_post_id AND deleted_by = :account_id
-			LIMIT 1
-		";
-
-		// parameters
-		$params = [
-			':deleted_post_id' => $deletedPostId,
-			':account_id' => $accountId
-		];
-
-		// fetch the result as a single value
-		$result = $this->queryOne($query, $params);
-
-		// if its not false return true
-		return $result !== false;
+		// whether the account owns this deletion record
+		return $this->from()
+			->where('id', $deletedPostId)
+			->where('deleted_by', $accountId)
+			->exists();
 	}
 
 	/**
@@ -685,17 +533,11 @@ class deletedPostsRepository extends baseRepository {
 
 		$owned = [];
 
-		foreach (array_chunk(array_values($deletedPostIds), self::BATCH_ROW_LIMIT) as $chunk) {
-			$inClause = pdoPlaceholdersForIn($chunk);
-
-			$rows = $this->queryAllAsIndexArray(
-				"SELECT id FROM {$this->table} WHERE id IN $inClause AND deleted_by = ?",
-				array_merge($chunk, [$accountId])
-			);
-
-			foreach ($rows as $row) {
-				$owned[] = (int)$row[0];
-			}
+		// batched to stay under the placeholder limit
+		$chunks = array_chunk(array_values($deletedPostIds), self::BATCH_ROW_LIMIT);
+		foreach ($chunks as $chunk) {
+			$ids = $this->from()->select('id')->whereIn('id', $chunk)->where('deleted_by', $accountId)->pluck();
+			array_push($owned, ...array_map('intval', $ids));
 		}
 
 		return $owned;
@@ -708,25 +550,8 @@ class deletedPostsRepository extends baseRepository {
 	 * @return void
 	 */
 	public function purgeDeletedPostsFromList(array $deletedPostsList): void {
-		// '?' placeholders for the IN clause
-		$inClause = pdoPlaceholdersForIn($deletedPostsList);
-
-		// query to purge the deleted posts
-		$query = "
-			DELETE FROM {$this->postTable}
-				WHERE post_uid IN (
-				SELECT post_uid
-				FROM {$this->table}
-				WHERE id IN $inClause
-			);
-		";
-
-		// parameters
-		// just the deletedPostsList so the values are properly assigned
-		$parameters = $deletedPostsList;
-
-		// execute the query to delete the posts
-		$this->query($query, $parameters);
+		// purge the posts behind these deletion records
+		$this->purgePostsByDeletionIds($deletedPostsList);
 	}
 
 	/**
@@ -776,25 +601,31 @@ class deletedPostsRepository extends baseRepository {
 
 		// deleting a several-thousand-reply thread would otherwise build one statement with four
 		// placeholders per reply, which runs into the server's prepared-statement parameter limit
-		foreach(array_chunk($postUids, self::BATCH_ROW_LIMIT) as $chunk) {
-			// one placeholder row per post, with positional parameters in matching order
-			$rowParts = [];
-			$params = [];
-
-			foreach($chunk as $postUid) {
-				$rowParts[] = '(?, ?, ?, ?)';
-				$params[] = $postUid;
-				$params[] = $deletedBy;
-				$params[] = (int)$fileOnly;
-				$params[] = (int)$byProxy;
-			}
-
+		$chunks = array_chunk($postUids, self::BATCH_ROW_LIMIT);
+		foreach($chunks as $chunk) {
 			// insert this batch of deletion records in one statement
-			$query = "INSERT INTO {$this->table} (post_uid, deleted_by, file_only, by_proxy) VALUES " . implode(', ', $rowParts);
-
-			// execute query
-			$this->query($query, $params);
+			$this->from()->insertMany($this->deletionRowsFor($chunk, $deletedBy, $fileOnly, $byProxy));
 		}
+	}
+
+	/**
+	 * Build one deletion row per post UID, all sharing the same metadata.
+	 *
+	 * @param int[]    $postUids  Post UIDs.
+	 * @param int|null $deletedBy Deleting account, or null.
+	 * @param bool     $fileOnly  File-only deletion.
+	 * @param bool     $byProxy   Proxy record.
+	 * @return array<int, array<string, mixed>> Rows for insertMany().
+	 */
+	private function deletionRowsFor(array $postUids, ?int $deletedBy, bool $fileOnly, bool $byProxy): array {
+		$rows = [];
+
+		// same metadata on every row
+		foreach($postUids as $postUid) {
+			$rows[] = ['post_uid' => $postUid, 'deleted_by' => $deletedBy, 'file_only' => (int)$fileOnly, 'by_proxy' => (int)$byProxy];
+		}
+
+		return $rows;
 	}
 
 	/**
@@ -818,16 +649,12 @@ class deletedPostsRepository extends baseRepository {
 	 */
 	public function getThreadPairsByDeletedPostIds(array $deletedPostIds): array {
 		$pairs = [];
-		$boardJoin = $this->boardTable !== '' ? "INNER JOIN {$this->boardTable} b ON b.board_uid = p.boardUID" : '';
-		$storageColumn = $this->boardTable !== '' ? 'b.storage_directory_name' : "''";
-		foreach (array_chunk(array_values($deletedPostIds), self::BATCH_ROW_LIMIT) as $chunk) {
-			$inClause = pdoPlaceholdersForIn($chunk);
-			$query = "SELECT DISTINCT p.thread_uid, p.boardUID, $storageColumn AS storage_directory_name
-				FROM {$this->table} dp
-				INNER JOIN {$this->postTable} p ON p.post_uid = dp.post_uid
-				$boardJoin
-				WHERE dp.id IN $inClause";
-			foreach ($this->queryAll($query, $chunk) as $row) {
+
+		// batched to stay under the placeholder limit
+		$chunks = array_chunk(array_values($deletedPostIds), self::BATCH_ROW_LIMIT);
+		foreach ($chunks as $chunk) {
+			$rows = $this->threadPairsQuery($chunk)->get();
+			foreach ($rows as $row) {
 				$pairs[$row['thread_uid'] . ':' . $row['boardUID']] = [
 					'thread_uid' => (string)$row['thread_uid'],
 					'boardUID' => (int)$row['boardUID'],
@@ -839,6 +666,32 @@ class deletedPostsRepository extends baseRepository {
 		return array_values($pairs);
 	}
 
+	/**
+	 * Distinct thread/board pairs behind a chunk of deletion records, with the board's storage
+	 * directory when the board table is known (empty string otherwise).
+	 *
+	 * @param int[] $deletedPostIds Deletion record IDs.
+	 * @return queryBuilder Query selecting thread_uid, boardUID, storage_directory_name.
+	 */
+	private function threadPairsQuery(array $deletedPostIds): queryBuilder {
+		$hasBoards = $this->boardTable !== '';
+
+		// thread and board of each post behind the records
+		$query = $this->from(null, 'dp')
+			->distinct()
+			->select('p.thread_uid', 'p.boardUID')
+			->selectAs($hasBoards ? sql::col('b.storage_directory_name') : sql::value(''), 'storage_directory_name')
+			->join($this->postTable, 'p', 'p.post_uid', '=', 'dp.post_uid')
+			->whereIn('dp.id', $deletedPostIds);
+
+		// storage directory comes from the board table
+		if ($hasBoards) {
+			$query->join($this->boardTable, 'b', 'b.board_uid', '=', 'p.boardUID');
+		}
+
+		return $query;
+	}
+
 	public function getBoardUidsByDeletedPostIds(array $deletedPostIds): array {
 		if (!$deletedPostIds) {
 			return [];
@@ -846,44 +699,28 @@ class deletedPostsRepository extends baseRepository {
 
 		$boardUids = [];
 
-		foreach (array_chunk(array_values($deletedPostIds), self::BATCH_ROW_LIMIT) as $chunk) {
-			$inClause = pdoPlaceholdersForIn($chunk);
-
-			$rows = $this->queryAllAsIndexArray(
-				"SELECT DISTINCT p.boardUID
-				FROM {$this->table} dp
-				INNER JOIN {$this->postTable} p ON p.post_uid = dp.post_uid
-				WHERE dp.id IN $inClause",
-				$chunk
-			);
-
-			foreach ($rows as $row) {
-				$boardUids[] = (int)$row[0];
-			}
+		// batched to stay under the placeholder limit
+		$chunks = array_chunk(array_values($deletedPostIds), self::BATCH_ROW_LIMIT);
+		foreach ($chunks as $chunk) {
+			$uids = $this->from(null, 'dp')
+				->distinct()
+				->select('p.boardUID')
+				->join($this->postTable, 'p', 'p.post_uid', '=', 'dp.post_uid')
+				->whereIn('dp.id', $chunk)
+				->pluck();
+			array_push($boardUids, ...array_map('intval', $uids));
 		}
 
 		return array_values(array_unique($boardUids));
 	}
 
 	public function getBoardUidByDeletedPostId(int $deletedPostId): false|int {
-		// query to get boardUID from post table via post_uid in deletedPosts table
-		$query = "
-			SELECT p.boardUID
-			FROM {$this->table} dp
-			INNER JOIN {$this->postTable} p ON p.post_uid = dp.post_uid
-			WHERE dp.id = :deleted_post_id
-		";
-
-		// parameters
-		$parameters = [
-			':deleted_post_id' => $deletedPostId
-		];
-
-		// query database
-		$boardUid = $this->queryValue($query, $parameters);
-
-		// return result
-		return $boardUid;
+		// boardUID from post table via post_uid in deletedPosts table
+		return $this->from(null, 'dp')
+			->select('p.boardUID')
+			->join($this->postTable, 'p', 'p.post_uid', '=', 'dp.post_uid')
+			->where('dp.id', $deletedPostId)
+			->value();
 	}
 
 	/**
@@ -893,10 +730,8 @@ class deletedPostsRepository extends baseRepository {
 	 * @return int|false Deleted post ID, or false if not found.
 	 */
 	public function getDeletedPostIdByPostUid(int $postUid): int|false {
-		$id = $this->queryValue(
-			"SELECT id FROM {$this->table} WHERE post_uid = :post_uid AND file_id IS NULL ORDER BY id DESC LIMIT 1",
-			[':post_uid' => $postUid]
-		);
+		// newest post-level record
+		$id = $this->from()->select('id')->where('post_uid', $postUid)->whereNull('file_id')->orderBy('id', 'DESC')->limit(1)->value();
 
 		return $id !== false ? (int)$id : false;
 	}
@@ -919,31 +754,44 @@ class deletedPostsRepository extends baseRepository {
 	public function findOwnOpenDeletionIdForPostNumber(int $postNumber, int $boardUid, int $accountId): int|false {
 		// open_key is only set on open, post-level rows, so it filters out restored and file-only
 		// entries without a second condition
-		$query = "
-			SELECT dp.id
-			FROM {$this->table} dp
-			JOIN {$this->postTable} p ON p.post_uid = dp.post_uid
-			JOIN {$this->postTable} target ON target.no = :post_number AND target.boardUID = :board_uid
-			WHERE dp.deleted_by = :account_id
-				AND dp.by_proxy = 0
-				AND dp.open_key IS NOT NULL
-				AND (
-					dp.open_key = target.post_uid
-					OR (p.is_op = 1 AND p.thread_uid = target.thread_uid)
-				)
-			ORDER BY CASE WHEN dp.open_key = target.post_uid THEN 0 ELSE 1 END, dp.id DESC
-			LIMIT 1
-		";
-
-		$params = [
-			':post_number' => $postNumber,
-			':board_uid' => $boardUid,
-			':account_id' => $accountId,
-		];
-
-		$id = $this->queryValue($query, $params);
+		$id = $this->from(null, 'dp')
+			->select('dp.id')
+			->join($this->postTable, 'p', 'p.post_uid', '=', 'dp.post_uid')
+			->join($this->postTable, 'target', fn($on) => $on->where('target.no', $postNumber)->where('target.boardUID', $boardUid))
+			->where('dp.deleted_by', $accountId)
+			->where('dp.by_proxy', 0)
+			->whereNotNull('dp.open_key')
+			->whereGroup(fn($group) => $this->matchOwnRecordOrThreadOp($group))
+			->orderBy($this->ownRecordFirst(), 'ASC')
+			->orderBy('dp.id', 'DESC')
+			->limit(1)
+			->value();
 
 		return $id !== false ? (int)$id : false;
+	}
+
+	/**
+	 * The post's own record, or the record of the OP of its thread.
+	 *
+	 * @param conditionGroup $group Group to fill.
+	 * @return void
+	 */
+	private function matchOwnRecordOrThreadOp(conditionGroup $group): void {
+		// own record, or the thread's OP record
+		$group->whereColumn('dp.open_key', '=', 'target.post_uid')
+			->orWhereGroup(fn($op) => $op->where('p.is_op', 1)->whereColumn('p.thread_uid', '=', 'target.thread_uid'));
+	}
+
+	/**
+	 * Sort key that puts the post's own record before its thread OP's record.
+	 *
+	 * @return sqlExpr 0 for the own record, 1 otherwise.
+	 */
+	private function ownRecordFirst(): sqlExpr {
+		// own record sorts first
+		return sql::case()
+			->when(sql::op('dp.open_key', '=', 'target.post_uid'), sql::value(0))
+			->else(sql::value(1));
 	}
 
 	/**
@@ -962,20 +810,11 @@ class deletedPostsRepository extends baseRepository {
 
 		$ids = [];
 
-		foreach (array_chunk(array_values($postUids), self::BATCH_ROW_LIMIT) as $chunk) {
-			$inClause = pdoPlaceholdersForIn($chunk);
-
-			$rows = $this->queryAll(
-				"SELECT post_uid, MAX(id) AS id
-				FROM {$this->table}
-				WHERE post_uid IN $inClause AND file_id IS NULL
-				GROUP BY post_uid",
-				$chunk
-			);
-
-			foreach ($rows as $row) {
-				$ids[(int)$row['post_uid']] = (int)$row['id'];
-			}
+		// batched to stay under the placeholder limit
+		$chunks = array_chunk(array_values($postUids), self::BATCH_ROW_LIMIT);
+		foreach ($chunks as $chunk) {
+			$rows = $this->latestIdPerKeyQuery('post_uid', $chunk)->whereNull('file_id')->getRows();
+			$ids = array_replace($ids, $this->intPairs($rows));
 		}
 
 		return $ids;
@@ -997,23 +836,47 @@ class deletedPostsRepository extends baseRepository {
 
 		$ids = [];
 
-		foreach (array_chunk(array_values($fileIds), self::BATCH_ROW_LIMIT) as $chunk) {
-			$inClause = pdoPlaceholdersForIn($chunk);
-
-			$rows = $this->queryAll(
-				"SELECT file_id, MAX(id) AS id
-				FROM {$this->table}
-				WHERE file_id IN $inClause
-				GROUP BY file_id",
-				$chunk
-			);
-
-			foreach ($rows as $row) {
-				$ids[(int)$row['file_id']] = (int)$row['id'];
-			}
+		// batched to stay under the placeholder limit
+		$chunks = array_chunk(array_values($fileIds), self::BATCH_ROW_LIMIT);
+		foreach ($chunks as $chunk) {
+			$rows = $this->latestIdPerKeyQuery('file_id', $chunk)->getRows();
+			$ids = array_replace($ids, $this->intPairs($rows));
 		}
 
 		return $ids;
+	}
+
+	/**
+	 * Newest deletion record id per key value: SELECT key, MAX(id) ... WHERE key IN (...) GROUP BY key.
+	 *
+	 * @param string $keyColumn Column to group on (post_uid or file_id).
+	 * @param int[]  $keys      Key values.
+	 * @return queryBuilder Query returning [key, max id] rows.
+	 */
+	private function latestIdPerKeyQuery(string $keyColumn, array $keys): queryBuilder {
+		// newest record id per key
+		return $this->from()
+			->select($keyColumn)
+			->selectAs(sql::max('id'), 'id')
+			->whereIn($keyColumn, $keys)
+			->groupBy($keyColumn);
+	}
+
+	/**
+	 * Turn [key, value] index rows into an int => int map.
+	 *
+	 * @param array<int, array{0: mixed, 1: mixed}> $rows Index rows.
+	 * @return array<int, int> key => value.
+	 */
+	private function intPairs(array $rows): array {
+		$pairs = [];
+
+		// cast both sides
+		foreach ($rows as $row) {
+			$pairs[(int)$row[0]] = (int)$row[1];
+		}
+
+		return $pairs;
 	}
 
 	/**
@@ -1023,10 +886,8 @@ class deletedPostsRepository extends baseRepository {
 	 * @return int|false Deleted post ID, or false if not found.
 	 */
 	public function getDeletedPostIdByFileId(int $fileId): int|false {
-		$id = $this->queryValue(
-			"SELECT id FROM {$this->table} WHERE file_id = :file_id ORDER BY id DESC LIMIT 1",
-			[':file_id' => $fileId]
-		);
+		// newest record for the file
+		$id = $this->from()->select('id')->where('file_id', $fileId)->orderBy('id', 'DESC')->limit(1)->value();
 
 		return $id !== false ? (int)$id : false;
 	}
@@ -1038,10 +899,8 @@ class deletedPostsRepository extends baseRepository {
 	 * @return int|false Deletion record ID, or false if the file has no open record of its own.
 	 */
 	public function getOpenEntryIdByFileId(int $fileId): int|false {
-		$id = $this->queryValue(
-			"SELECT id FROM {$this->table} WHERE file_id = :file_id AND open_flag = 1 ORDER BY id DESC LIMIT 1",
-			[':file_id' => $fileId]
-		);
+		// newest open record for the file
+		$id = $this->from()->select('id')->where('file_id', $fileId)->where('open_flag', 1)->orderBy('id', 'DESC')->limit(1)->value();
 
 		return $id !== false ? (int)$id : false;
 	}
@@ -1053,35 +912,13 @@ class deletedPostsRepository extends baseRepository {
 	 * @return DeletedPost|false Merged deletion row, or false if not found.
 	 */
 	public function getDeletedPostRowByPostUid(int $postUid): DeletedPost|false {
-		// query to fetch the deleted post by post uid
-		$query = getBasePostQuery(
-			$this->postTable,
-			$this->table,
-			$this->fileTable,
-			$this->threadTable,
-			$this->soudaneTable,
-			$this->noteTable,
-			$this->accountTable,
-			true,
-			true
-		);
+		// newest deletion rows first
+		$query = $this->deletionRowQuery()
+			->where('p.post_uid', $postUid)
+			->orderBy('dp.id', 'DESC');
 
-		// select the post by post uid
-		$query .= " WHERE p.post_uid = :post_uid ORDER BY dp.id DESC";
-
-		// query parameteres
-		$params = [
-			':post_uid' => $postUid
-		];
-
-		// fetch rows (may span multiple dp entries + notes)
-		$deletedPost = $this->queryAll($query, $params);
-
-		// merge by deleted_post_id to keep each dp entry separate
-		$deletedPost = mergeDeletedPostRows($deletedPost);
-
-		// return result
-		return $deletedPost[0] ?? false;
+		// merged by deleted_post_id, so each dp entry stays separate
+		return $this->firstMergedDeletion($query);
 	}
 
 	/**
@@ -1091,35 +928,13 @@ class deletedPostsRepository extends baseRepository {
 	 * @return DeletedPost|false Merged deletion row, or false if not found.
 	 */
 	public function getDeletedPostRowByFileId(int $fileId): DeletedPost|false {
-		// query to fetch the deleted post by post uid
-		$query = getBasePostQuery(
-			$this->postTable,
-			$this->table,
-			$this->fileTable,
-			$this->threadTable,
-			$this->soudaneTable,
-			$this->noteTable,
-			$this->accountTable,
-			true,
-			true
-		);
+		// newest deletion rows first
+		$query = $this->deletionRowQuery()
+			->where('dp.file_id', $fileId)
+			->orderBy('dp.id', 'DESC');
 
-		// select the post by post uid
-		$query .= " WHERE dp.file_id = :file_id ORDER BY dp.id DESC";
-
-		// query parameteres
-		$params = [
-			':file_id' => $fileId
-		];
-
-		// fetch rows (notes produce multiple rows per dp entry)
-		$deletedPost = $this->queryAll($query, $params);
-
-		// merge by deleted_post_id to keep each dp entry separate
-		$deletedPost = mergeDeletedPostRows($deletedPost);
-
-		// return result
-		return $deletedPost[0] ?? false;
+		// merged by deleted_post_id, so each dp entry stays separate
+		return $this->firstMergedDeletion($query);
 	}
 
 	/**
@@ -1133,25 +948,15 @@ class deletedPostsRepository extends baseRepository {
 		// query to get entries older than the time limit (in hours)
 		// open_flag is a STORED generated column (IF(restored_at IS NULL, 1, 0)) so it is never
 		// NULL — comparing it directly rather than through COALESCE lets idx_dp_prune apply
-		$query = "SELECT id
-			FROM {$this->table}
-			WHERE deleted_at < DATE_SUB(NOW(), INTERVAL :timeLimit HOUR)
-			AND open_flag = 1";
+		$cutoff = sql::fn('DATE_SUB', sql::now(), sql::interval($timeLimit, 'HOUR'));
 
-		$params = [':timeLimit' => $timeLimit];
-		// if we only want the attachments then append a condition to get attachment-level deletions 
-		if($attachmentsOnly) {
-			// append condition for file_only = 1
-			$query .= " AND file_only = 1";
-		}
-		// otherwise filter for post level deletion
-		else {
-			// append condition for file_only = 0
-			$query .= " AND file_only = 0";
-		}
-
-		// return the entry ids as a flat list
-		return $this->queryFlatColumn($query, $params);
+		// attachment-level (file_only = 1) or post-level (file_only = 0) entries, as a flat list
+		return $this->from()
+			->select('id')
+			->whereExpr(sql::op('deleted_at', '<', $cutoff))
+			->where('open_flag', 1)
+			->where('file_only', $attachmentsOnly ? 1 : 0)
+			->pluck();
 	}
 
 	/**
@@ -1161,15 +966,12 @@ class deletedPostsRepository extends baseRepository {
 	 * @return bool True if the post has been restored at least once.
 	 */
 	public function hasBeenRestored(int $postUid): bool {
-		$query = "SELECT 1 FROM {$this->table}
-			WHERE post_uid = :post_uid
-			AND open_flag = 0
-			AND by_proxy = 0
-			LIMIT 1";
-
-		$params = [':post_uid' => $postUid];
-
-		return (bool)$this->queryColumn($query, $params);
+		// any restored, non-proxy record
+		return $this->from()
+			->where('post_uid', $postUid)
+			->where('open_flag', 0)
+			->where('by_proxy', 0)
+			->exists();
 	}
 
 	/**
@@ -1197,142 +999,115 @@ class deletedPostsRepository extends baseRepository {
 
 		// batched for the same reason as insertDeletedPostEntries()
 		foreach(array_chunk(array_values($postUids), self::BATCH_ROW_LIMIT) as $chunk) {
-			// '?' placeholders for the IN clause
-			$inClause = pdoPlaceholdersForIn($chunk);
-
-			// query to remove open post deletions under these post uids
-			$query = "DELETE FROM {$this->table} WHERE post_uid IN $inClause AND open_flag = 1 AND file_only = 0";
-
-			// execute query
-			$this->query($query, $chunk);
+			// remove open post deletions under these post uids
+			$this->from()
+				->whereIn('post_uid', $chunk)
+				->where('open_flag', 1)
+				->where('file_only', 0)
+				->delete();
 		}
 	}
 
-	private function buildMapSql(array $oldValues, array $newValues, string $oldKey, string $newKey, string $paramPrefix, array &$params): string {
-		// This helper builds a temporary inline table using UNION ALL.
-		// Each row maps one old identifier to its new counterpart.
-		// Example:
-		//   SELECT :p_old_0 AS old_uid, :p_new_0 AS new_uid
-		//   UNION ALL
-		//   SELECT :p_old_1 AS old_uid, :p_new_1 AS new_uid
-		// The caller provides the desired column names and the parameter prefix.
-		// All parameters are placed into the referenced params array for the query execution.
-		$parts = [];
+	/**
+	 * Columns written when deletion rows are copied to new posts, in select order.
+	 */
+	private const COPIED_DELETION_COLUMNS = ['post_uid', 'deleted_by', 'deleted_at', 'file_only', 'by_proxy', 'restored_at', 'restored_by', 'file_id'];
 
-		foreach ($oldValues as $i => $oldVal) {
-			// Retrieve the corresponding new value using the same index
-			$newVal = $newValues[$i];
+	/**
+	 * Inline mapping table of old to new identifiers: one bound row per pair, UNION ALL'd when
+	 * there is more than one (SELECT ? AS old_uid, ? AS new_uid UNION ALL ...).
+	 *
+	 * @param array $oldValues Old identifiers.
+	 * @param array $newValues New identifiers, under the same keys.
+	 * @param string $oldKey Output column of the old identifier.
+	 * @param string $newKey Output column of the new identifier.
+	 * @return sqlExpr Derived-table source.
+	 */
+	private function mappingTable(array $oldValues, array $newValues, string $oldKey, string $newKey): sqlExpr {
+		$rows = [];
 
-			// Create a SELECT row for this mapping pair
-			$parts[] =
-				"SELECT :{$paramPrefix}_old_{$i} AS {$oldKey}, :{$paramPrefix}_new_{$i} AS {$newKey}";
-
-			// Attach the parameter values to the outgoing $params array
-			$params[":{$paramPrefix}_old_{$i}"] = $oldVal;
-			$params[":{$paramPrefix}_new_{$i}"] = $newVal;
+		// one row per pair, matched by key
+		foreach ($oldValues as $i => $oldValue) {
+			$rows[] = $this->mappingRow($oldValue, $newValues[$i], $oldKey, $newKey);
 		}
 
-		// Join all SELECT statements with UNION ALL to form an inline table
-		return implode("\nUNION ALL\n", $parts);
+		// a single row needs no union
+		return count($rows) === 1 ? $rows[0] : sql::unionAll(...$rows);
 	}
 
+	/**
+	 * SELECT ? AS old, ? AS new.
+	 *
+	 * @param mixed $oldValue Old identifier.
+	 * @param mixed $newValue New identifier.
+	 * @param string $oldKey Output column of the old identifier.
+	 * @param string $newKey Output column of the new identifier.
+	 * @return queryBuilder
+	 */
+	private function mappingRow(mixed $oldValue, mixed $newValue, string $oldKey, string $newKey): queryBuilder {
+		return $this->selectWithoutTable()
+			->selectAs(sql::value($oldValue), $oldKey)
+			->selectAs(sql::value($newValue), $newKey);
+	}
+
+	/**
+	 * Select the deletion metadata copied from the old row dp.
+	 *
+	 * @param queryBuilder $query Query with the old deletion row as dp.
+	 * @return queryBuilder
+	 */
+	private function selectCopiedMetadata(queryBuilder $query): queryBuilder {
+		return $query->select('dp.deleted_by', 'dp.deleted_at', 'dp.file_only', 'dp.by_proxy', 'dp.restored_at', 'dp.restored_by');
+	}
+
+	/**
+	 * Copy post-level deletion rows (no file_id) of the old posts onto the new ones.
+	 *
+	 * @param array $oldPostUids Old post UIDs.
+	 * @param array $newPostUids New post UIDs, under the same keys.
+	 * @return void
+	 */
 	private function insertPostLevelDeletions(array $oldPostUids, array $newPostUids): void {
-		// This method handles deletion records that belong to entire posts (no file_id).
-		// It replicates past deletions for new posts created during a copy/clone action.
+		// old deletion rows through the post mapping, under the new post uid
+		$select = $this->fromDerived($this->mappingTable($oldPostUids, $newPostUids, 'old_uid', 'new_uid'), 'pm')
+			->select('pm.new_uid');
 
-		// First, build the mapping between old and new post UIDs
-		$postParams = [];
-		$postMapSql = $this->buildMapSql($oldPostUids, $newPostUids, 'old_uid', 'new_uid', 'p', $postParams);
+		// metadata as it was, file_id stays NULL at post level
+		$this->selectCopiedMetadata($select)
+			->select(sql::keyword('NULL'))
+			->join($this->table, 'dp', 'dp.post_uid', '=', 'pm.old_uid')
+			->whereNull('dp.file_id');
 
-		// The SQL inserts into the deletion table by selecting from the old records
-		// and replacing each old post UID with the corresponding new UID.
-		$sql = "
-			INSERT INTO {$this->table} (
-				post_uid,
-				deleted_by,
-				deleted_at,
-				file_only,
-				by_proxy,
-				restored_at,
-				restored_by,
-				file_id
-			)
-			SELECT
-				pm.new_uid,         -- new post UID
-				dp.deleted_by,       -- copy metadata from old deletion entry
-				dp.deleted_at,
-				dp.file_only,
-				dp.by_proxy,
-				dp.restored_at,
-				dp.restored_by,
-				NULL                 -- file_id remains NULL at post level
-			FROM ({$postMapSql}) AS pm
-			INNER JOIN {$this->table} dp
-				ON dp.post_uid = pm.old_uid  -- match old post UID
-			WHERE dp.file_id IS NULL         -- only post-level deletions
-		";
-
-		// Execute the insert with the parameterized mapping
-		$this->query($sql, $postParams);
+		$this->from()->insertFrom(self::COPIED_DELETION_COLUMNS, $select);
 	}
 
+	/**
+	 * Copy file-level deletion rows of the old files onto the new files and their new posts.
+	 *
+	 * @param array $oldPostUids Old post UIDs.
+	 * @param array $newPostUids New post UIDs, under the same keys.
+	 * @param array $oldFileIDs Old file IDs.
+	 * @param array $newFileIDs New file IDs, under the same keys.
+	 * @return void
+	 */
 	private function insertFileLevelDeletions(
 		array $oldPostUids,
 		array $newPostUids,
 		array $oldFileIDs,
 		array $newFileIDs
 	): void {
-		// This method handles file-level deletion records (dp.file_id IS NOT NULL).
-		// It replicates deletion states for each attachment linked to the copied posts.
+		// file mapping fm, the old deletion row dp, the old file f and the post mapping pm
+		$select = $this->fromDerived($this->mappingTable($oldFileIDs, $newFileIDs, 'old_fid', 'new_fid'), 'fm')
+			->select('pm.new_uid');
 
-		// First build file ID mapping inline table
-		$fileParams = [];
-		$fileMapSql = $this->buildMapSql($oldFileIDs, $newFileIDs, 'old_fid', 'new_fid', 'f', $fileParams);
+		// metadata as it was, under the new file id
+		$this->selectCopiedMetadata($select)
+			->select('fm.new_fid')
+			->join($this->table, 'dp', 'dp.file_id', '=', 'fm.old_fid')
+			->join($this->fileTable, 'f', 'f.id', '=', 'dp.file_id')
+			->join($this->mappingTable($oldPostUids, $newPostUids, 'old_uid', 'new_uid'), 'pm', 'pm.old_uid', '=', 'f.post_uid');
 
-		// Then build post UID mapping for file's parent post lookups
-		$postParams = [];
-		$postMapSql = $this->buildMapSql($oldPostUids, $newPostUids, 'old_uid', 'new_uid', 'p2', $postParams);
-
-		// Merge parameters for both mapping sources
-		$params = array_merge($fileParams, $postParams);
-
-		// The SQL replicates file-level deletions.
-		// It joins:
-		//    fm (file mapping) to map file IDs
-		//    dp (deletedPosts table) to reuse deletion metadata
-		//    f  (files table) so we know which post a file belonged to
-		//    pm (post mapping) so we can map the old post UID from f.post_uid to the new one
-		$sql = "
-			INSERT INTO {$this->table} (
-				post_uid,
-				deleted_by,
-				deleted_at,
-				file_only,
-				by_proxy,
-				restored_at,
-				restored_by,
-				file_id
-			)
-			SELECT
-				pm.new_uid,         -- new owning post UID for the file
-				dp.deleted_by,       -- copy deletion metadata from old record
-				dp.deleted_at,
-				dp.file_only,
-				dp.by_proxy,
-				dp.restored_at,
-				dp.restored_by,
-				fm.new_fid          -- new file ID
-			FROM ({$fileMapSql}) AS fm
-			INNER JOIN {$this->table} dp
-				ON dp.file_id = fm.old_fid      -- match old file-level deletion entry
-			INNER JOIN {$this->fileTable} f
-				ON f.id = dp.file_id            -- find old file's post UID
-			INNER JOIN ({$postMapSql}) AS pm
-				ON pm.old_uid = f.post_uid      -- map old post UID to new post UID
-		";
-
-		// Execute the insert with the merged parameters
-		$this->query($sql, $params);
+		$this->from()->insertFrom(self::COPIED_DELETION_COLUMNS, $select);
 	}
 
 	public function copyDeletionEntries(

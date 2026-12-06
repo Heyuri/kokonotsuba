@@ -6,7 +6,7 @@ use Kokonotsuba\interfaces\IBoard;
 use Kokonotsuba\request\request;
 use Kokonotsuba\userRole;
 
-use function Kokonotsuba\libraries\getFiltersFromRequest;
+use Kokonotsuba\database\filter\postFilters;
 use function Puchiko\strings\buildSmartQuery;
 
 /**
@@ -68,7 +68,10 @@ final class postListFilters {
 		$isSubmission = $this->request->hasParameter('filterSubmissionFlag', 'GET');
 		$defaultFilters = $this->getDefaultFilters();
 
-		$formFilters = getFiltersFromRequest($baseUrl, $isSubmission, $defaultFilters, $this->request);
+		// read and clean the form, redirecting to the clean URL after a submission
+		$filterRules = postFilters::rules();
+		$formFilters = $filterRules->fromRequest($this->request, $defaultFilters);
+		$filterRules->redirectIfSubmitted($baseUrl, $isSubmission, $defaultFilters, $formFilters);
 
 		$canViewIp = $this->canViewIp();
 

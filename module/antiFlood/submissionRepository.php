@@ -4,6 +4,8 @@ namespace Kokonotsuba\Modules\antiFlood;
 
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
+use Kokonotsuba\database\query\sql;
+use Kokonotsuba\database\query\sqlExpr;
 
 /** Repository for anti-flood post submission timestamp records. */
 class submissionRepository extends baseRepository {
@@ -23,14 +25,12 @@ class submissionRepository extends baseRepository {
 	 * @return string|null The ISO 8601 timestamp of the last submission, or null if no submissions exist
 	 */
 	public function getLastSubmissionTimeForBoard(int $boardUID): ?string {
-		$query = "
-			SELECT last_submission_timestamp
-			FROM {$this->table}
-			WHERE board_uid = :board_uid
-			FOR UPDATE
-		";
-
-		$result = $this->queryColumn($query, [':board_uid' => $boardUID]);
+		// lock the board's row while reading it
+		$result = $this->from()
+			->select('last_submission_timestamp')
+			->where('board_uid', $boardUID)
+			->forUpdate()
+			->value();
 
 		return $result ?: null;
 	}
@@ -44,14 +44,26 @@ class submissionRepository extends baseRepository {
 	 * @return bool Success status
 	 */
 	public function recordSubmission(int $boardUID): bool {
-		$query = "
-			INSERT INTO {$this->table} 
-			(board_uid, last_submission_timestamp)
-			VALUES (:board_uid, CURRENT_TIMESTAMP(3))
-			ON DUPLICATE KEY UPDATE
-			last_submission_timestamp = CURRENT_TIMESTAMP(3)
-		";
+		// the database clock, to the millisecond, on insert and on update alike
+		$row = [
+			'board_uid' => $boardUID,
+			'last_submission_timestamp' => $this->currentTimestampMs(),
+		];
 
-		return $this->query($query, [':board_uid' => $boardUID]);
+		// upsert the board's single row
+		$this->from()
+			->onDuplicate(['last_submission_timestamp' => $this->currentTimestampMs()])
+			->insertMany([$row]);
+
+		return true;
+	}
+
+	/**
+	 * CURRENT_TIMESTAMP(3), the precision the column stores.
+	 *
+	 * @return sqlExpr
+	 */
+	private function currentTimestampMs(): sqlExpr {
+		return sql::fn('CURRENT_TIMESTAMP', sql::literalInt(3));
 	}
 }
