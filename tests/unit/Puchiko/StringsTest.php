@@ -12,6 +12,7 @@ use function Puchiko\strings\autoLink;
 use function Puchiko\strings\extractGetParams;
 use function Puchiko\strings\generateUid;
 use function Puchiko\strings\strlenUnicode;
+use function Puchiko\strings\stripInvalidUtf8;
 
 /**
  * Unit tests for the Puchiko\strings helpers.
@@ -131,5 +132,25 @@ final class StringsTest extends TestCase {
 		}
 
 		$this->assertSame(1, strlen(generateUid(0)));
+	}
+
+	public function testStripInvalidUtf8KeepsValidText(): void {
+		// ascii, kana, emoji with ZWJ, BOM and U+FFFD all survive
+		$text = "abc \u{3042}\u{1F469}\u{200D}\u{1F4BB} \u{FEFF}\u{FFFD}";
+		$this->assertSame($text, stripInvalidUtf8($text));
+	}
+
+	public function testStripInvalidUtf8DropsStrayBytes(): void {
+		// Shift_JIS bytes, a lone continuation and a truncated sequence
+		$this->assertSame('ab', stripInvalidUtf8("a\x82\xA0b"));
+		$this->assertSame('ab', stripInvalidUtf8("a\x80b"));
+		$this->assertSame("\u{3042}", stripInvalidUtf8("\u{3042}\xE3\x81"));
+	}
+
+	public function testStripInvalidUtf8DropsMalformedSequences(): void {
+		// overlong '/', encoded surrogate, past U+10FFFF
+		$this->assertSame('xy', stripInvalidUtf8("x\xC0\xAFy"));
+		$this->assertSame('xy', stripInvalidUtf8("x\xED\xA0\x80y"));
+		$this->assertSame('xy', stripInvalidUtf8("x\xF4\x90\x80\x80y"));
 	}
 }

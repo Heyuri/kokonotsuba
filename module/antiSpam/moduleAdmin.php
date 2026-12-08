@@ -19,6 +19,8 @@ use function Kokonotsuba\libraries\generateModerateButton;
 use function Kokonotsuba\libraries\html\drawPager;
 use function Puchiko\json\renderJsonErrorPage;
 use function Puchiko\regex\isValidRegex;
+use function Puchiko\regex\regexStaysWithinLimits;
+use function Puchiko\regex\regexStressSamples;
 use function Puchiko\regex\wrapRegexBody;
 use function Puchiko\json\sendJsonResponse;
 use function Puchiko\request\redirect;
@@ -238,12 +240,13 @@ class moduleAdmin extends abstractModuleAdmin {
 	}
 
 	/**
-	 * Refuse a regex rule whose pattern does not compile, so a typo never reaches the posting
-	 * path. Fields without both a pattern and the regex type are left to the other checks.
+	 * Refuse a regex rule whose pattern does not compile, or that exhausts the engine on
+	 * ordinary text, so neither reaches the posting path. Fields without both a pattern and the
+	 * regex type are left to the other checks.
 	 *
 	 * @param array $fields Normalized rule fields.
 	 * @return void
-	 * @throws BoardException When the pattern is not a valid regex.
+	 * @throws BoardException When the pattern is not a valid regex or backtracks too much.
 	 */
 	private function assertRegexCompiles(array $fields): void {
 		// only regex rules with a pattern in this submission
@@ -251,16 +254,36 @@ class moduleAdmin extends abstractModuleAdmin {
 			return;
 		}
 
-		if (isValidRegex(wrapRegexBody($fields['pattern']))) {
-			return;
+		// the flags the posting path matches with, case folding included
+		$pattern = wrapRegexBody($fields['pattern'], 'iu');
+
+		if (!isValidRegex($pattern)) {
+			$this->refuseRule('The regex pattern does not compile.');
 		}
 
+		// texts that almost match are where nested repeats blow up
+		$samples = regexStressSamples($fields['pattern']);
+
+		if (!regexStaysWithinLimits($pattern, $samples)) {
+			$this->refuseRule(_T('anti_spam_pattern_too_slow'));
+		}
+	}
+
+	/**
+	 * Refuse a rule submission with a reason.
+	 *
+	 * @param string $message Why the rule was refused.
+	 * @return never
+	 * @throws BoardException For a non-AJAX request.
+	 */
+	private function refuseRule(string $message): never {
 		// the filter window shows the reason instead of following a redirect
 		if ($this->moduleContext->request->isAjax()) {
-			renderJsonErrorPage('The regex pattern does not compile.');
+			renderJsonErrorPage($message);
+			exit;
 		}
 
-		throw new BoardException('The regex pattern does not compile.');
+		throw new BoardException($message);
 	}
 
 	private function normalizeSpamRuleInput(array $post, bool $isUpdate = false): array {

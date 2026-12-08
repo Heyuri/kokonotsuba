@@ -46,6 +46,7 @@ use function Kokonotsuba\libraries\getUserFileFromRequest;
 use function Kokonotsuba\libraries\getThumbnailFromFile;
 use function Kokonotsuba\libraries\scaleThumbnail;
 use function Puchiko\strings\strlenUnicode;
+use function Puchiko\strings\stripInvalidUtf8;
 use function Kokonotsuba\libraries\_T;
 use function Kokonotsuba\libraries\parseNameField;
 use function Kokonotsuba\libraries\getPageOfThread;
@@ -278,18 +279,38 @@ class registRoute implements route {
 		);
 	}
 
+	/**
+	 * Read a posted text field as valid UTF-8, stray bytes dropped.
+	 *
+	 * Runs before any filter: a regex with the u flag gives no answer on invalid UTF-8.
+	 *
+	 * @param string $name POST field name.
+	 * @return string Field text, '' when missing or not a string.
+	 */
+	private function textParameter(string $name): string {
+		$value = $this->request->getParameter($name, 'POST', '');
+
+		// an array (field[]=x) is not text
+		if (!is_string($value)) {
+			return '';
+		}
+
+		// strip what is not UTF-8 instead of refusing the post
+		return stripInvalidUtf8($value);
+	}
+
 	private function gatherPostInputData(): array {
 		// Every text field is stored exactly as typed; escaping and formatting happen at render
 		// time, driven by the post's textFormat.
-		$rawName = $this->request->getParameter('name', 'POST', '');
-		$email = $this->request->getParameter('email', 'POST', '');
-		$sub = $this->request->getParameter('sub', 'POST', '');
+		$rawName = $this->textParameter('name');
+		$email = $this->textParameter('email');
+		$sub = $this->textParameter('sub');
 		// Drop any marker the poster typed, so only markers added below are rendered as real
 		// dice rolls and fortunes.
-		$comment = commentMarker::strip($this->request->getParameter('com', 'POST', ''));
-		$pwd = $this->request->getParameter('pwd', 'POST', '');
-		$category = $this->request->getParameter('category', 'POST', '');
-		$tag = $this->request->getParameter('tag', 'POST', '');
+		$comment = commentMarker::strip($this->textParameter('com'));
+		$pwd = $this->textParameter('pwd');
+		$category = $this->textParameter('category');
+		$tag = $this->textParameter('tag');
 		$resno = intval($this->request->getParameter('resto', 'POST', 0));
 		$pwdc = $this->cookieService->get('pwdc', '');
 	

@@ -5,7 +5,9 @@ namespace Koko\Tests\Unit\Puchiko;
 use Koko\Tests\Framework\TestCase;
 
 use function Puchiko\regex\isValidRegex;
-use function Puchiko\regex\regexMatchesOrFails;
+use function Puchiko\regex\regexMatchOrNull;
+use function Puchiko\regex\regexStaysWithinLimits;
+use function Puchiko\regex\regexStressSamples;
 use function Puchiko\regex\wrapRegexBody;
 
 /** Regex helpers for staff-typed filter patterns. */
@@ -23,20 +25,37 @@ class RegexTest extends TestCase {
 		$this->assertFalse(isValidRegex(wrapRegexBody('ab(c')));
 	}
 
-	public function testEngineErrorsCountAsAMatch(): void {
+	public function testEngineErrorsGiveNoAnswer(): void {
 		$limit = ini_get('pcre.backtrack_limit');
 		$jit = ini_get('pcre.jit');
 		ini_set('pcre.backtrack_limit', '10');
 		ini_set('pcre.jit', '0');
 
 		try {
-			$this->assertTrue(regexMatchesOrFails('/(a|aa)+$/', str_repeat('a', 30) . '!'));
+			$this->assertNull(regexMatchOrNull('/(a|aa)+$/', str_repeat('a', 30) . '!'));
 		} finally {
 			ini_set('pcre.backtrack_limit', $limit);
 			ini_set('pcre.jit', $jit);
 		}
 
-		$this->assertTrue(regexMatchesOrFails('/x/u', "\xff\xfe"), 'invalid UTF-8 fails closed');
-		$this->assertFalse(regexMatchesOrFails('/x/u', 'abc'));
+		$this->assertNull(regexMatchOrNull('/x/u', "\xff\xfe"), 'invalid UTF-8 is no answer');
+		$this->assertFalse(regexMatchOrNull('/x/u', 'abc'));
+		$this->assertTrue(regexMatchOrNull('/b/u', 'abc'));
+	}
+
+	public function testStressSamplesCatchNestedRepeats(): void {
+		$bad = ['(\\w+\\s?)+buy now', '^(\\w+\\s?)+$', '(a|aa)+$'];
+
+		foreach ($bad as $body) {
+			$this->assertFalse(regexStaysWithinLimits(wrapRegexBody($body, 'iu'), regexStressSamples($body)), $body);
+		}
+	}
+
+	public function testStressSamplesPassOrdinaryRules(): void {
+		$good = ['buy\\s+now', 'viagra|cialis', '\\b(free|cheap)\\s+(pills|meds)\\b'];
+
+		foreach ($good as $body) {
+			$this->assertTrue(regexStaysWithinLimits(wrapRegexBody($body, 'iu'), regexStressSamples($body)), $body);
+		}
 	}
 }

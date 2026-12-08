@@ -270,8 +270,8 @@ class moduleAdmin extends abstractModuleAdmin {
 
 	private function leavePostInShadowThread(Thread $originalThread, IBoard $originalBoard, Thread $newThread, IBoard $destinationBoard) {
 		// Generate cross-board quote link to the new thread
-		$boardIdentifier = sanitizeStr($destinationBoard->getBoardIdentifier());
-		$moveComment = 'Thread moved to &gt;&gt;&gt;/' . $boardIdentifier . '/' . $newThread->getOpNumber();
+		$boardIdentifier = $destinationBoard->getBoardIdentifier();
+		$moveComment = 'Thread moved to >>>/' . $boardIdentifier . '/' . $newThread->getOpNumber();
 
 		$this->postSystemNotice($originalThread, $originalBoard, $moveComment, $newThread->getOpPostUid());
 	}
@@ -281,7 +281,7 @@ class moduleAdmin extends abstractModuleAdmin {
 	 *
 	 * @param Thread $thread        Thread the notice is left in.
 	 * @param IBoard $board         Board that thread belongs to.
-	 * @param string $comment       Notice body, already escaped.
+	 * @param string $comment       Notice body as typed plain text; the renderer escapes it.
 	 * @param int    $targetPostUid Post UID the notice's quote link resolves to.
 	 */
 	private function postSystemNotice(Thread $thread, IBoard $board, string $comment, int $targetPostUid): void {
@@ -829,7 +829,7 @@ class moduleAdmin extends abstractModuleAdmin {
 		$this->postSystemNotice(
 			$sourceThread->getThread(),
 			$board,
-			'Thread merged into &gt;&gt;' . $destinationThread->getOpNumber(),
+			'Thread merged into >>' . $destinationThread->getOpNumber(),
 			$destinationThread->getOpPostUid()
 		);
 
