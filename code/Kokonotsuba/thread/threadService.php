@@ -679,7 +679,7 @@ class threadService {
 			'host'			=> $post->getIp(),
 			// '' means recorded as cookieless, which a move must not turn back into 'unknown'
 			'visitor_token_hash' => $post->hasVisitorTokenHash() ? $post->getVisitorTokenHash() : null,
-			'status'		=> $post->getFlags(),
+			'status'		=> $post->getStatus(),
 			'text_format'	=> $post->getTextFormat()->value
 		];
 	}
