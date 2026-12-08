@@ -13,7 +13,7 @@ return [
 	'_module' => 'Anti-flood',
 
 	'POST_COOLDOWN'                   => intField('config_label_modules.antiFlood.POST_COOLDOWN', 5, 'config_desc_modules.antiFlood.POST_COOLDOWN'),
-	'FILE_POST_COOLDOWN'              => intField('config_label_modules.antiFlood.FILE_POST_COOLDOWN', 10, 'config_desc_modules.antiFlood.FILE_POST_COOLDOWN'),
+	'FILE_POST_COOLDOWN'              => intField('config_label_modules.antiFlood.FILE_POST_COOLDOWN', 5, 'config_desc_modules.antiFlood.FILE_POST_COOLDOWN'),
 	'THREAD_COOLDOWN'                 => intField('config_label_modules.antiFlood.THREAD_COOLDOWN', 60, 'config_desc_modules.antiFlood.THREAD_COOLDOWN'),
 	'BOARD_THREAD_COOLDOWN'           => intField('config_label_modules.antiFlood.BOARD_THREAD_COOLDOWN', 30, 'config_desc_modules.antiFlood.BOARD_THREAD_COOLDOWN'),
 	'BURST_POSTS'                     => intField('config_label_modules.antiFlood.BURST_POSTS', 10, 'config_desc_modules.antiFlood.BURST_POSTS'),
