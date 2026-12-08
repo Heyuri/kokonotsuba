@@ -17,7 +17,7 @@ use Kokonotsuba\module_classes\abstractModuleMain;
 use Kokonotsuba\Modules\antiSpam\antiSpamService;
 
 use function Puchiko\regex\isValidRegex;
-use function Puchiko\regex\regexMatchesOrFails;
+use function Puchiko\regex\regexMatchOrNull;
 use function Puchiko\regex\wrapRegexBody;
 use function Kokonotsuba\libraries\_T;
 use function Kokonotsuba\Modules\antiSpam\getAntiSpamService;
@@ -264,7 +264,8 @@ class moduleMain extends abstractModuleMain {
 
 	/**
 	 * Match a regex rule. A pattern that does not compile (saved before patterns were checked) is
-	 * skipped and logged; an engine error on the posted text counts as a match.
+	 * skipped and logged; an engine error on the posted text refuses the post without punishing
+	 * the poster, since the rule never actually matched.
 	 *
 	 * @param string $value Field value.
 	 * @param string $body Pattern without delimiters.
@@ -281,7 +282,15 @@ class moduleMain extends abstractModuleMain {
 			return false;
 		}
 
-		return regexMatchesOrFails($pattern, $value);
+		// null when the engine gave up on this text
+		$matched = regexMatchOrNull($pattern, $value);
+
+		// unanswerable: refuse the post, never ban or mute for it
+		if ($matched === null) {
+			$this->loudReject(_T('anti_spam_check_failed'));
+		}
+
+		return $matched;
 	}
 
 	private function matchesRule(string $value, array $rule): bool {
