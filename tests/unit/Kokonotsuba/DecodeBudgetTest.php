@@ -6,6 +6,7 @@ use Koko\Tests\Framework\TestCase;
 use Kokonotsuba\thumb\decodeBudget;
 
 use function Kokonotsuba\libraries\html\pagerPageNumbers;
+use const Kokonotsuba\libraries\html\PAGER_WINDOW;
 use function Puchiko\strings\getswfsize;
 
 require_once __DIR__ . '/../../../code/Kokonotsuba/libraries/html/pagers.php';
@@ -111,11 +112,13 @@ final class DecodeBudgetTest extends TestCase {
 
 	public function testPagerLinksAreWindowed(): void {
 		// first, a window around the current page, last
-		$pages = pagerPageNumbers(500, 1000000);
+		$pages = pagerPageNumbers(500000, 1000000);
 
 		$this->assertSame(1, $pages[0]);
 		$this->assertSame(1000000, end($pages));
-		$this->assertTrue(count($pages) < 40);
+
+		// the window on each side, plus first, last and two gaps
+		$this->assertSame(2 * PAGER_WINDOW + 5, count($pages));
 		$this->assertSame([], pagerPageNumbers(1, 0));
 	}
 }

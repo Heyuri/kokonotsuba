@@ -29,25 +29,84 @@ function isValidRegex(string $pattern): bool {
 }
 
 /**
- * preg_match that fails closed: an engine error on the subject (backtrack or recursion limit,
- * invalid UTF-8) counts as a match, so input cannot slip past a filter by being expensive. The
- * pattern itself must already be known to compile (isValidRegex()).
+ * preg_match that reports an engine error instead of guessing. A backtrack or recursion limit,
+ * or invalid UTF-8 in the subject, gives null, so the caller decides what an unanswerable
+ * check means; it must never be read as either a match or a miss. The pattern itself must
+ * already be known to compile (isValidRegex()).
  *
  * @param string $pattern Pattern with delimiters.
  * @param string $subject Text to test.
- * @return bool
+ * @return bool|null Whether it matched, or null when the engine gave up.
  */
-function regexMatchesOrFails(string $pattern, string $subject): bool {
+function regexMatchOrNull(string $pattern, string $subject): ?bool {
+	// a failed match returns false
 	$result = @preg_match($pattern, $subject);
 
 	// the engine gave up on this input
 	if ($result === false) {
-		error_log('regex filter failed closed (' . preg_last_error_msg() . ') on pattern ' . $pattern);
+		error_log('regex gave no answer (' . preg_last_error_msg() . ') on pattern ' . $pattern);
 
-		return true;
+		return null;
 	}
 
 	return $result === 1;
+}
+
+/**
+ * Whether a compiling pattern finishes on every sample without hitting an engine limit.
+ *
+ * @param string $pattern Pattern with delimiters.
+ * @param array<int, string> $samples Texts to try it on.
+ * @return bool False when any sample exhausts the engine.
+ */
+function regexStaysWithinLimits(string $pattern, array $samples): bool {
+	// the first sample the engine gives up on condemns the pattern
+	foreach ($samples as $sample) {
+		if (@preg_match($pattern, $sample) === false) {
+			return false;
+		}
+	}
+
+	return true;
+}
+
+/**
+ * Ordinary-looking texts that tend to expose catastrophic backtracking in a staff pattern.
+ *
+ * A pattern like (\w+\s?)+buy now only blows up on text that almost matches, so besides plain
+ * prose each sample ends in a near miss of one of the pattern's own literal words.
+ *
+ * @param string $body Pattern without delimiters.
+ * @return array<int, string> Sample texts, each a few hundred characters.
+ */
+function regexStressSamples(string $body): array {
+	// a long run of ordinary words, the usual fuel for nested quantifiers
+	$prose = str_repeat('word ', 60);
+
+	// plain prose, and prose ending in a character few patterns expect
+	$samples = [$prose, $prose . '!', str_repeat('a', 300) . '!'];
+
+	// the pattern's literal words, each cut short by one character
+	$literals = regexLiteralWords($body);
+
+	foreach ($literals as $literal) {
+		$samples[] = $prose . mb_substr($literal, 0, -1) . ' x';
+	}
+
+	return $samples;
+}
+
+/**
+ * Runs of plain letters, digits and spaces in a pattern, three characters or longer.
+ *
+ * @param string $body Pattern without delimiters.
+ * @return array<int, string> The runs, trimmed.
+ */
+function regexLiteralWords(string $body): array {
+	// unescaped letters, digits and spaces; a backslash starts a class like \w, not a literal
+	preg_match_all('/(?<!\\\\)[\p{L}\p{N} ]{3,}/u', $body, $matches);
+
+	return array_values(array_filter(array_map('trim', $matches[0]), 'strlen'));
 }
 
 /**

@@ -469,3 +469,27 @@ function applySubdomainToUrl(string $url, string $subdomain): string {
 
 	return $scheme . '://' . $userInfo . $newHost . $port . $path . $query . $fragment;
 }
+
+/**
+ * One well-formed UTF-8 sequence (captured), or else any single byte.
+ */
+const UTF8_SEQUENCE_OR_BYTE = '/([\x00-\x7F]|[\xC2-\xDF][\x80-\xBF]|\xE0[\xA0-\xBF][\x80-\xBF]|[\xE1-\xEC\xEE\xEF][\x80-\xBF]{2}|\xED[\x80-\x9F][\x80-\xBF]|\xF0[\x90-\xBF][\x80-\xBF]{2}|[\xF1-\xF3][\x80-\xBF]{3}|\xF4[\x80-\x8F][\x80-\xBF]{2})|./s';
+
+/**
+ * Drop every byte that is not part of a well-formed UTF-8 sequence.
+ *
+ * Overlongs, encoded surrogates, code points past U+10FFFF and truncated sequences are removed;
+ * valid text is returned unchanged.
+ *
+ * @param string $text Text of unknown encoding.
+ * @return string Valid UTF-8.
+ */
+function stripInvalidUtf8(string $text): string {
+	// valid text needs no pass
+	if (mb_check_encoding($text, 'UTF-8')) {
+		return $text;
+	}
+
+	// keep each captured sequence, drop the stray bytes
+	return (string)preg_replace(UTF8_SEQUENCE_OR_BYTE, '$1', $text);
+}
