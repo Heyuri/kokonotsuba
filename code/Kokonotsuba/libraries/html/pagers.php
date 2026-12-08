@@ -69,7 +69,7 @@ function pagerLinkForm(string $link, string $label): string {
 }
 
 /** Pages linked on each side of the current one; the rest collapse into an ellipsis. */
-const PAGER_WINDOW = 15;
+const PAGER_WINDOW = 200;
 
 /**
  * Page numbers the pager links: the first, the last and a window around the current page,
