@@ -6,6 +6,7 @@ use Koko\Tests\Framework\TestCase;
 
 use function Puchiko\regex\isValidRegex;
 use function Puchiko\regex\regexMatchOrNull;
+use function Puchiko\regex\regexFindOrNull;
 use function Puchiko\regex\regexStaysWithinLimits;
 use function Puchiko\regex\regexStressSamples;
 use function Puchiko\regex\wrapRegexBody;
@@ -57,5 +58,12 @@ class RegexTest extends TestCase {
 		foreach ($good as $body) {
 			$this->assertTrue(regexStaysWithinLimits(wrapRegexBody($body, 'iu'), regexStressSamples($body)), $body);
 		}
+	}
+
+	public function testFindGivesTheByteSpanOfTheFirstMatch(): void {
+		$this->assertSame(['start' => 1, 'length' => 2], regexFindOrNull('/b+/u', 'abbcbb'));
+		$this->assertSame(['start' => 3, 'length' => 3], regexFindOrNull('/\x{3044}/u', "\u{3042}\u{3044}"), 'byte offsets, not characters');
+		$this->assertFalse(regexFindOrNull('/x/u', 'abc'));
+		$this->assertNull(regexFindOrNull('/x/u', "\xff\xfe"), 'invalid UTF-8 is no answer');
 	}
 }

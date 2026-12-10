@@ -1,4 +1,5 @@
 	<h3>Anti-spam management</h3>
+	[<a href="{$HITS_URL}">Filter hits</a>]
 	<h4>Add new rule</h4>
 	<!--&NEW_ENTRY_FORM/--> 
 	<div class="spamRulesContainer">

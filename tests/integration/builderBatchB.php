@@ -2,7 +2,7 @@
 
 /**
  * Integration tests for the batch B repositories converted to the query builder:
- * report, threadMod, hostNotes, antiFlood, antiSpam, proxyCheck, countryFlags, displayIp, anonIp.
+ * report, threadMod, hostNotes, antiFlood, antiSpam (rules and hits), proxyCheck, countryFlags, displayIp, anonIp.
  *
  *   KOKO_TEST_DSN='mysql:host=127.0.0.1;dbname=koko_test;charset=utf8mb4' \
  *   KOKO_TEST_USER=claude KOKO_TEST_PASS=claude_local_dev php tests/integration/builderBatchB.php
@@ -29,6 +29,7 @@ use Kokonotsuba\Modules\antiFlood\floodPoster;
 use Kokonotsuba\Modules\antiFlood\floodRepository;
 use Kokonotsuba\Modules\antiFlood\submissionRepository;
 use Kokonotsuba\Modules\antiSpam\antiSpamRepository;
+use Kokonotsuba\Modules\antiSpam\spamHitRepository;
 use Kokonotsuba\Modules\anonIp\anonIpRunRepository;
 use Kokonotsuba\Modules\countryFlags\countryFlagRepository;
 use Kokonotsuba\Modules\displayIp\displayIpRepository;
@@ -109,7 +110,7 @@ $pdo->exec('SET FOREIGN_KEY_CHECKS = 1');
 ))->up();
 
 foreach (['report/reportStatus', 'report/reportRepository', 'threadMod/threadRole', 'threadMod/threadModService', 'threadMod/threadModRepository',
-	'hostNotes/hostNoteRepository', 'antiFlood/floodRepository', 'antiFlood/floodPoster', 'antiFlood/submissionRepository', 'antiSpam/antiSpamRepository',
+	'hostNotes/hostNoteRepository', 'antiFlood/floodRepository', 'antiFlood/floodPoster', 'antiFlood/submissionRepository', 'antiSpam/antiSpamRepository', 'antiSpam/spamHitRepository',
 	'proxyCheck/proxyConnectionType', 'proxyCheck/proxyCheckRepository', 'countryFlags/countryFlagRepository',
 	'displayIp/displayIpRepository', 'anonIp/anonIpRunRepository'] as $moduleFile) {
 	require_once $root . "/module/{$moduleFile}.php";
@@ -317,6 +318,34 @@ testCase('antiSpam: applicable rules, paging, lookup', function () use ($db, $t)
 	$first = $repo->getEntries(1, 2)[0];
 	assertSameValue('staffA', $repo->getEntryById((int)$first['id'])['created_by_username'], 'creator name');
 	assertSameValue(false, $repo->getEntryById(999), 'missing');
+});
+
+testCase('antiSpam: hits store, page, filter by rule, prune, outlive their rule', function () use ($db, $t, $pdo) {
+	$repo = new spamHitRepository($db, $t('SPAM_HIT_TABLE'));
+	$ruleId = (int)$pdo->query("SELECT id FROM `{$t('SPAM_STRING_TABLE')}` ORDER BY id LIMIT 1")->fetchColumn();
+	$hit = static fn(?int $rule, string $at): array => [
+		'rule_id' => $rule, 'rule_pattern' => 'cheap', 'match_type' => 'contains', 'rule_action' => 'reject',
+		'board_uid' => 1, 'hit_field' => 'comment', 'match_start' => 4, 'match_length' => 5,
+		'name' => '', 'email' => '', 'subject' => '', 'comment' => 'buy cheap pills', 'filenames' => '',
+		'ip_address' => '198.51.100.7', 'hit_at' => $at,
+	];
+
+	$old = $repo->insertHit($hit($ruleId, '2026-01-01 00:00:00'));
+	$new = $repo->insertHit($hit($ruleId, '2026-06-01 00:00:00'));
+	$other = $repo->insertHit($hit(null, '2026-06-02 00:00:00'));
+
+	assertSameValue(true, $new > $old && $other > $new, 'insert returns increasing ids');
+	assertSameValue([$other, $new, $old], array_map('intval', array_column($repo->getHits(10, 0), 'id')), 'newest first');
+	assertSameValue(2, $repo->countHits($ruleId), 'count by rule');
+	assertSameValue([$new], array_map('intval', array_column($repo->getHits(1, 0, $ruleId), 'id')), 'page of one rule');
+	assertSameValue('buy cheap pills', $repo->getHit($old)['comment'], 'lookup');
+
+	$repo->deleteHitsBefore('2026-03-01 00:00:00');
+	assertSameValue(false, $repo->getHit($old), 'pruned');
+	assertSameValue(2, $repo->countHits(), 'newer kept');
+
+	(new antiSpamRepository($db, $t('SPAM_STRING_TABLE'), $t('ACCOUNT_TABLE')))->deleteEntries([$ruleId]);
+	assertSameValue(null, $repo->getHit($new)['rule_id'], 'rule deleted, hit kept');
 });
 
 testCase('insert-ignore modules keep the first row', function () use ($db, $t, $pdo) {

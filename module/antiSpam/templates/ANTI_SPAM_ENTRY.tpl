@@ -1,5 +1,5 @@
 	<h3>View rule</h3>
-	[<a href="{$MODULE_URL}">Back</a>]
+	[<a href="{$MODULE_URL}">Back</a>] [<a href="{$RULE_HITS_URL}">Hits</a>]
 	<div class="rulesetEntryContainer">
 		<form method="POST" action="{$MODULE_URL}">
 			{$CSRF_TOKEN}

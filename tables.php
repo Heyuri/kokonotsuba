@@ -47,6 +47,7 @@ return [
 	'REPORT_TABLE' => 'reports',
 	'REPORT_READ_TABLE' => 'report_reads',
 	'SPAM_STRING_TABLE' => 'spam_string_rules',
+	'SPAM_HIT_TABLE' => 'spam_hits',
 	'FILE_BAN_TABLE' => 'file_bans',
 	'PERCEPTUAL_BAN_TABLE' => 'perceptual_bans',
 

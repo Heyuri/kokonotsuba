@@ -5,6 +5,8 @@ namespace Kokonotsuba\Modules\antiSpam;
 require_once __DIR__ . '/antiSpamRepository.php';
 require_once __DIR__ . '/antiSpamService.php';
 require_once __DIR__ . '/antiSpamLib.php';
+require_once __DIR__ . '/spamRuleMatcher.php';
+require_once __DIR__ . '/spamHitRepository.php';
 
 use Kokonotsuba\ip\ipNetwork;
 use Kokonotsuba\action_log\actionLogReferences;
@@ -16,11 +18,9 @@ use Kokonotsuba\ip\IPAddress;
 use Kokonotsuba\module_classes\abstractModuleMain;
 use Kokonotsuba\Modules\antiSpam\antiSpamService;
 
-use function Puchiko\regex\isValidRegex;
-use function Puchiko\regex\regexMatchOrNull;
-use function Puchiko\regex\wrapRegexBody;
 use function Kokonotsuba\libraries\_T;
 use function Kokonotsuba\Modules\antiSpam\getAntiSpamService;
+use function Kokonotsuba\Modules\antiSpam\getSpamHitRepository;
 use function Puchiko\json\renderJsonErrorPage;
 use function Puchiko\json\sendJsonResponse;
 use function Puchiko\request\redirect;
@@ -35,6 +35,10 @@ class moduleMain extends abstractModuleMain {
 	public const FILTER_ACTION_TYPE = 'spam.filter';
 
 	private antiSpamService $antiSpamService;
+
+	private spamRuleMatcher $matcher;
+
+	private spamHitRepository $hitRepository;
 
 	public function getName(): string {
 		return 'Anti-spam checking system';
@@ -65,61 +69,43 @@ class moduleMain extends abstractModuleMain {
 		// set antispam service instance
 		$this->antiSpamService = getAntiSpamService();
 
+		// rule matcher
+		$this->matcher = new spamRuleMatcher();
+
+		// where hits are recorded
+		$this->hitRepository = getSpamHitRepository();
+
 	}
 	
+	/**
+	 * Check a submission against every active rule; the first match refuses it.
+	 *
+	 * @param string|null $name    Poster name.
+	 * @param string|null $comment Comment.
+	 * @param string|null $email   Email.
+	 * @param string|null $subject Subject.
+	 * @param array       $files   Attachment metadata.
+	 * @param bool        $isOp    Whether this starts a thread.
+	 * @return void
+	 */
 	private function onBeforeCommit(?string $name, ?string $comment, ?string $email, ?string $subject, array $files = [], bool $isOp = false): void{
 		// Extract file names from attachments
-		$fileNames = $this->extractFileNames($files); 
+		$fileNames = $this->extractFileNames($files);
 
 		// Fetch all active spam string rules
-		$spamRules = $this->antiSpamService->getActiveSpamStringRules($subject, $comment, $name, $email, !empty($fileNames), $isOp);
+		$spamRules = $this->antiSpamService->getActiveSpamStringRules($subject, $comment, $name, $email, !empty($fileNames), $isOp) ?: [];
 
-		// Normalize all input fields into a single iterable array
+		// every text field, keyed by the name its rule flag uses (apply_{field})
 		$fields = [
 			'subject' => $subject ?? '',
-			'comment' => html_entity_decode($comment) ?? '',
+			'comment' => html_entity_decode($comment ?? ''),
 			'name' => $name ?? '',
 			'email' => $email ?? ''
 		];
 
-		// Iterate through every spam rule
+		// the first rule that matches ends the request
 		foreach($spamRules as $rule){
-			// Skip inactive rules (extra safety)
-			if(!$rule['is_active']){
-				continue;
-			}
-
-			// Check rule against each enabled field
-			foreach($fields as $field => $value){
-				// Skip empty input values
-				if($value === ''){
-					continue;
-				}
-
-				// Skip fields this rule is not configured to apply to
-				if(
-					($field === 'subject' && !$rule['apply_subject']) ||
-					($field === 'comment' && !$rule['apply_comment']) ||
-					($field === 'name' && !$rule['apply_name']) ||
-					($field === 'email' && !$rule['apply_email'])
-				){
-					continue;
-				}
-
-				// Check if the field value matches the spam rule
-				if($this->matchesRule($value, $rule)){
-					$this->executeRuleAction($rule, $field);
-				}
-			}
-
-			// Check rule against file names if enabled
-			if(!empty($rule['apply_filename'])){
-				foreach($fileNames as $fileName){
-					if($this->matchesRule($fileName, $rule)){
-						$this->executeRuleAction($rule, 'filename');
-					}
-				}
-			}
+			$this->checkRule($rule, $fields, $fileNames);
 		}
 	}
 
@@ -133,50 +119,267 @@ class moduleMain extends abstractModuleMain {
 		return $fileNames;
 	}
 
-	private function executeRuleAction(array $rule, string $field): void {
+	/**
+	 * Check one rule against every field and file name it applies to.
+	 *
+	 * @param array                 $rule      Rule row.
+	 * @param array<string, string> $fields    Text fields by name.
+	 * @param array<int, string>    $fileNames Attachment file names.
+	 * @return void
+	 */
+	private function checkRule(array $rule, array $fields, array $fileNames): void {
+		// Skip inactive rules (extra safety)
+		if(!$rule['is_active']){
+			return;
+		}
+
+		// the texts this rule is configured to look at
+		$targets = array_merge($this->fieldTargets($rule, $fields), $this->fileNameTargets($rule, $fileNames));
+
+		foreach ($targets as $target) {
+			$this->checkTarget($rule, $target, $fields, $fileNames);
+		}
+	}
+
+	/**
+	 * The non-empty text fields a rule applies to.
+	 *
+	 * @param array                 $rule   Rule row.
+	 * @param array<string, string> $fields Text fields by name.
+	 * @return array<int, array{field: string, value: string, index: int}>
+	 */
+	private function fieldTargets(array $rule, array $fields): array {
+		$targets = [];
+
+		// a field is checked when it has text and the rule's apply_ flag is set
+		foreach ($fields as $field => $value) {
+			if ($value !== '' && !empty($rule['apply_' . $field])) {
+				$targets[] = ['field' => $field, 'value' => $value, 'index' => 0];
+			}
+		}
+
+		return $targets;
+	}
+
+	/**
+	 * The file names a rule applies to.
+	 *
+	 * @param array              $rule      Rule row.
+	 * @param array<int, string> $fileNames Attachment file names.
+	 * @return array<int, array{field: string, value: string, index: int}>
+	 */
+	private function fileNameTargets(array $rule, array $fileNames): array {
+		// the rule does not look at file names
+		if (empty($rule['apply_filename'])) {
+			return [];
+		}
+
+		$targets = [];
+
+		// each name, with its place in the list for the hit record
+		foreach ($fileNames as $index => $fileName) {
+			$targets[] = ['field' => 'filename', 'value' => $fileName, 'index' => $index];
+		}
+
+		return $targets;
+	}
+
+	/**
+	 * Check one text against a rule, refusing the post on a match.
+	 *
+	 * @param array                 $rule      Rule row.
+	 * @param array                 $target    Field name, value and file name index.
+	 * @param array<string, string> $fields    Text fields by name.
+	 * @param array<int, string>    $fileNames Attachment file names.
+	 * @return void
+	 */
+	private function checkTarget(array $rule, array $target, array $fields, array $fileNames): void {
+		// the text as this rule sees it
+		$seen = $this->matcher->seenText($target['value'], $rule);
+
+		// where it matched, if it did
+		$span = $this->findOrRefuse($seen, $rule);
+
+		if ($span === null) {
+			return;
+		}
+
+		// the whole post as the rule saw it, for the hit record
+		$hit = $this->buildHitRow($rule, $target, $span, $fields, $fileNames);
+
+		$this->executeRuleAction($rule, $target['field'], $hit);
+	}
+
+	/**
+	 * Find a rule's match, refusing the post when a regex cannot answer.
+	 *
+	 * @param string $seen Text as the rule sees it.
+	 * @param array  $rule Rule row.
+	 * @return array{start: int, length: int}|null
+	 */
+	private function findOrRefuse(string $seen, array $rule): ?array {
+		try {
+			return $this->matcher->find($seen, $rule);
+		} catch (spamCheckUnanswerable) {
+			// unanswerable: refuse the post, never ban or mute for it
+			$this->loudReject(_T('anti_spam_check_failed'));
+		}
+	}
+
+	/**
+	 * The hit record for a match: every field as the rule saw it, and the matched span.
+	 *
+	 * @param array                          $rule      Rule row.
+	 * @param array                          $target    Field name, value and file name index.
+	 * @param array{start: int, length: int} $span      Match in the target's text.
+	 * @param array<string, string>          $fields    Text fields by name.
+	 * @param array<int, string>             $fileNames Attachment file names.
+	 * @return array<string, mixed> Hit row.
+	 */
+	private function buildHitRow(array $rule, array $target, array $span, array $fields, array $fileNames): array {
+		// every field and file name as the rule saw it
+		$seenFields = $this->seenTexts($fields, $rule);
+
+		$seenFileNames = $this->seenTexts($fileNames, $rule);
+
+		// file names are stored one per line, so a name's span moves to where that name sits
+		$offset = $target['field'] === 'filename' ? $this->lineOffset($seenFileNames, $target['index']) : 0;
+
+		return [
+			'rule_id' => (int)$rule['id'],
+			'rule_pattern' => (string)$rule['pattern'],
+			'match_type' => (string)$rule['match_type'],
+			'rule_action' => (string)$rule['action'],
+			'board_uid' => $this->moduleContext->board->getBoardUID(),
+			'hit_field' => $target['field'],
+			'match_start' => $offset + $span['start'],
+			'match_length' => $span['length'],
+			'name' => $seenFields['name'],
+			'email' => $seenFields['email'],
+			'subject' => $seenFields['subject'],
+			'comment' => $seenFields['comment'],
+			'filenames' => implode("\n", $seenFileNames),
+			'ip_address' => (string)$this->moduleContext->request->userIp(),
+			'hit_at' => date('Y-m-d H:i:s', $this->moduleContext->request->getRequestTime()),
+		];
+	}
+
+	/**
+	 * Each text as a rule sees it.
+	 *
+	 * @param array<string|int, string> $texts Texts.
+	 * @param array                     $rule  Rule row.
+	 * @return array<string|int, string> Same keys.
+	 */
+	private function seenTexts(array $texts, array $rule): array {
+		return array_map(fn(string $text): string => $this->matcher->seenText($text, $rule), $texts);
+	}
+
+	/**
+	 * Byte offset of one line in the lines joined with "\n".
+	 *
+	 * @param array<int, string> $lines Lines.
+	 * @param int                $index Line wanted.
+	 * @return int
+	 */
+	private function lineOffset(array $lines, int $index): int {
+		// every earlier line plus its newline
+		$earlier = array_slice($lines, 0, $index);
+
+		return $index > 0 ? strlen(implode("\n", $earlier)) + 1 : 0;
+	}
+
+	/**
+	 * Refuse the post for a matched rule; the punishment, hit record and log entry are written
+	 * once the post's transaction has rolled back, or the rollback would take them with it.
+	 *
+	 * @param array                $rule  Rule row.
+	 * @param string               $field Field that matched.
+	 * @param array<string, mixed> $hit   Hit row.
+	 * @return never
+	 */
+	private function executeRuleAction(array $rule, string $field, array $hit): never {
 		// Use custom user message if provided, otherwise fallback
 		$message = $rule['user_message'] ?: _T('anti_spam_message');
 
-		// Execute rule action
-		switch($rule['action']){
-			case 'mute':
-				// get the mute time config value
-				// measured in minutes - defaults to 20 minutes
-				$muteTime = $this->getConfig('modules.adminDel.JANIMUTE_LENGTH', 20);
-
-				// Mute the user (short-term ban)
-				$banId = $this->banUser($message, $muteTime * 60, true);
-				break;
-			case 'ban':
-				// get the ban time config value
-				// measured in hours - defaults to 24 hours
-				$banTime = $this->getModuleConfig('FILTER_BAN_TIME', 24);
-
-				// Ban the current user
-				$banId = $this->banUser($message, $banTime * 3600);
-				break;
-			case 'reject':
-			default:
-				// nothing is filed against the poster, the post just does not go through
-				$banId = null;
-			break;
-		}
-
-		// record the hit while the ban it filed is still to hand - the rejection below ends the
-		// request either way
-		$this->logRuleHit($rule, $field, $banId);
+		// deferred past the rollback that refuses the post
+		$this->moduleContext->transactionManager->afterRollback(fn() => $this->recordRuleHit($rule, $field, $hit, $message));
 
 		// reject the submission
 		$this->rejectSubmission($message, !empty($rule['silent_reject']));
 	}
 
 	/**
+	 * File the rule's punishment, store the hit and log it.
+	 *
+	 * @param array                $rule    Rule row.
+	 * @param string               $field   Field that matched.
+	 * @param array<string, mixed> $hit     Hit row.
+	 * @param string               $message Ban reason.
+	 * @return void
+	 */
+	private function recordRuleHit(array $rule, string $field, array $hit, string $message): void {
+		// the ban or mute the rule calls for, linked from the hit
+		$hit['ban_id'] = $this->punishPoster($rule, $message);
+
+		$hitId = $this->hitRepository->insertHit($hit);
+
+		// keep the table inside its retention window
+		$this->pruneOldHits();
+
+		$this->logRuleHit($rule, $field, $hit['ban_id'], $hitId);
+	}
+
+	/**
+	 * File the ban or mute a rule's action calls for.
+	 *
+	 * @param array  $rule    Rule row.
+	 * @param string $message Ban reason.
+	 * @return int|null Ban id, or null when the rule only rejects.
+	 */
+	private function punishPoster(array $rule, string $message): ?int {
+		return match ($rule['action']) {
+			// minutes, 20 by default
+			'mute' => $this->banUser($message, (int)$this->getConfig('modules.adminDel.JANIMUTE_LENGTH', 20) * 60, true),
+			// hours, 24 by default
+			'ban' => $this->banUser($message, (int)$this->getModuleConfig('FILTER_BAN_TIME', 24) * 3600),
+			// nothing is filed against the poster, the post just does not go through
+			default => null,
+		};
+	}
+
+	/**
+	 * Delete hits older than the retention setting; 0 keeps them all.
+	 *
+	 * @return void
+	 */
+	private function pruneOldHits(): void {
+		$days = (int)$this->getModuleConfig('HIT_RETENTION_DAYS', 30);
+
+		// kept forever
+		if ($days <= 0) {
+			return;
+		}
+
+		// on PHP's clock, like hit_at
+		$cutoff = date('Y-m-d H:i:s', $this->moduleContext->request->getRequestTime() - $days * 86400);
+
+		$this->hitRepository->deleteHitsBefore($cutoff);
+	}
+
+	/**
 	 * Note in the action log that a rule matched.
 	 *
-	 * Logged as the poster rather than as staff, and referencing the rule itself so the entry
-	 * links straight to it.
+	 * Logged as the poster rather than as staff, and referencing the rule and the hit record so
+	 * the entry links straight to both.
+	 *
+	 * @param array    $rule  Rule row.
+	 * @param string   $field Field that matched.
+	 * @param int|null $banId Ban or mute the rule filed, or null.
+	 * @param int      $hitId Hit record id.
+	 * @return void
 	 */
-	private function logRuleHit(array $rule, string $field, ?int $banId = null): void {
+	private function logRuleHit(array $rule, string $field, ?int $banId, int $hitId): void {
 		$reference = actionLogReferences::reference('spamrule', (int)$rule['id'], 'Spam filter #' . (int)$rule['id']);
 
 		$outcome = match ($rule['action']) {
@@ -190,6 +393,9 @@ class moduleMain extends abstractModuleMain {
 			$outcome .= ' (' . actionLogReferences::reference('ban', $banId, 'ban #' . $banId) . ')';
 		}
 
+		// the stored hit, with the matched text highlighted
+		$outcome .= ', ' . actionLogReferences::reference('spamhit', $hitId, 'hit #' . $hitId);
+
 		$this->logAction(
 			"{$reference} matched on {$field}, {$outcome}",
 			$this->moduleContext->board->getBoardUID(),
@@ -198,7 +404,18 @@ class moduleMain extends abstractModuleMain {
 		);
 	}
 
-	private function rejectSubmission(string $message, bool $silent): void {
+	/**
+	 * Refuse the post and end the request.
+	 *
+	 * @param string $message Message for the poster.
+	 * @param bool   $silent  Pretend the post went through.
+	 * @return never
+	 */
+	private function rejectSubmission(string $message, bool $silent): never {
+		// end the posting transaction now: the silent and JSON paths exit without unwinding to
+		// it, and the writes deferred to its rollback must still run
+		$this->moduleContext->transactionManager->rollback();
+
 		if($silent){
 			$this->silentReject();
 		}
@@ -218,9 +435,10 @@ class moduleMain extends abstractModuleMain {
 
 		// for normal requests, just redirect
 		redirect($boardUrl);
+		exit;
 	}
 
-	private function loudReject(string $message): void {
+	private function loudReject(string $message): never {
 		// for JS requests, send a JSON error response
 		if($this->moduleContext->request->isAjax()){
 			renderJsonErrorPage(strip_tags($message));
@@ -261,171 +479,4 @@ class moduleMain extends abstractModuleMain {
 
 		return $banId;
 	}
-
-	/**
-	 * Match a regex rule. A pattern that does not compile (saved before patterns were checked) is
-	 * skipped and logged; an engine error on the posted text refuses the post without punishing
-	 * the poster, since the rule never actually matched.
-	 *
-	 * @param string $value Field value.
-	 * @param string $body Pattern without delimiters.
-	 * @param bool $caseSensitive Whether case matters.
-	 * @return bool
-	 */
-	private function matchesRegexRule(string $value, string $body, bool $caseSensitive): bool {
-		// delimiters and flags
-		$pattern = wrapRegexBody($body, $caseSensitive ? 'u' : 'iu');
-
-		// a broken stored pattern must not block every post
-		if (!isValidRegex($pattern)) {
-			error_log('antiSpam: skipping a rule whose pattern does not compile: ' . $pattern);
-			return false;
-		}
-
-		// null when the engine gave up on this text
-		$matched = regexMatchOrNull($pattern, $value);
-
-		// unanswerable: refuse the post, never ban or mute for it
-		if ($matched === null) {
-			$this->loudReject(_T('anti_spam_check_failed'));
-		}
-
-		return $matched;
-	}
-
-	private function matchesRule(string $value, array $rule): bool {
-		// Extract pattern from rule
-		$pattern = $rule['pattern'];
-
-		// regex rules fold case with the i flag: lowercasing a pattern would turn \D into \d
-		if ($rule['match_type'] === 'regex') {
-			return $this->matchesRegexRule($value, $pattern, (bool)$rule['case_sensitive']);
-		}
-
-		// Normalize case if rule is not case-sensitive
-		if(!$rule['case_sensitive']){
-			$value = mb_strtolower($value);
-			$pattern = mb_strtolower($pattern);
-		}
-
-		// normalize spacing for non-regex rules
-		$value = $this->normalizeField($value);
-
-		// Apply matching strategy
-		switch($rule['match_type']){
-			case 'exact':
-				// Value must exactly match the pattern
-				return $value === $pattern;
-				break;
-			case 'fuzzy':
-				// Fuzzy matching requires a maximum allowed distance
-				if($rule['max_distance'] === null){
-					return false;
-				}
-
-				// length of the spam pattern
-				$patternLen = mb_strlen($pattern);
-
-				// length of the value being checked
-				$valueLen = mb_strlen($value);
-
-				// hard safety limits
-				// empty patterns are invalid
-				// overly long strings make Levenshtein expensive and noisy
-				if ($patternLen === 0 || $patternLen > 64 || $valueLen > 64) {
-					return false;
-				}
-
-				// maximum meaningful distance relative to pattern length
-				// distances larger than half the pattern length become too permissive
-				$maxAllowed = (int)floor($patternLen / 2);
-
-				// clamp the configured distance to a safe upper bound
-				$distance = min((int)$rule['max_distance'], $maxAllowed);
-
-				// distance of zero or less makes fuzzy matching pointless
-				if ($distance < 1) {
-					return false;
-				}
-
-				// Hard safety limits to prevent expensive comparisons
-				if(mb_strlen($value) > 64 || mb_strlen($pattern) > 64){
-					return false;
-				}
-
-				// Length difference alone can disqualify the match
-				if(abs(mb_strlen($value) - mb_strlen($pattern)) > (int)$rule['max_distance']){
-					return false;
-				}
-
-				// Fast bounded-distance check
-				return levenshtein($pattern, $value) <= (int)$rule['max_distance'];
-				break;
-			case 'contains':
-			default:
-				// Simple substring match
-				return mb_strpos($value, $pattern) !== false;
-		}
-	}
-
-	private function normalizeField(string $text): string {
-		// normalize whitespace
-		$text = $this->normalizeWhitespace($text);
-
-		// collapse spaced letters
-		$text = $this->collapseSpacedLetters($text);
-
-		// normalize obfuscated URLs
-		$text = $this->normalizeObfuscatedUrls($text);
-
-		// strip zero width spaces
-		$text = $this->stripZeroWidthSpaces($text);
-
-		return $text;
-	}
-
-	private function normalizeWhitespace(string $text): string {
-		// collapse all whitespace into single spaces
-		$text = preg_replace('/\s+/u', ' ', $text);
-
-		// trim leading and trailing space
-		return trim($text);
-	}
-
-	private function collapseSpacedLetters(string $text): string {
-		// collapse sequences like "n e t" or "v i a g r a"
-		return preg_replace_callback(
-			'/\b(?:[a-zA-Z]\s+){2,}[a-zA-Z]\b/u',
-			function ($m) {
-				return str_replace(' ', '', $m[0]);
-			},
-			$text
-		);
-	}
-
-	private function normalizeObfuscatedUrls(string $text): string {
-		// collapse spaces around URL-relevant characters
-		$text = preg_replace(
-			'/\s*([:\/\.\-\?_=&%#])\s*/u',
-			'$1',
-			$text
-		);
-
-		// collapse spaced letters inside URL-like strings
-		$text = preg_replace_callback(
-			'/\b(?:https?|ftp)\s*(?:[:\/\.a-z0-9]\s*){5,}/iu',
-			function ($m) {
-				return preg_replace('/\s+/u', '', $m[0]);
-			},
-			$text
-		);
-
-		return $text;
-	}
-
-	private function stripZeroWidthSpaces(string $text): string {
-		// remove zero-width space characters
-		return str_replace("\u{200B}", '', $text);
-	}
-
 }

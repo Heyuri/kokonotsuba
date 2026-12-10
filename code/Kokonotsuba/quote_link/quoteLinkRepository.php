@@ -256,4 +256,14 @@ class quoteLinkRepository extends baseRepository {
 	public function getQuoteLinksFromHostPostUids(array $postUids): array {
 		return $this->findAllWhereIn('host_post_uid', $postUids, '\Kokonotsuba\quote_link\quoteLink');
 	}
+
+	/**
+	 * Delete every quote-link a post hosts, so an edited comment can be linked afresh.
+	 *
+	 * @param int $postUid Host post UID.
+	 * @return void
+	 */
+	public function deleteQuoteLinksFromHostPostUid(int $postUid): void {
+		$this->deleteWhere('host_post_uid', $postUid);
+	}
 }

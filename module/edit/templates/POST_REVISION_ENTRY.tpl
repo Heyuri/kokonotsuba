@@ -1,3 +1,4 @@
+				<hr class="threadSeparate">
 				<div class="postRevision" data-revision-id="{$REVISION_ID}">
 					<div class="postRevisionHeader">
 						<span class="postRevisionNumber">{$REVISION_HEADING}</span>

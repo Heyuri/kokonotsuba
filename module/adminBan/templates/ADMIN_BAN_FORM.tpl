@@ -54,7 +54,7 @@
 						<td class="postblock"><label for="public">{$LABEL_PUBLIC}</label></td>
 						<td><input type="checkbox" id="public" name="public"{$PUBLIC_CHECKED}></td>
 					</tr>
-					<!--&IF($IS_EDIT,'','<tr><td class="postblock"><label for="global">{$LABEL_GLOBAL}</label></td><td><input type="checkbox" id="global" name="global"><div class="formItemDescription">{$DESC_GLOBAL}</div></td></tr>')-->
+					<!--&IF($IS_EDIT,'','<tr><td class="postblock"><label for="global">{$LABEL_GLOBAL}</label></td><td><input type="checkbox" id="global" name="global" checked><div class="formItemDescription">{$DESC_GLOBAL}</div></td></tr>')-->
 					<tr>
 						<td class="postblock"><label for="tieToken">{$LABEL_TOKEN}</label></td>
 						<td>

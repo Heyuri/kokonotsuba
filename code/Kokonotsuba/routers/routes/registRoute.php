@@ -32,6 +32,7 @@ use Kokonotsuba\post\helper\agingHandler;
 use Kokonotsuba\post\helper\webhookDispatcher;
 use Kokonotsuba\post\postRegistData;
 use Kokonotsuba\post\commentMarker;
+use Kokonotsuba\post\postTextCleaner;
 use Kokonotsuba\post\textFormat;
 use Kokonotsuba\renderers\postRenderer;
 use Kokonotsuba\file\postFileUploadController;
@@ -46,12 +47,10 @@ use function Kokonotsuba\libraries\getUserFileFromRequest;
 use function Kokonotsuba\libraries\getThumbnailFromFile;
 use function Kokonotsuba\libraries\scaleThumbnail;
 use function Puchiko\strings\strlenUnicode;
-use function Puchiko\strings\stripInvalidUtf8;
 use function Kokonotsuba\libraries\_T;
 use function Kokonotsuba\libraries\parseNameField;
 use function Kokonotsuba\libraries\getPageOfThread;
 use function Kokonotsuba\libraries\isActiveStaffSession;
-use function Kokonotsuba\libraries\searchBoardArrayForBoardByReference;
 use function Puchiko\json\sendAjaxAndDetach;
 
 class registRoute implements route {
@@ -228,7 +227,7 @@ class registRoute implements route {
 			$this->moduleEngine->dispatch('RegistAfterCommit', [$this->board->getLastPostNoFromBoard(), $postData['thread_uid'], $postData['name'], $postData['email'], $postData['sub'], $postData['comment']]);
 			
 			// Handle quote links
-			$this->handlePostQuoteLink($computedPostInfo['no'], $postData['comment']);
+			$this->quoteLinkService->linkQuotesInComment($this->board, $nextPostUid, $postData['comment']);
 
 			// Get the updated thread list
 			$threadList = $this->threadService->getThreadListFromBoard($this->board);
@@ -288,15 +287,8 @@ class registRoute implements route {
 	 * @return string Field text, '' when missing or not a string.
 	 */
 	private function textParameter(string $name): string {
-		$value = $this->request->getParameter($name, 'POST', '');
-
-		// an array (field[]=x) is not text
-		if (!is_string($value)) {
-			return '';
-		}
-
-		// strip what is not UTF-8 instead of refusing the post
-		return stripInvalidUtf8($value);
+		// shared with the editor: non-text refused, stray bytes dropped
+		return postTextCleaner::readText($this->request->getParameter($name, 'POST', ''));
 	}
 
 	private function gatherPostInputData(): array {
@@ -521,7 +513,11 @@ class registRoute implements route {
 	}
 
 	private function validateAndCleanPostContent(array &$postData, array $files, bool $isAdmin, bool|ThreadData $thread): void {
-		$this->postValidator->spamValidate($postData['name'], $postData['email'], $postData['sub'], $postData['comment']);
+		// the checks and cleanup the editor shares
+		$textCleaner = new postTextCleaner($this->board);
+
+		// refuse blocked text before any module sees it
+		$textCleaner->screen($this->textFieldsFromPostData($postData));
 	
 		$registInfo = [
 			'textFormat' => &$postData['textFormat'],
@@ -546,21 +542,54 @@ class registRoute implements route {
 
 		$this->moduleEngine->dispatch('RegistBegin', [&$registInfo]);
 	
-		if (strlenUnicode($postData['name']) > $this->config['INPUT_MAX']) throw new BoardException(_T('regist_nametoolong'));
-		if (strlenUnicode($postData['email']) > $this->config['INPUT_MAX']) throw new BoardException(_T('regist_emailtoolong'));
-		if (strlenUnicode($postData['sub']) > $this->config['INPUT_MAX']) throw new BoardException(_T('regist_topictoolong'));
+		// the password is the post form's own field
 		if (strlenUnicode($postData['pwd']) > $this->config['INPUT_MAX']) throw new BoardException(_T('regist_passtoolong'));
+
+		// nothing to post at all
+		$this->postValidator->assertCommentOrFile($postData['comment'], $files);
+
+		// length limits and cleanup, exactly as an edit gets them; admins have no comment limit
+		$cleanedFields = $textCleaner->finalize($this->textFieldsFromPostData($postData), !$isAdmin);
+
+		$this->applyTextFieldsToPostData($postData, $cleanedFields);
 
 		// may hold a trip secret: never sent over plain HTTP once the site is on HTTPS
 		$this->cookieService->setRaw('namec', rawurlencode($postData['nameCookie']), time() + 7 * 24 * 3600, '', '', $this->request->isHttps());
-	
-		$postData['email'] = str_replace("\r\n", '', $postData['email']);
-		$postData['sub'] = str_replace("\r\n", '', $postData['sub']);
-	
-		$postData['comment'] = $this->postValidator->cleanComment($postData['comment'], $files, $isAdmin);
-		
+
 		// Ensure name is not empty or whitespace
 		$postData['name'] = $this->ensureNameSet($postData['name']);
+	}
+
+	/**
+	 * The post's text fields keyed by post column, as postTextCleaner takes them.
+	 *
+	 * @param array $postData Post data from the form.
+	 * @return array<string, string> Text fields by post column.
+	 */
+	private function textFieldsFromPostData(array $postData): array {
+		return [
+			'name' => $postData['name'],
+			'email' => $postData['email'],
+			'sub' => $postData['sub'],
+			'com' => $postData['comment'],
+		];
+	}
+
+	/**
+	 * Write cleaned text fields back into the post data.
+	 *
+	 * @param array                 $postData Post data from the form, changed in place.
+	 * @param array<string, string> $fields   Cleaned text fields by post column.
+	 * @return void
+	 */
+	private function applyTextFieldsToPostData(array &$postData, array $fields): void {
+		$postData['name'] = $fields['name'];
+
+		$postData['email'] = $fields['email'];
+
+		$postData['sub'] = $fields['sub'];
+
+		$postData['comment'] = $fields['com'];
 	}
 
 	// Ensure the name is set; use default or trigger error if not
@@ -719,56 +748,6 @@ class registRoute implements route {
 
 		// return hash
 		return $passwordHash;
-	}
-
-	// Processes quote links (e.g., >>123 or >>No.123 or >>>/board/123) in a post's comment
-	private function handlePostQuoteLink(int $postNumber, string $postComment) {
-		$allQuoteLinkedPostUids = [];
-
-		// Match same-board quote patterns like ">>123" or ">>No.123". Comments are stored as
-		// typed, so '>' is the usual spelling; '&gt;' still matches for legacy rows.
-		if(preg_match_all('/((?:&gt;|>|＞){2})(?:No\.)?(\d+)/i', $postComment, $matches, PREG_SET_ORDER)) {
-			$uniqueMatches = [];
-			foreach ($matches as $match) {
-				if (!in_array($match, $uniqueMatches)) {
-					$uniqueMatches[] = $match;
-				}
-			}
-	
-			$quoteLinkedPostNumbers = [];
-			foreach ($uniqueMatches as $match) {
-				$quoteLinkedPostNumbers[] = $match[2];
-			}
-	
-			$quoteLinkedPostUids = $this->postRepository->resolvePostUidsFromArray($this->board, $quoteLinkedPostNumbers);
-			$allQuoteLinkedPostUids = array_merge($allQuoteLinkedPostUids, array_values($quoteLinkedPostUids));
-		}
-
-		// Match cross-board quote patterns like ">>>/c/123", including subdomain-qualified
-		// references like ">>>/img.b/123" for boards that share an identifier across subdomains.
-		if(preg_match_all('/((?:&gt;|>|＞){3})\/((?:[a-zA-Z0-9_-]+\.)*[a-zA-Z0-9_-]+)\/(\d+)/i', $postComment, $crossMatches, PREG_SET_ORDER)) {
-			$crossBoardPosts = [];
-			foreach ($crossMatches as $match) {
-				$boardReference = $match[2];
-				$postNo = $match[3];
-				$crossBoardPosts[$boardReference][] = $postNo;
-			}
-
-			foreach ($crossBoardPosts as $reference => $postNumbers) {
-				$targetBoard = searchBoardArrayForBoardByReference((string)$reference);
-				if (!$targetBoard) continue;
-
-				$postNumbers = array_unique($postNumbers);
-				$resolvedUids = $this->postRepository->resolvePostUidsFromArray($targetBoard, $postNumbers);
-				$allQuoteLinkedPostUids = array_merge($allQuoteLinkedPostUids, array_values($resolvedUids));
-			}
-		}
-
-		if (!empty($allQuoteLinkedPostUids)) {
-			$postUid = $this->postRepository->resolvePostUidFromPostNumber($this->board, $postNumber);
-			$allQuoteLinkedPostUids = array_unique($allQuoteLinkedPostUids);
-			$this->quoteLinkService->createQuoteLinksFromArray($this->board->getBoardUID(), $postUid, $allQuoteLinkedPostUids);
-		}
 	}
 
 	private function shouldRebuildAfterDetach(array $postData): bool {

@@ -23,6 +23,7 @@ require_once $root . '/autoload.php';
 require_once $root . '/code/Kokonotsuba/constants.php';
 require_once $root . '/code/Kokonotsuba/libraries/lib_database.php';
 require_once $root . '/code/Kokonotsuba/libraries/lib_query.php';
+require_once $root . '/code/Puchiko/strings.php';
 
 use Kokonotsuba\database\databaseConnection;
 use Kokonotsuba\database\filter\postFilters;
@@ -136,6 +137,13 @@ $insertThread->execute([':thread' => 't-c', ':no' => 300, ':uid' => 3, ':bumped'
 $insertPost->execute([':uid' => 3, ':no' => 300, ':thread' => 't-c', ':pos' => 0, ':is_op' => 1, ':root' => '2026-01-01 00:00:00', ':sub' => '', ':com' => 'birds only']);
 $insertPost->execute([':uid' => 4, ':no' => 301, ':thread' => 't-c', ':pos' => 1, ':is_op' => 0, ':root' => '2026-01-05 00:00:00', ':sub' => '', ':com' => 'cats in reply']);
 
+// t-d: symbols the FULLTEXT index drops, matched literally
+$insertThread->execute([':thread' => 't-d', ':no' => 400, ':uid' => 5, ':bumped' => '2025-12-01 00:00:00', ':created' => '2025-12-01 00:00:00']);
+$insertPost->execute([':uid' => 5, ':no' => 400, ':thread' => 't-d', ':pos' => 0, ':is_op' => 1, ':root' => '2025-12-01 00:00:00', ':sub' => '', ':com' => '[OC] my drawing']);
+$insertPost->execute([':uid' => 6, ':no' => 401, ':thread' => 't-d', ':pos' => 1, ':is_op' => 0, ':root' => '2025-12-02 00:00:00', ':sub' => '', ':com' => 'OC drawing without brackets']);
+$insertPost->execute([':uid' => 7, ':no' => 402, ':thread' => 't-d', ':pos' => 2, ':is_op' => 0, ':root' => '2025-12-03 00:00:00', ':sub' => '', ':com' => 'our R&amp;D team']);
+$insertPost->execute([':uid' => 8, ':no' => 403, ':thread' => 't-d', ':pos' => 3, ':is_op' => 0, ':root' => '2025-12-04 00:00:00', ':sub' => '', ':com' => 'R&D typed plainly']);
+
 $search = new postSearchService(new postSearchRepository(
 	$databaseConnection,
 	$tableNames['POST_TABLE'],
@@ -201,6 +209,36 @@ testCase('board list keys never reach the SQL', function () use ($search) {
 	assertSameValue(0, $threads['total'], 'thread total');
 	$posts = $search->searchPosts([], ['com' => 'cats'], $boardUids, false);
 	assertSameValue(0, (int)($posts['total_posts'] ?? 0), 'post total');
+});
+
+echo "\nliteral terms\n";
+
+// post uids of a searchPosts result
+$hitUids = static fn(?array $hits): array => array_keys($hits['results_data'] ?? []);
+
+testCase('a bracket term matches only posts holding it', function () use ($search, $hitUids) {
+	assertSameValue([5], $hitUids($search->searchPosts([], ['com' => '[OC]'], [1], false)), '[OC]');
+});
+
+testCase('a bracket term narrows a word search', function () use ($search, $hitUids) {
+	assertSameValue([5], $hitUids($search->searchPosts([], ['com' => '[OC] drawing'], [1], false)), 'AND');
+	assertSameValue([6], $hitUids($search->searchPosts([], ['com' => 'drawing -[OC]'], [1], false)), 'excluded');
+});
+
+testCase('OR mode joins literals and words', function () use ($search, $hitUids) {
+	assertSameValue([6, 5], $hitUids($search->searchPosts([], ['com' => '[OC] brackets'], [1], false, false, 1, 20, 'or')), 'OR');
+});
+
+testCase('a literal matches plain and legacy HTML rows', function () use ($search, $hitUids) {
+	assertSameValue([8, 7], $hitUids($search->searchPosts([], ['com' => 'R&D'], [1], false)), 'R&D');
+});
+
+testCase('general search matches a literal', function () use ($search, $hitUids) {
+	assertSameValue([5], $hitUids($search->searchPosts([], ['general' => '[OC]'], [1], false)), 'general');
+});
+
+testCase('terms under three characters match nothing', function () use ($search, $hitUids) {
+	assertSameValue([], $hitUids($search->searchPosts([], ['com' => 'OC'], [1], false)), 'OC');
 });
 
 echo "\nnative prepares: statements that once reused a placeholder\n";
@@ -312,6 +350,44 @@ testCase('stacked statements are off even with clean parameter names', function 
 
 	assertSameValue(true, $failedToRun, 'stacked query refused');
 	assertSameValue(25, $penRole(), 'role');
+});
+
+
+// ---------------------------------------------------------------------------
+// File name search: stem, extension and stored timestamp name
+// ---------------------------------------------------------------------------
+
+$pdo->exec(
+	"INSERT INTO `{$tableNames['FILE_TABLE']}` (post_uid, file_name, stored_filename, file_ext, file_md5)
+	 VALUES (1, 'kitten_photo', '1733000000123', 'png', 'a'), (2, 'kitten_photo', '1733000000456', 'jpg', 'b')"
+);
+
+$filePostUids = function (string $query) use ($search): array {
+	$hits = $search->searchPosts([], ['file_name' => $query], [1], false);
+	$uids = array_map('intval', array_keys($hits['results_data'] ?? []));
+	sort($uids);
+	return $uids;
+};
+
+echo "\nfile name search\n";
+
+testCase('a stem matches both files', function () use ($filePostUids) {
+	assertSameValue([1, 2], $filePostUids('kitten'), 'post uids');
+});
+
+testCase('an extension narrows the stem', function () use ($filePostUids) {
+	assertSameValue([1], $filePostUids('kitten.png'), 'png only');
+	assertSameValue([2], $filePostUids('kitten_photo.JPG'), 'jpg, any case');
+});
+
+testCase('an extension alone lists its files', function () use ($filePostUids) {
+	assertSameValue([2], $filePostUids('.jpg'), 'jpg only');
+});
+
+testCase('a stored timestamp name matches, with or without extension', function () use ($filePostUids) {
+	assertSameValue([1], $filePostUids('1733000000123'), 'bare');
+	assertSameValue([2], $filePostUids('1733000000456.jpg'), 'with extension');
+	assertSameValue([], $filePostUids('1733000000456.png'), 'wrong extension');
 });
 
 echo "\n";

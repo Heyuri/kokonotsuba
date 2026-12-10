@@ -66,11 +66,8 @@ class tableAlter {
 		if (!in_array(strtoupper($type), ['INDEX', 'UNIQUE', 'FULLTEXT'], true)) {
 			throw new InvalidArgumentException("Invalid index type: {$type}");
 		}
-		foreach ($columns as $column) {
-			self::assertColumnName($column);
-		}
-
-		$members = implode(', ', array_map(fn (string $c): string => "`{$c}`", $columns));
+		// each member may carry a prefix length or direction, as in tableBlueprint
+		$members = implode(', ', array_map([tableBlueprint::class, 'quoteIndexColumn'], $columns));
 		$keyword = strtoupper($type) === 'INDEX' ? 'INDEX' : strtoupper($type).' INDEX';
 
 		return $this->alter("ADD {$keyword} `{$name}` ({$members})");

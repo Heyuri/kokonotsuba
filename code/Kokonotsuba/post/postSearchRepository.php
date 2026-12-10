@@ -11,6 +11,7 @@ use Kokonotsuba\database\query\postVisibility;
 use Kokonotsuba\database\query\queryBuilder;
 use Kokonotsuba\database\query\sql;
 use Kokonotsuba\database\query\sqlExpr;
+use Kokonotsuba\quote_link\textQuoteMatcher;
 
 use function Kokonotsuba\libraries\mergeMultiplePostRows;
 
@@ -66,7 +67,6 @@ class postSearchRepository extends baseRepository {
 
 		// Phase 1: find matching post UIDs with a lightweight query (no soudane/notes/account JOINs)
 		$postUids = $this->lightweightSearch($fields, $boardUids, $openingPostsOnly)
-			->distinct()
 			->select('p.post_uid')
 			->orderBy('p.root', 'DESC')
 			->orderBy('p.post_uid', 'DESC')
@@ -220,18 +220,18 @@ class postSearchRepository extends baseRepository {
 	private function generalSearchUnion(array $fields, array $boardUids, bool $openingPostsOnly): sqlExpr {
 		$nonGeneralFields = array_diff_key($fields, ['general' => true]);
 
-		$general = (string) $fields['general'];
+		$general = $fields['general'];
 
 		// Query 1: composite FULLTEXT on post columns
 		$postQuery = $this->visiblePosts()
 			->select('p.post_uid', 'p.root')
-			->whereExpr(sql::match(['p.name', 'p.email', 'p.sub', 'p.com'], $general));
+			->whereExpr($this->termsMatch(['p.name', 'p.email', 'p.sub', 'p.com'], $general));
 
 		// Query 2: file_name FULLTEXT
 		$fileQuery = $this->visiblePosts()
 			->select('p.post_uid', 'p.root')
 			->join($this->fileTable, 'f', 'f.post_uid', '=', 'p.post_uid')
-			->whereExpr(sql::match(['f.file_name'], $general));
+			->whereExpr($this->termsMatch(['f.file_name'], $general));
 
 		// the remaining filters apply to both branches
 		$this->applySearchFields($postQuery, $nonGeneralFields, $boardUids, $openingPostsOnly);
@@ -280,9 +280,7 @@ class postSearchRepository extends baseRepository {
 		$this->applyFieldMatches($query, $fields);
 
 		// file names live on the file rows, matched by subquery so no join is needed
-		if (isset($fields['file_name'])) {
-			$query->whereIn('p.post_uid', $this->fileNameMatches((string) $fields['file_name']));
-		}
+		$this->applyFileFields($query, $fields);
 
 		// A pasted tripcode in the Name field matches the stored tripcode /
 		// secure tripcode columns by exact equality. Kept as its own clause (never
@@ -337,7 +335,7 @@ class postSearchRepository extends baseRepository {
 	 * @param queryBuilder $query  Query to narrow.
 	 * @param string       $column Column reference.
 	 * @param bool         $exact  Equality instead of MATCH.
-	 * @param mixed        $value  Search value.
+	 * @param mixed        $value  Exact value, or the field's postSearchTerms.
 	 * @return void
 	 */
 	private function applyFieldMatch(queryBuilder $query, string $column, bool $exact, mixed $value): void {
@@ -348,21 +346,198 @@ class postSearchRepository extends baseRepository {
 			return;
 		}
 
-		// use boolean mode for fulltext search
-		$query->whereExpr(sql::match([$column], (string) $value));
+		// full-text and literal terms
+		$query->whereExpr($this->termsMatch([$column], $value));
 	}
 
 	/**
-	 * Post uids owning a file whose name matches, for a file name search.
+	 * Posts whose columns match the terms: the wanted ones, and none of the excluded ones.
 	 *
-	 * @param string $value Boolean full-text search string.
+	 * @param string[]        $columns Columns searched together; one FULLTEXT index must cover them.
+	 * @param postSearchTerms $terms   Compiled terms.
+	 * @return conditionGroup
+	 */
+	private function termsMatch(array $columns, postSearchTerms $terms): conditionGroup {
+		$group = new conditionGroup();
+
+		// exclusions alone match nothing
+		if (!$terms->hasWanted()) {
+			return $group->whereNever();
+		}
+
+		$group->whereExpr($this->wantedTermsMatch($columns, $terms));
+
+		// excluded words, through the index
+		if ($terms->excludedFulltext() !== '') {
+			$group->whereExpr(sql::not(sql::match($columns, $terms->excludedFulltext())));
+		}
+
+		// excluded literals
+		$excludedLiterals = $terms->excludedLiterals();
+
+		foreach ($excludedLiterals as $literal) {
+			$group->whereExpr(sql::not($this->literalMatch($columns, $literal)));
+		}
+
+		return $group;
+	}
+
+	/**
+	 * The wanted terms, all required or any one (OR mode).
+	 *
+	 * @param string[]        $columns Columns searched together.
+	 * @param postSearchTerms $terms   Compiled terms.
+	 * @return conditionGroup
+	 */
+	private function wantedTermsMatch(array $columns, postSearchTerms $terms): conditionGroup {
+		$group = new conditionGroup();
+
+		// the indexed words
+		if ($terms->wantedFulltext() !== '') {
+			$group->whereExpr(sql::match($columns, $terms->wantedFulltext()));
+		}
+
+		// literals, joined the way the mode joins terms
+		$literals = $terms->wantedLiterals();
+
+		foreach ($literals as $literal) {
+			$this->joinWantedTerm($group, $this->literalMatch($columns, $literal), $terms->matchesAny());
+		}
+
+		return $group;
+	}
+
+	/**
+	 * Add a wanted term with AND, or with OR when any term may match.
+	 *
+	 * @param conditionGroup $group     Wanted terms so far.
+	 * @param sqlExpr        $condition The term's condition.
+	 * @param bool           $matchAny  OR mode.
+	 * @return void
+	 */
+	private function joinWantedTerm(conditionGroup $group, sqlExpr $condition, bool $matchAny): void {
+		// OR mode: any one term may match
+		if ($matchAny) {
+			$group->orWhereExpr($condition);
+
+			return;
+		}
+
+		$group->whereExpr($condition);
+	}
+
+	/**
+	 * Any column containing the literal as typed, or as a LEGACY_HTML row stores it.
+	 *
+	 * @param string[] $columns Columns searched.
+	 * @param string   $literal Literal term.
+	 * @return conditionGroup
+	 */
+	private function literalMatch(array $columns, string $literal): conditionGroup {
+		// the typed text, plus its escaped form when that differs
+		$needles = array_unique([$literal, textQuoteMatcher::legacyNeedle($literal)]);
+
+		$group = new conditionGroup();
+
+		foreach ($columns as $column) {
+			$this->addLikeAlternatives($group, $column, $needles);
+		}
+
+		return $group;
+	}
+
+	/**
+	 * OR the column against each needle; a null column counts as empty so NOT stays true.
+	 *
+	 * @param conditionGroup $group   Group joined with OR.
+	 * @param string         $column  Column reference.
+	 * @param string[]       $needles Text searched for.
+	 * @return void
+	 */
+	private function addLikeAlternatives(conditionGroup $group, string $column, array $needles): void {
+		// null-safe column
+		$value = sql::coalesce(sql::col($column), sql::value(''));
+
+		foreach ($needles as $needle) {
+			$group->orWhere($value, 'LIKE', textQuoteMatcher::likePattern($needle));
+		}
+	}
+
+	/**
+	 * Narrow to posts owning a file that matches the file name, extension and stored name fields.
+	 *
+	 * @param queryBuilder $query  Query on posts aliased p.
+	 * @param array        $fields Search fields; file_name, file_ext and file_stored are read.
+	 * @return void
+	 */
+	private function applyFileFields(queryBuilder $query, array $fields): void {
+		// the parts of the file name field that were typed
+		$name = $fields['file_name'] ?? null;
+
+		$ext = $fields['file_ext'] ?? null;
+
+		$stored = $fields['file_stored'] ?? null;
+
+		// nothing typed for files
+		if ($name === null && $stored === null && $ext === null) {
+			return;
+		}
+
+		// a timestamp stem matches by name or by stored name
+		if ($name !== null && $stored !== null) {
+			$query->whereIn('p.post_uid', $this->nameOrStoredMatches($name, $stored, $ext));
+
+			return;
+		}
+
+		// one of name, stored name or extension, plus the extension if given
+		$query->whereIn('p.post_uid', $this->fileMatches($name, $stored, $ext));
+	}
+
+	/**
+	 * Name match UNION stored name match. An OR of two IN lists would make the full-text
+	 * subquery dependent (run per post); the union runs each index once.
+	 *
+	 * @param postSearchTerms $name   Terms for the file name.
+	 * @param string          $stored Stored file name, compared for equality.
+	 * @param string|null     $ext    Extension both must also have.
 	 * @return queryBuilder Subquery selecting post_uid.
 	 */
-	private function fileNameMatches(string $value): queryBuilder {
-		// uncorrelated, so the ft_file_name index runs once
-		return $this->from($this->fileTable, 'fn')
-			->select('fn.post_uid')
-			->whereExpr(sql::match(['fn.file_name'], $value));
+	private function nameOrStoredMatches(postSearchTerms $name, string $stored, ?string $ext): queryBuilder {
+		// both branches, deduplicated
+		$union = sql::union($this->fileMatches($name, null, $ext), $this->fileMatches(null, $stored, $ext));
+
+		return $this->fromDerived($union, 'fu')->select('fu.post_uid');
+	}
+
+	/**
+	 * Post uids owning a file matching every given part.
+	 *
+	 * @param postSearchTerms|null $name   Terms for the file name.
+	 * @param string|null          $stored Stored file name, compared for equality.
+	 * @param string|null          $ext    File extension, compared for equality.
+	 * @return queryBuilder Subquery selecting post_uid.
+	 */
+	private function fileMatches(?postSearchTerms $name, ?string $stored, ?string $ext): queryBuilder {
+		// uncorrelated, so its index runs once
+		$files = $this->from($this->fileTable, 'fn')->select('fn.post_uid');
+
+		// ft_file_name
+		if ($name !== null) {
+			$files->whereExpr($this->termsMatch(['fn.file_name'], $name));
+		}
+
+		// idx_file_stored_filename
+		if ($stored !== null) {
+			$files->where('fn.stored_filename', $stored);
+		}
+
+		// idx_file_ext
+		if ($ext !== null) {
+			$files->where('fn.file_ext', $ext);
+		}
+
+		return $files;
 	}
 
 	/**

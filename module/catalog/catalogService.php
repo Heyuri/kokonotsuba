@@ -9,6 +9,7 @@ use Kokonotsuba\post\textFormat;
 use Kokonotsuba\renderers\commentFormatter;
 
 use function Kokonotsuba\libraries\resolveThumbnailDisplayUrl;
+use function Puchiko\strings\sanitizeStr;
 
 /**
  * Service for building catalog entry data from raw repository results.
@@ -34,9 +35,11 @@ class catalogService {
 	 * @param int    $page      One-based page index.
 	 * @param int    $perPage   Entries per page.
 	 * @param string $sortBy    Sort column: 'bump' or 'time'.
+	 * @param string $search    Text the OP subject or comment must contain; '' for every thread.
+	 * @param bool   $caseSensitive Whether the search minds case.
 	 * @return catalogEntry[] Array of catalog entry DTOs.
 	 */
-	public function getCatalogEntries(board $board, int $page, int $perPage, string $sortBy = 'bump'): array {
+	public function getCatalogEntries(board $board, int $page, int $perPage, string $sortBy = 'bump', string $search = '', bool $caseSensitive = false): array {
 		$boardUID = $board->getBoardUID();
 		$offset = ($page - 1) * $perPage;
 
@@ -47,7 +50,10 @@ class catalogService {
 			$boardUID,
 			$perPage,
 			$offset,
-			$orderColumn
+			$orderColumn,
+			'DESC',
+			$this->searchNeedles($search),
+			$caseSensitive
 		);
 
 		return $this->buildEntries($rows, $board);
@@ -83,11 +89,28 @@ class catalogService {
 	/**
 	 * Count total visible threads for pagination.
 	 *
-	 * @param board $board Board to count threads from.
+	 * @param board  $board         Board to count threads from.
+	 * @param string $search        Text the OP subject or comment must contain; '' for every thread.
+	 * @param bool   $caseSensitive Whether the search minds case.
 	 * @return int Thread count.
 	 */
-	public function countEntries(board $board): int {
-		return $this->catalogRepository->countCatalogEntries($board->getBoardUID());
+	public function countEntries(board $board, string $search = '', bool $caseSensitive = false): int {
+		return $this->catalogRepository->countCatalogEntries($board->getBoardUID(), $this->searchNeedles($search), $caseSensitive);
+	}
+
+	/**
+	 * The forms a search is looked for in: as typed, and HTML-escaped for posts stored escaped.
+	 *
+	 * @param string $search Search text.
+	 * @return string[] Distinct needles, none when the search is empty.
+	 */
+	private function searchNeedles(string $search): array {
+		// no search
+		if ($search === '') {
+			return [];
+		}
+
+		return array_values(array_unique([$search, sanitizeStr($search)]));
 	}
 
 	/**

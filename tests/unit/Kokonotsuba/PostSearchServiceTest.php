@@ -4,6 +4,7 @@ namespace Koko\Tests\Unit\Kokonotsuba;
 
 use Koko\Tests\Framework\TestCase;
 use Kokonotsuba\post\postSearchService;
+use Kokonotsuba\post\postSearchTerms;
 use ReflectionClass;
 use ReflectionMethod;
 
@@ -60,78 +61,111 @@ final class PostSearchServiceTest extends TestCase {
 		$this->assertSame('', $this->call('sanitizeFulltextInput', '+++---***'));
 	}
 
-	// ---- parseToBooleanFulltext --------------------------------------------
+	// ---- parseSearchTerms --------------------------------------------------
+
+	/** Compile input with no stop words, as the field parser does. */
+	private function parse(string $input, bool $whole = false, array $stopWords = [], string $mode = 'and'): postSearchTerms {
+		return $this->call('parseSearchTerms', $input, $whole, $stopWords, 3, $mode);
+	}
 
 	public function testParsePrefixWildcardByDefault(): void {
-		$out = $this->call('parseToBooleanFulltext', 'hello world', false, [], 3);
-		$this->assertSame('+hello* +world*', $out);
+		$this->assertSame('+hello* +world*', $this->parse('hello world')->wantedFulltext());
 	}
 
 	public function testParseWholeWordDropsWildcard(): void {
-		$out = $this->call('parseToBooleanFulltext', 'hello world', true, [], 3);
-		$this->assertSame('+hello +world', $out);
+		$this->assertSame('+hello +world', $this->parse('hello world', true)->wantedFulltext());
 	}
 
 	public function testParseDropsShortWords(): void {
 		// Default minimum length is 3, so "a" and "to" are dropped.
-		$out = $this->call('parseToBooleanFulltext', 'a to the cat', false, [], 3);
-		$this->assertSame('+the* +cat*', $out);
+		$this->assertSame('+the* +cat*', $this->parse('a to the cat')->wantedFulltext());
 	}
 
 	public function testParseDropsStopwordsCaseInsensitive(): void {
 		// Sequential (list) stopwords are lowercased into a lookup internally.
-		$out = $this->call('parseToBooleanFulltext', 'The Quick Fox', false, ['the', 'fox'], 3);
-		$this->assertSame('+Quick*', $out);
+		$this->assertSame('+Quick*', $this->parse('The Quick Fox', false, ['the', 'fox'])->wantedFulltext());
 	}
 
 	public function testParseAcceptsStopwordLookupMap(): void {
 		// An associative lookup map (word => anything) is used as-is.
-		$out = $this->call('parseToBooleanFulltext', 'the quick fox', false, ['the' => true, 'fox' => true], 3);
-		$this->assertSame('+quick*', $out);
+		$this->assertSame('+quick*', $this->parse('the quick fox', false, ['the' => true, 'fox' => true])->wantedFulltext());
 	}
 
-	public function testParseEmptyYieldsEmptyString(): void {
-		$this->assertSame('', $this->call('parseToBooleanFulltext', '', false, [], 3));
-		$this->assertSame('', $this->call('parseToBooleanFulltext', '!!! @@@ ---', false, [], 3));
-	}
-
-	public function testParseOutputIsBooleanModeSafe(): void {
-		// After compilation the string must contain only required (+) tokens made
-		// of letters/numbers with an optional trailing wildcard — nothing that
-		// would raise a syntax error in MySQL BOOLEAN MODE.
-		$out = $this->call('parseToBooleanFulltext', 'don\'t (stop) me~now +please', false, [], 3);
-		$this->assertMatchesRegex('/^(\+[\p{L}\p{N}]+\*?(\s\+[\p{L}\p{N}]+\*?)*)?$/u', $out);
+	public function testParseEmptyYieldsNoTerms(): void {
+		$this->assertTrue($this->parse('')->isEmpty());
+		$this->assertTrue($this->parse('!!! -- :3 ok')->isEmpty());
 	}
 
 	public function testParseOrModeDropsRequiredPrefix(): void {
 		// OR mode leaves terms optional, so any of them may match.
-		$out = $this->call('parseToBooleanFulltext', 'hello world', false, [], 3, 'or');
-		$this->assertSame('hello* world*', $out);
-	}
-
-	public function testParseAndModeIsDefault(): void {
-		// Omitting the mode (or passing 'and') keeps every term required.
-		$out = $this->call('parseToBooleanFulltext', 'hello world', false, [], 3, 'and');
-		$this->assertSame('+hello* +world*', $out);
+		$terms = $this->parse('hello world', false, [], 'or');
+		$this->assertSame('hello* world*', $terms->wantedFulltext());
+		$this->assertTrue($terms->matchesAny());
 	}
 
 	public function testParseExcludesLeadingMinusInAndMode(): void {
-		// A leading '-' marks the word for exclusion; other words stay required.
-		$out = $this->call('parseToBooleanFulltext', 'cat -dog', false, [], 3, 'and');
-		$this->assertSame('+cat* -dog*', $out);
+		// Excluded words are kept apart, unprefixed, for a NOT MATCH.
+		$terms = $this->parse('cat -dog');
+		$this->assertSame('+cat*', $terms->wantedFulltext());
+		$this->assertSame('dog*', $terms->excludedFulltext());
 	}
 
 	public function testParseExcludesLeadingMinusInOrMode(): void {
-		// Exclusion applies in OR mode too: the non-excluded term is optional,
-		// the '-' term is still forbidden.
-		$out = $this->call('parseToBooleanFulltext', 'cat -dog', false, [], 3, 'or');
-		$this->assertSame('cat* -dog*', $out);
+		$terms = $this->parse('cat -dog', false, [], 'or');
+		$this->assertSame('cat*', $terms->wantedFulltext());
+		$this->assertSame('dog*', $terms->excludedFulltext());
 	}
 
 	public function testParseExcludeHonoursWholeWord(): void {
-		// Whole-word matching drops the trailing wildcard for excluded terms as well.
-		$out = $this->call('parseToBooleanFulltext', 'cat -dog', true, [], 3, 'and');
-		$this->assertSame('+cat -dog', $out);
+		$this->assertSame('dog', $this->parse('cat -dog', true)->excludedFulltext());
+	}
+
+	public function testParseLeadingPlusIsIgnored(): void {
+		$this->assertSame('+please*', $this->parse('+please')->wantedFulltext());
+	}
+
+	public function testParseBracketTermIsLiteral(): void {
+		// "OC" is too short for the index, so the literal alone matches
+		$terms = $this->parse('[OC]');
+		$this->assertSame(['[OC]'], $terms->wantedLiterals());
+		$this->assertSame('', $terms->wantedFulltext());
+	}
+
+	public function testParseLiteralNarrowsByItsWordsInAndMode(): void {
+		// the inner word is a prefix even in whole-word mode: the literal decides
+		$terms = $this->parse('[spoiler]', true);
+		$this->assertSame(['[spoiler]'], $terms->wantedLiterals());
+		$this->assertSame('+spoiler*', $terms->wantedFulltext());
+	}
+
+	public function testParseLiteralDoesNotNarrowInOrMode(): void {
+		// an optional inner word would widen an OR search
+		$terms = $this->parse('[spoiler] cat', false, [], 'or');
+		$this->assertSame('cat*', $terms->wantedFulltext());
+		$this->assertSame(['[spoiler]'], $terms->wantedLiterals());
+	}
+
+	public function testParseExcludedLiteral(): void {
+		$terms = $this->parse('cat -[OC]');
+		$this->assertSame(['[OC]'], $terms->excludedLiterals());
+		$this->assertSame('', $terms->excludedFulltext());
+	}
+
+	public function testParseShortLiteralIsDropped(): void {
+		// symbols count toward the minimum length, but two characters stay too short
+		$this->assertTrue($this->parse(':3 [a')->isEmpty());
+		$this->assertSame(['C++'], $this->parse('C++')->wantedLiterals());
+	}
+
+	public function testParseTrimsSentencePunctuation(): void {
+		// a trailing comma does not turn a word into a literal
+		$terms = $this->parse('cats, dogs.');
+		$this->assertSame('+cats* +dogs*', $terms->wantedFulltext());
+		$this->assertSame([], $terms->wantedLiterals());
+	}
+
+	public function testParseCapsTermCount(): void {
+		$this->assertSame(8, $this->parse('aaa bbb ccc ddd eee fff ggg hhh iii jjj')->count());
 	}
 
 	// ---- extractTripcodeCandidate ------------------------------------------

@@ -496,19 +496,16 @@
 
 			expandDiv.appendChild(header);
 		}
-		else {
-			content.addEventListener("click", function(event) {
-				event.preventDefault();
-				event.stopPropagation();
-				attachmentExpander.contractAttachment(expandDiv, post);
-			});
-		}
-
 		// if media fails to load, remove expansion and show error instead
 		content.addEventListener("error", function() {
 			expandDiv.remove();
 			attachmentExpander.expandAttachmentError(anchor);
 		});
+
+		// images sit in a real link so middle/modifier clicks still open the file
+		if (isImage) {
+			content = attachmentExpander.wrapExpandedImage(content, anchor, expandDiv, post);
+		}
 
 		expandDiv.appendChild(content);
 
@@ -517,6 +514,35 @@
 
 
 		return true;
+	};
+
+	/**
+	 * Wrap an expanded image in a link to the file. A plain left click contracts it,
+	 * anything else (middle click, ctrl/shift/meta click) is left to the browser.
+	 * @param {HTMLImageElement} img The expanded image
+	 * @param {HTMLAnchorElement} anchor The original thumbnail link
+	 * @param {HTMLElement} expandDiv The expansion container
+	 * @param {HTMLElement} post The post element
+	 * @returns {HTMLAnchorElement} The wrapping link
+	 */
+	attachmentExpander.wrapExpandedImage = function (img, anchor, expandDiv, post) {
+		// link to the same file as the thumbnail
+		var link = document.createElement("a");
+		link.href = anchor.href;
+		link.target = "_blank";
+		link.appendChild(img);
+
+		// contract only on an unmodified left click
+		link.addEventListener("click", function(event) {
+			// let the browser open new tabs/windows
+			if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey) return;
+
+			event.preventDefault();
+			event.stopPropagation();
+			attachmentExpander.contractAttachment(expandDiv, post);
+		});
+
+		return link;
 	};
 
 	attachmentExpander.contractAttachment = function (expandedAnchor, post) {

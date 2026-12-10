@@ -1,3 +1,4 @@
+			<hr class="threadSeparate">
 			<div class="postRevision">
 				<div class="postRevisionHeader">
 					<span class="postRevisionNumber">{$REVISION_HEADING}</span>

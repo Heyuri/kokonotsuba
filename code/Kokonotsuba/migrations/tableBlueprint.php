@@ -181,7 +181,7 @@ class tableBlueprint {
 	}
 
 	/** Quote an index member, keeping any prefix length and direction outside the backticks. */
-	private static function quoteIndexColumn(string $expression): string {
+	public static function quoteIndexColumn(string $expression): string {
 		if (!preg_match(self::INDEX_COLUMN_PATTERN, $expression, $matches)) {
 			throw new InvalidArgumentException("Invalid index column: {$expression}");
 		}

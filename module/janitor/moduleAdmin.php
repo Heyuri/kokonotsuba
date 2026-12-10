@@ -15,6 +15,8 @@ use Kokonotsuba\post\Post;
 use Kokonotsuba\userRole;
 
 use function Kokonotsuba\libraries\_T;
+
+use const Kokonotsuba\GLOBAL_BOARD_UID;
 use function Kokonotsuba\libraries\getCsrfHiddenInput;
 use function Kokonotsuba\libraries\generateModerateButton;
 use function Puchiko\strings\newLinesToBreakLines;
@@ -173,9 +175,10 @@ class moduleAdmin extends abstractModuleAdmin {
 		// A warning is a ban that blocks nothing: it is shown once and gets out of the way.
 		$accountId = (int) ($this->moduleContext->currentUserId ?? 0);
 
+		// Warnings are filed globally so they reach the poster on any board.
 		$this->getBanService()->fileBan(
 			$ip,
-			$board->getBoardUID(),
+			GLOBAL_BOARD_UID,
 			[],
 			null,
 			$reason,

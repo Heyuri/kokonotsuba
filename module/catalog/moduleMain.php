@@ -33,6 +33,12 @@ class moduleMain extends abstractModuleMain {
 	/** Maximum threads per catalog page */
 	private int $perPage = 200;
 
+	/** Longest catalog search accepted, in characters */
+	private const MAX_SEARCH_LENGTH = 100;
+
+	/** Seconds a fetched catalog fragment may be cached */
+	private const FRAGMENT_CACHE_SECONDS = 30;
+
 	public function getName(): string {
 		return 'K! Catalog';
 	}
@@ -60,26 +66,20 @@ class moduleMain extends abstractModuleMain {
 		$this->registerScript('catalog.js');
 	}
 
-	/** Inject the catalog JSON endpoint URL and thread cell template into the page head. */
+	/**
+	 * Link the catalog stylesheet and the URL the script fetches catalog pages from.
+	 *
+	 * @param string $moduleHeader Head markup, appended to.
+	 * @return void
+	 */
 	private function onGenerateModuleHeader(string &$moduleHeader): void {
+		// catalog styles
 		$this->includeStylesheet('catalog.css', $moduleHeader);
-		$jsonUrl = $this->getModulePageURL(['output' => 'json']);
-		$moduleHeader .= '<meta name="catalogJsonUrl" content="' . $jsonUrl . '">';
 
-		// Parse the CATALOG_THREAD template with empty values to produce
-		// a structural clone that JS can populate via DOM after cloning.
-		$threadTplContent = $this->moduleContext->templateEngine->ParseBlock('CATALOG_THREAD', [
-			'{$THREAD_URL}' => '',
-			'{$THUMB_HTML}' => '',
-			'{$SUBJECT}' => '',
-			'{$POST_INFO_EXTRA}' => '',
-			'{$REPLY_COUNT}' => '',
-			'{$REPLIES_ICON}' => '',
-			'{$COMMENT}' => '',
-			'{$IS_STICKY}' => false,
-		]);
+		// rendered cells and pager for a search, sort or page
+		$fragmentUrl = $this->getModulePageURL(['output' => 'html']);
 
-		$moduleHeader .= $this->generateTemplate('catalogThreadTpl', $threadTplContent);
+		$moduleHeader .= '<meta name="catalogFragmentUrl" content="' . $fragmentUrl . '">';
 	}
 
 	/**
@@ -115,6 +115,12 @@ class moduleMain extends abstractModuleMain {
 			return;
 		}
 
+		// rendered cells and pager for the catalog script
+		if ($request->getParameter('output', 'GET') === 'html') {
+			$this->handleFragmentRequest();
+			return;
+		}
+
 		// Resolve the current sort order from POST, GET, or cookie
 		$sort = $this->resolveSort();
 
@@ -127,12 +133,16 @@ class moduleMain extends abstractModuleMain {
 			return;
 		}
 
+		// the search across every page, if any
+		[$search, $caseSensitive] = $this->resolveSearch();
+
 		// Validate and resolve the current page
-		$totalThreads = $this->catalogService->countEntries($board);
+		$totalThreads = $this->catalogService->countEntries($board, $search, $caseSensitive);
+
 		$page = $this->resolveCurrentPage($totalThreads);
 
 		// Fetch catalog entries from the service
-		$entries = $this->catalogService->getCatalogEntries($board, $page, $this->perPage, $sort);
+		$entries = $this->catalogService->getCatalogEntries($board, $page, $this->perPage, $sort, $search, $caseSensitive);
 
 		// Build template rows from the entries
 		$threadRows = $this->buildTemplateRows($entries);
@@ -142,7 +152,96 @@ class moduleMain extends abstractModuleMain {
 		$catCols = $this->resolveColumnCount();
 
 		// Render the page
-		$this->renderCatalogPage($sort, $threadRows, $tableClasses, $catCols, $totalThreads);
+		$this->renderCatalogPage($sort, $threadRows, $tableClasses, $catCols, $totalThreads, $search, $caseSensitive);
+	}
+
+	/**
+	 * Serve one catalog page as rendered cells plus its pager, for the catalog script.
+	 *
+	 * @return void
+	 */
+	private function handleFragmentRequest(): void {
+		// what to list
+		[$search, $caseSensitive] = $this->resolveSearch();
+
+		$sort = $this->resolveSort();
+
+		// the page, checked against the matching total
+		$totalThreads = $this->catalogService->countEntries($this->moduleContext->board, $search, $caseSensitive);
+
+		$page = $this->resolveCurrentPage($totalThreads);
+
+		// the cells of that page
+		$entries = $this->catalogService->getCatalogEntries($this->moduleContext->board, $page, $this->perPage, $sort, $search, $caseSensitive);
+
+		renderCachedJsonPage([
+			'html' => $this->renderThreadCells($this->buildTemplateRows($entries)),
+			'pager' => $this->renderPager($totalThreads, $search, $caseSensitive),
+			'total' => $totalThreads,
+		], self::FRAGMENT_CACHE_SECONDS);
+	}
+
+	/**
+	 * Render catalog cells with the same template the page uses.
+	 *
+	 * @param array[] $threadRows Template rows.
+	 * @return string Concatenated cell markup.
+	 */
+	private function renderThreadCells(array $threadRows): string {
+		$html = '';
+
+		// one cell per thread
+		foreach ($threadRows as $row) {
+			$html .= $this->moduleContext->adminPageRenderer->ParseBlock('CATALOG_THREAD', $row);
+		}
+
+		return $html;
+	}
+
+	/**
+	 * The search text and case flag from the query string.
+	 *
+	 * @return array{0: string, 1: bool} Trimmed, length-capped search and whether case matters.
+	 */
+	private function resolveSearch(): array {
+		$request = $this->moduleContext->request;
+
+		// trimmed and capped so a pasted wall of text stays a cheap scan
+		$search = trim((string) $request->getParameter('q', 'GET', ''));
+
+		$search = mb_substr($search, 0, self::MAX_SEARCH_LENGTH);
+
+		return [$search, $request->getParameter('cs', 'GET') === '1'];
+	}
+
+	/**
+	 * Query parameters that carry a search into pager links.
+	 *
+	 * @param string $search        Search text.
+	 * @param bool   $caseSensitive Whether case matters.
+	 * @return array Parameters, empty without a search.
+	 */
+	private function searchParams(string $search, bool $caseSensitive): array {
+		// nothing to carry
+		if ($search === '') {
+			return [];
+		}
+
+		return $caseSensitive ? ['q' => $search, 'cs' => '1'] : ['q' => $search];
+	}
+
+	/**
+	 * The pager, its links keeping the search.
+	 *
+	 * @param int    $totalThreads  Matching thread count.
+	 * @param string $search        Search text.
+	 * @param bool   $caseSensitive Whether case matters.
+	 * @return string Pager markup.
+	 */
+	private function renderPager(int $totalThreads, string $search, bool $caseSensitive): string {
+		$pageUrl = $this->getModulePageURL($this->searchParams($search, $caseSensitive), false);
+
+		return drawPager($this->perPage, $totalThreads, $pageUrl, $this->moduleContext->request);
 	}
 
 	/**
@@ -303,10 +402,11 @@ class moduleMain extends abstractModuleMain {
 	 * @param string $tableClasses CSS classes for the catalog table.
 	 * @param int    $catCols     Column count for CSS grid (0 = auto).
 	 * @param int    $totalThreads Total thread count for the pager.
+	 * @param string $search      Search text, '' for none.
+	 * @param bool   $caseSensitive Whether the search minds case.
 	 */
-	private function renderCatalogPage(string $sort, array $threadRows, string $tableClasses, int $catCols, int $totalThreads): void {
+	private function renderCatalogPage(string $sort, array $threadRows, string $tableClasses, int $catCols, int $totalThreads, string $search, bool $caseSensitive): void {
 		$board = $this->moduleContext->board;
-		$request = $this->moduleContext->request;
 
 		$catFw = $this->resolveFullWidth();
 
@@ -322,6 +422,8 @@ class moduleMain extends abstractModuleMain {
 			'{$TABLE_CLASSES}' => sanitizeStr($tableClasses),
 			'{$CAT_COLS}' => max(1, $catCols),
 			'{$THREADS}' => $threadRows,
+			'{$SEARCH_VALUE}' => sanitizeStr($search),
+			'{$SEARCH_CASE_INSENSITIVE}' => !$caseSensitive,
 		];
 
 		// Render page header
@@ -336,8 +438,8 @@ class moduleMain extends abstractModuleMain {
 		// Close container and add separator
 		$dat .= '</div><hr>';
 
-		// Add pagination
-		$dat .= drawPager($this->perPage, $totalThreads, $this->getModulePageURL([], false), $request);
+		// Add pagination, in a box the catalog script refills
+		$dat .= '<div id="catalogPager">' . $this->renderPager($totalThreads, $search, $caseSensitive) . '</div>';
 
 		// Add page footer
 		$dat .= $board->getBoardFooter();
