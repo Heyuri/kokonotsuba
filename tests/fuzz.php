@@ -35,6 +35,7 @@ requireModuleFile('perceptualBan/perceptualHasher.php');
 use Koko\Tests\Framework\Fuzzer;
 use Kokonotsuba\userRole;
 use Kokonotsuba\post\postSearchService;
+use Kokonotsuba\post\postSearchTerms;
 use Kokonotsuba\Modules\tripcode\tripcodeProcessor;
 use Kokonotsuba\Modules\tripcode\tripcodeRenderer;
 use Kokonotsuba\Modules\privateMessage\messageUtility;
@@ -342,40 +343,34 @@ $fuzzer->target(
 	]
 );
 
-// parseToBooleanFulltext compiles arbitrary input into a boolean FULLTEXT query.
-// Whatever the input, the output must be a (possibly empty) space-separated list
-// of tokens, each a run of letters/numbers with an optional operator prefix and
-// trailing wildcard — nothing MySQL would reject in BOOLEAN MODE. Only '+' (AND
-// mode) and '-' (an exclusion the user asked for) may appear as prefixes.
-$booleanSafe = '/^([+-]?[\p{L}\p{N}]+\*?(\s[+-]?[\p{L}\p{N}]+\*?)*)?$/u';
+// parseSearchTerms compiles arbitrary input into one field's terms. The full-text
+// strings must be space-separated tokens of word characters with an optional
+// trailing wildcard, nothing MySQL would reject in BOOLEAN MODE: wanted tokens
+// carry '+' in AND mode and nothing in OR mode, excluded tokens never carry an
+// operator (they are matched with NOT). Literals are valid UTF-8 of 3+ characters.
+$wantedAnd = '/^(\+[\p{L}\p{N}_]+\*?(\s\+[\p{L}\p{N}_]+\*?)*)?$/u';
+$plainTokens = '/^([\p{L}\p{N}_]+\*?(\s[\p{L}\p{N}_]+\*?)*)?$/u';
 $fuzzer->target(
-	'search:parseToBooleanFulltext',
-	fn(string $s, bool $whole, string $mode) => $invokeSearch('parseToBooleanFulltext', $s, $whole, ['the', 'and', 'a'], 3, $mode),
+	'search:parseSearchTerms',
+	fn(string $s, bool $whole, string $mode) => $invokeSearch('parseSearchTerms', $s, $whole, ['the', 'and', 'a'], 3, $mode),
 	fn() => [Fuzzer::nastyString(50), Fuzzer::bool(), Fuzzer::pick(['and', 'or'])],
 	[
-		['returns a string', fn($r) => is_string($r)],
-		['valid UTF-8 out', fn($r) => mb_check_encoding($r, 'UTF-8')],
-		['boolean-mode safe shape', fn($r) => preg_match($booleanSafe, $r) === 1],
-		// AND mode requires every kept term (+term); OR mode leaves them unprefixed
-		// so any one of them can match. Exclusions (-term) are legal in both.
-		['prefixes match the combine mode', function ($r, $a) {
-			if ($r === '') {
-				return true;
-			}
-			foreach (explode(' ', $r) as $token) {
-				if ($token[0] === '-') {
-					continue;
-				}
-				if ($a[2] === 'or' ? $token[0] === '+' : $token[0] !== '+') {
+		['returns terms', fn($r) => $r instanceof postSearchTerms],
+		['wanted tokens match the combine mode', fn($r, $a) => preg_match($a[2] === 'or' ? $plainTokens : $wantedAnd, $r->wantedFulltext()) === 1],
+		['excluded tokens carry no operator', fn($r) => preg_match($plainTokens, $r->excludedFulltext()) === 1],
+		['literals are long enough and valid UTF-8', function ($r) {
+			$literals = array_merge($r->wantedLiterals(), $r->excludedLiterals());
+			foreach ($literals as $literal) {
+				if (mb_strlen($literal) < 3 || !mb_check_encoding($literal, 'UTF-8')) {
 					return false;
 				}
 			}
 			return true;
 		}],
-		// An exclusion may only appear when the user prefixed a word with '-';
-		// the sanitizer strips the operator everywhere else.
+		['term count is capped', fn($r) => $r->count() <= 8],
+		// An exclusion may only appear when the user prefixed a word with '-'.
 		['exclusions trace back to the input', function ($r, $a) {
-			if (!str_contains($r, '-')) {
+			if ($r->excludedFulltext() === '' && $r->excludedLiterals() === []) {
 				return true;
 			}
 			foreach (preg_split('/\s+/u', trim($a[0])) ?: [] as $word) {
@@ -385,7 +380,6 @@ $fuzzer->target(
 			}
 			return false;
 		}],
-		['whole-word mode has no wildcards', fn($r, $a) => !$a[1] || !str_contains($r, '*')],
 	]
 );
 

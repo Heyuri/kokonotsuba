@@ -2,12 +2,18 @@
 
 /************************ Catalog *************************************/
 
-#catalogSettings {
+/* the settings form with the search box on the line below it */
+#catalogSettingsBox {
 	float: right;
 }
 
 #catalogSortForm {
 	float: left;
+}
+
+#catalogTable.loading {
+	opacity: 0.6;
+	transition: opacity 0.1s;
 }
 
 #catalogTable {
@@ -133,6 +139,11 @@
 }
 
 @media screen and (max-width: 600px) {
+	#catalogSettingsBox {
+		float: none;
+		text-align: center;
+	}
+
 	#catalogTable .thread {
 		width: 140px;
 		max-width: 140px;

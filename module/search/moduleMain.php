@@ -16,7 +16,6 @@ use function Kokonotsuba\libraries\_T;
 use function Puchiko\strings\buildSmartQuery;
 use function Kokonotsuba\libraries\createAssocArrayFromBoardArray;
 use function Kokonotsuba\libraries\html\generateBoardListCheckBoxHTML;
-use function Kokonotsuba\libraries\stripExtension;
 use function Kokonotsuba\libraries\html\getThreadTitle;
 use function Kokonotsuba\libraries\html\drawPager;
 use function Kokonotsuba\libraries\html\generateFooterHtml;
@@ -403,9 +402,6 @@ class moduleMain extends abstractModuleMain {
 
 		// how to combine keywords: 'and' (all required, default) or 'or' (any)
 		$searchMode = $this->moduleContext->request->getParameter('searchMatchMode', 'GET') === 'or' ? 'or' : 'and';
-
-		// chop the extension off of the file_name field
-		$fields['file_name'] = stripExtension($fields['file_name']);
 
 		// search database
 		$hitPosts = $postSearchService->searchPosts($stopWords, $fields, $boardUids, $matchWholeWords, $openingPostsOnly, $searchPage, $searchPostsPerPage, $searchMode, $dateAfter, $dateBefore) ?? [];

@@ -10,6 +10,9 @@ class postSearchService {
 	/** Full-text terms kept per field: each prefix term widens the index scan. */
 	private const MAX_TERMS = 8;
 
+	/** Sentence punctuation and quotes trimmed off a term's edges. */
+	private const EDGE_PUNCTUATION = ',.;:!?"';
+
 	/** Deepest result page served: every page before it is read and thrown away. */
 	public const MAX_PAGE = 100;
 
@@ -34,8 +37,8 @@ class postSearchService {
 		// + - > < ( ) ~ * " @
 		$input = preg_replace('/[+\-><\(\)~*"@]/u', ' ', $input);
 
-		// Keep letters, numbers, and spaces (UTF-8 safe)
-		$input = preg_replace('/[^\p{L}\p{N}\s]/u', ' ', $input);
+		// Keep letters, numbers, underscores (an InnoDB word character) and spaces (UTF-8 safe)
+		$input = preg_replace('/[^\p{L}\p{N}_\s]/u', ' ', $input);
 
 		// Collapse multiple spaces
 		$input = preg_replace('/\s+/u', ' ', $input);
@@ -44,77 +47,160 @@ class postSearchService {
 	}
 
 	/**
-	 * Converts user input into a MySQL FULLTEXT boolean search string.
+	 * Compile user input into one field's search terms.
 	 *
-	 * The input is tokenized, stopwords and short words are removed, and each
-	 * remaining token is compiled according to the chosen combine mode:
-	 *   - 'and' (default): every term is required (+term).
-	 *   - 'or': terms are optional, so a post matching any of them is returned.
-	 * A term the user prefixes with '-' is excluded (-term) in both modes.
-	 * When $matchWholeWord is false, prefix wildcards allow partial matches.
+	 * Terms shorter than $minWordLength are dropped, symbols counted. A plain word
+	 * goes to the FULLTEXT index; a term holding symbols (e.g. "[OC]"), which the
+	 * index cannot store, is matched literally. A leading '-' excludes a term and a
+	 * leading '+' is ignored. In 'and' mode every wanted term is required, in 'or'
+	 * mode any one may match. Without $matchWholeWord, words match as prefixes.
 	 *
-	 * Additionally, for tokens that may contain apostrophes, an HTML-encoded
-	 * variant is included, so searches match both plain text and stored HTML
-	 * entity forms (e.g., don't vs don&#39;t).
-	 *
-	 * @param string $input Raw user search input
-	 * @param bool $matchWholeWord Whether to match exact words without wildcards
-	 * @param array $stopWords List or lookup table of FULLTEXT stopwords
-	 * @param int $minWordLength Minimum token length to include
-	 * @param string $searchMode How to combine terms: 'and' (all required) or 'or' (any)
-	 * @return string FULLTEXT-compatible boolean search string
+	 * @param string $input          Raw user search input
+	 * @param bool   $matchWholeWord Whether to match exact words without wildcards
+	 * @param array  $stopWords      List or lookup table of FULLTEXT stopwords
+	 * @param int    $minWordLength  Minimum term length to include
+	 * @param string $searchMode     How to combine terms: 'and' (all required) or 'or' (any)
+	 * @return postSearchTerms
 	 */
-	private function parseToBooleanFulltext(
+	private function parseSearchTerms(
 		string $input,
 		bool $matchWholeWord,
 		array $stopWords,
 		int $minWordLength = 3,
 		string $searchMode = 'and'
-	): string {
-		// Split the raw input on whitespace first so a leading '-' (exclusion) can be
-		// detected before the sanitizer strips operator characters from the word body.
-		$rawWords = preg_split('/\s+/u', trim($input)) ?: [];
+	): postSearchTerms {
+		// OR mode lets any wanted term match
+		$terms = new postSearchTerms($searchMode === 'or');
 
-		// Ensure stopwords are a lookup table for fast O(1) checking
-		$stopWordLookup = array_keys($stopWords) !== range(0, count($stopWords) - 1)
-			? $stopWords
-			: array_flip(array_map('mb_strtolower', $stopWords));
+		// whitespace-separated terms as typed
+		$rawWords = preg_split('/\s+/u', trim($input), -1, PREG_SPLIT_NO_EMPTY) ?: [];
 
-		$tokens = [];
+		$stopWordLookup = $this->stopWordLookup($stopWords);
 
+		// sort each term into the index or the literal matches
 		foreach ($rawWords as $rawWord) {
-			if ($rawWord === '') {
-				continue;
-			}
-
-			// A leading '-' marks the word for exclusion (works in AND and OR modes).
-			$exclude = str_starts_with($rawWord, '-');
-
-			// Sanitizing may split one raw token into several words (internal
-			// punctuation becomes whitespace); apply the exclusion flag to each.
-			$sanitized = $this->sanitizeFulltextInput($rawWord);
-			if ($sanitized === '') {
-				continue;
-			}
-
-			foreach (explode(' ', $sanitized) as $word) {
-				// Skip short words and stopwords
-				if (mb_strlen($word) < $minWordLength || isset($stopWordLookup[mb_strtolower($word)])) {
-					continue;
-				}
-
-				$tokens[] = $this->buildFulltextToken($word, $matchWholeWord, $exclude, $searchMode);
-
-				// HTML entity variant for apostrophes
-				if (str_contains($word, "'")) {
-					$encodedWord = str_replace("'", '&#39;', $word);
-					$tokens[] = $this->buildFulltextToken($encodedWord, $matchWholeWord, $exclude, $searchMode);
-				}
-			}
+			$this->addRawWord($terms, $rawWord, $matchWholeWord, $stopWordLookup, $minWordLength, $searchMode);
 		}
 
-		// the first few terms only
-		return implode(' ', array_slice($tokens, 0, self::MAX_TERMS));
+		return $terms;
+	}
+
+	/**
+	 * Stop words as a lowercase lookup table.
+	 *
+	 * @param array $stopWords List or lookup table of stop words.
+	 * @return array<string, mixed>
+	 */
+	private function stopWordLookup(array $stopWords): array {
+		// already a lookup table
+		if (array_keys($stopWords) !== range(0, count($stopWords) - 1)) {
+			return $stopWords;
+		}
+
+		return array_flip(array_map('mb_strtolower', $stopWords));
+	}
+
+	/**
+	 * Add one typed term to the field's terms.
+	 *
+	 * @param postSearchTerms $terms          Terms being built.
+	 * @param string          $rawWord        Term as typed.
+	 * @param bool            $matchWholeWord Whether to match exact words without wildcards.
+	 * @param array           $stopWordLookup Lowercase stop word lookup.
+	 * @param int             $minWordLength  Minimum term length.
+	 * @param string          $searchMode     'and' or 'or'.
+	 * @return void
+	 */
+	private function addRawWord(postSearchTerms $terms, string $rawWord, bool $matchWholeWord, array $stopWordLookup, int $minWordLength, string $searchMode): void {
+		// the first few terms only: each widens the scan
+		if ($terms->count() >= self::MAX_TERMS) {
+			return;
+		}
+
+		// a leading '-' excludes the term
+		$exclude = str_starts_with($rawWord, '-');
+
+		// operators and sentence punctuation on the edges are not part of the term
+		$body = trim(ltrim($rawWord, '+-'), self::EDGE_PUNCTUATION);
+
+		// too short, symbols included in the count
+		if (mb_strlen($body) < $minWordLength) {
+			return;
+		}
+
+		// a plain word goes to the index
+		if ($this->isIndexableWord($body)) {
+			$this->addIndexedWord($terms, $body, $matchWholeWord, $exclude, $stopWordLookup, $searchMode);
+
+			return;
+		}
+
+		// the index drops symbols, so the term is matched as typed
+		$terms->addLiteral($body, $exclude);
+
+		// a required literal also requires its words, which lets the index narrow the scan
+		if (!$exclude && $searchMode === 'and') {
+			$this->addNarrowingWords($terms, $body, $stopWordLookup, $minWordLength);
+		}
+	}
+
+	/**
+	 * Whether the term is made only of InnoDB word characters.
+	 *
+	 * @param string $term Trimmed term.
+	 * @return bool
+	 */
+	private function isIndexableWord(string $term): bool {
+		return preg_match('/^[\p{L}\p{N}_]+$/u', $term) === 1;
+	}
+
+	/**
+	 * Add a plain word as a full-text token, unless it is a stop word.
+	 *
+	 * @param postSearchTerms $terms          Terms being built.
+	 * @param string          $word           Plain word.
+	 * @param bool            $matchWholeWord Whether to match the exact word.
+	 * @param bool            $exclude        Whether posts holding it are left out.
+	 * @param array           $stopWordLookup Lowercase stop word lookup.
+	 * @param string          $searchMode     'and' or 'or'.
+	 * @return void
+	 */
+	private function addIndexedWord(postSearchTerms $terms, string $word, bool $matchWholeWord, bool $exclude, array $stopWordLookup, string $searchMode): void {
+		// the index ignores stop words
+		if (isset($stopWordLookup[mb_strtolower($word)])) {
+			return;
+		}
+
+		// wanted words are required in AND mode
+		$required = !$exclude && $searchMode === 'and';
+
+		$terms->addWord($this->buildFulltextToken($word, $matchWholeWord, $required), $exclude);
+	}
+
+	/**
+	 * Require the indexable words inside a literal term, as prefixes.
+	 *
+	 * The literal match decides; these only let the index skip posts that cannot hold it.
+	 *
+	 * @param postSearchTerms $terms          Terms being built.
+	 * @param string          $literal        Literal term.
+	 * @param array           $stopWordLookup Lowercase stop word lookup.
+	 * @param int             $minWordLength  Minimum word length.
+	 * @return void
+	 */
+	private function addNarrowingWords(postSearchTerms $terms, string $literal, array $stopWordLookup, int $minWordLength): void {
+		// the words the index holds for the literal
+		$words = explode(' ', $this->sanitizeFulltextInput($literal));
+
+		foreach ($words as $word) {
+			// too short or a stop word: the index has nothing for it
+			$unindexed = mb_strlen($word) < $minWordLength || isset($stopWordLookup[mb_strtolower($word)]);
+
+			// always a prefix, since the index may hold the word joined to more text
+			if (!$unindexed && $terms->count() < self::MAX_TERMS) {
+				$terms->addWord($this->buildFulltextToken($word, false, true), false);
+			}
+		}
 	}
 
 	/**
@@ -131,14 +217,14 @@ class postSearchService {
 	 * Compile a single sanitized word into a FULLTEXT boolean token.
 	 *
 	 * @param string $word Sanitized word body
-	 * @param bool $matchWholeWord Whether to append a prefix wildcard
-	 * @param bool $exclude Whether the word should be excluded from results
-	 * @param string $searchMode 'and' (required) or 'or' (optional) for non-excluded words
-	 * @return string A single boolean-mode token, e.g. "+cat*", "cat*" or "-dog*"
+	 * @param bool $matchWholeWord Whether to leave off the prefix wildcard
+	 * @param bool $required Whether every post must hold it (AND mode)
+	 * @return string A single boolean-mode token, e.g. "+cat*" or "cat*"
 	 */
-	private function buildFulltextToken(string $word, bool $matchWholeWord, bool $exclude, string $searchMode): string {
-		// '-' excludes; '+' requires (AND); OR mode uses no operator so any term may match.
-		$prefix = $exclude ? '-' : ($searchMode === 'or' ? '' : '+');
+	private function buildFulltextToken(string $word, bool $matchWholeWord, bool $required): string {
+		// '+' requires (AND); excluded and OR-mode words carry no operator
+		$prefix = $required ? '+' : '';
+
 		$suffix = $matchWholeWord ? '' : '*';
 
 		return $prefix . $word . $suffix;
@@ -200,6 +286,11 @@ class postSearchService {
 		// want that to also match posts by their stored tripcode / secure tripcode.
 		$tripcodeCandidate = isset($fields['name']) ? $this->extractTripcodeCandidate($fields['name']) : '';
 
+		// the extension and a stored timestamp name are matched exactly, so they leave before tokenizing
+		$fileFields = $this->splitFileNameField($fields);
+
+		unset($fields['file_name']);
+
 		// tokenize and compile each field for boolean full-text search
 		foreach ($fields as $field => $value) {
 			// dont parse post number or tag (exact match fields)
@@ -207,7 +298,7 @@ class postSearchService {
 				continue;
 			}
 
-			$fields[$field] = $this->parseToBooleanFulltext($value, $matchWholeWords, $stopWords, 3, $searchMode);
+			$fields[$field] = $this->parseSearchTerms($value, $matchWholeWords, $stopWords, 3, $searchMode);
 		}
 
 		// A genuine pasted tripcode is a trip search, not a name search: the name
@@ -220,7 +311,79 @@ class postSearchService {
 			$fields['name_tripcode'] = $tripcodeCandidate;
 		}
 
-		return $fields;
+		// the file name stem is tokenized like any other field
+		$fileFields = $this->compileFileStem($fileFields, $stopWords, $matchWholeWords, $searchMode);
+
+		return $fields + $fileFields;
+	}
+
+	/**
+	 * Split the raw file name field into its stem, extension and stored-name parts.
+	 *
+	 * "cat.png" searches the name "cat" among png files, ".png" every png, and a bare
+	 * number of 10 to 17 digits also matches the stored timestamp name.
+	 *
+	 * @param array $fields Sanitized search fields.
+	 * @return array{file_name?: string, file_ext?: string, file_stored?: string}
+	 */
+	private function splitFileNameField(array $fields): array {
+		// nothing typed in the file name field
+		$raw = trim((string) ($fields['file_name'] ?? ''));
+
+		if ($raw === '') {
+			return [];
+		}
+
+		// a trailing ".ext" of letters and digits is the extension
+		$parts = $this->splitExtension($raw);
+
+		// a timestamp stem is looked up by the stored name as well
+		if (preg_match('/^\d{10,17}$/', $parts['file_name'] ?? '')) {
+			$parts['file_stored'] = $parts['file_name'];
+		}
+
+		return array_filter($parts, fn($part) => $part !== '');
+	}
+
+	/**
+	 * Split "name.ext" into stem and lowercase extension; anything else is all stem.
+	 *
+	 * @param string $raw Trimmed file name query.
+	 * @return array{file_name: string, file_ext?: string}
+	 */
+	private function splitExtension(string $raw): array {
+		// no extension-shaped tail
+		if (!preg_match('/^(.*)\.([\p{L}\p{N}]{1,16})$/u', $raw, $matches)) {
+			return ['file_name' => $raw];
+		}
+
+		return ['file_name' => trim($matches[1]), 'file_ext' => mb_strtolower($matches[2])];
+	}
+
+	/**
+	 * Compile the file name stem into its search terms.
+	 *
+	 * @param array  $fileFields      Output of splitFileNameField().
+	 * @param array  $stopWords       Full-text stop words.
+	 * @param bool   $matchWholeWords Match whole words rather than prefixes.
+	 * @param string $searchMode      'and' or 'or'.
+	 * @return array The file fields, the stem dropped when nothing indexable is left.
+	 */
+	private function compileFileStem(array $fileFields, array $stopWords, bool $matchWholeWords, string $searchMode): array {
+		// no stem typed
+		if (!isset($fileFields['file_name'])) {
+			return $fileFields;
+		}
+
+		// tokenize the stem
+		$fileFields['file_name'] = $this->parseSearchTerms($fileFields['file_name'], $matchWholeWords, $stopWords, 3, $searchMode);
+
+		// short or stop words only: the extension or stored name still narrows
+		if ($fileFields['file_name']->isEmpty()) {
+			unset($fileFields['file_name']);
+		}
+
+		return $fileFields;
 	}
 
 	/**

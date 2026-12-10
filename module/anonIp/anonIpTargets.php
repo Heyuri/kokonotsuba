@@ -61,6 +61,12 @@ final class anonIpTargets {
 				age: anonIpAge::column('time_added'),
 			),
 			new anonIpTarget(
+				'spamHits',
+				self::table($tableNames, 'SPAM_HIT_TABLE'),
+				'ip_address',
+				age: anonIpAge::column('hit_at'),
+			),
+			new anonIpTarget(
 				'soudane',
 				self::table($tableNames, 'SOUDANE_TABLE'),
 				'ip_address',

@@ -11,3 +11,26 @@
 	box-sizing: border-box;
 	padding: 8px;
 }
+
+.spamHitGroupHeader {
+	text-align: left;
+}
+
+.spamHitPost .spamHitGroupHeader {
+	border-top: 0.5em solid transparent;
+	background-clip: padding-box;
+}
+
+.spamHitFields td {
+	vertical-align: top;
+}
+
+.spamHitText {
+	white-space: pre-wrap;
+	word-break: break-word;
+}
+
+mark.spamHitMatch {
+	background-color: yellow;
+	color: black;
+}

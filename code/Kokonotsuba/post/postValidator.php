@@ -11,8 +11,6 @@ use Kokonotsuba\thread\threadService;
 use Kokonotsuba\userRole;
 
 use function Kokonotsuba\libraries\_T;
-use function Kokonotsuba\libraries\anti_sakura;
-use function Puchiko\strings\strlenUnicode;
 
 class postValidator {
 	public function __construct(
@@ -40,15 +38,6 @@ class postValidator {
 		// If the method is missing or not POST → error out
 		if($requestMethod != 'POST') {
 			throw new BoardException(_T('regist_notpost')); // Informal POST method
-		}
-	}
-
-	public function spamValidate(&$name, &$email, &$sub, &$com) {
-		// Check if you enter Sakura Japanese kana (kana = Japanese syllabary)
-		foreach(array($name, $email, $sub, $com) as $anti){
-			if(anti_sakura($anti)){
-				throw new BoardException(_T('regist_sakuradetected'));
-			}
 		}
 	}
 
@@ -89,12 +78,15 @@ class postValidator {
 		return[$postOpRoot];
 	}
 
-	public function cleanComment(string $com, array $files, bool $is_admin){
-		// Text trimming
-		if((strlenUnicode($com) > $this->config['COMM_MAX']) && !$is_admin){
-			throw new BoardException(_T('regist_commenttoolong'));
-		}
-
+	/**
+	 * Refuse a post with neither a comment nor a usable file. Text cleanup is postTextCleaner's.
+	 *
+	 * @param string $com   Comment as typed.
+	 * @param array  $files File metadata from the upload step.
+	 * @return void
+	 * @throws BoardException When there is nothing to post.
+	 */
+	public function assertCommentOrFile(string $com, array $files): void {
 		// get file statuses from your $fileMeta['files'] list
 		$fileStatuses = array_column($files, 'status');
 
@@ -116,26 +108,6 @@ class postValidator {
 					: _T('regist_withoutcomment')
 			);
 		}
-
-
-		// normalize windows/mac line endings to be unix line endings
-		$com = str_replace(array("\r\n", "\r"), "\n", $com);
-
-		// trip trailing new lines and spaces
-		$com = rtrim($com, " \t\n");
-
-		// Collapse excessive blank lines:
-		// Replace 3 or more consecutive empty lines (including lines with spaces or full-width spaces)
-		// with a single newline to prevent large vertical gaps in comments.
-		$com = preg_replace("/\n((　| )*\n){3,}/", "\n", $com);
-
-		// Over the break limit the post loses its line structure entirely, which is what the
-		// <br>-stripping here has always done; the renderer turns whatever survives into <br>.
-		if($this->config['BR_CHECK'] && substr_count($com, "\n") >= $this->config['BR_CHECK']){
-			$com = str_replace("\n", '', $com);
-		}
-
-		return $com;
 	}
 
 	public function pruneOld(?array $threadUidList): void {

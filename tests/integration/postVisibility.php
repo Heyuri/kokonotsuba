@@ -119,6 +119,7 @@ use Kokonotsuba\Modules\lockDown\lockDownRepository;
 use Kokonotsuba\Modules\threadMod\threadModRepository;
 use Kokonotsuba\Modules\threadWatcher\threadWatcherRepository;
 use Kokonotsuba\post\postSearchRepository;
+use Kokonotsuba\post\postSearchTerms;
 use Kokonotsuba\quote_link\quoteLinkRepository;
 use Kokonotsuba\quote_link\textQuoteRepository;
 
@@ -319,12 +320,20 @@ testCase('threadMod listReplies and lockDown postedBefore', function () use ($db
 
 testCase('postSearch: full post data for matches', function () use ($db, $t) {
 	$search = new postSearchRepository($db, $t('POST_TABLE'), $t('THREAD_TABLE'), $t('DELETED_POSTS_TABLE'), $t('FILE_TABLE'), $t('SOUDANE_TABLE'), $t('NOTE_TABLE'), $t('ACCOUNT_TABLE'), $t('COUNTRY_FLAG_TABLE'), $t('DISPLAY_IP_TABLE'));
-	$found = $search->fetchPostsByFullText(['com' => 'hello'], [1], false, 10, 0);
+
+	// one field's terms, as postSearchService compiles them
+	$terms = static function (string $word): postSearchTerms {
+		$terms = new postSearchTerms();
+		$terms->addWord($word, false);
+
+		return $terms;
+	};
+	$found = $search->fetchPostsByFullText(['com' => $terms('hello')], [1], false, 10, 0);
 	$summary = array_map(static fn($post): string => $post->getUid() . ':' . count($post->getAttachments()), array_values($found ?: []));
 
 	// newest first, deleted 3 left out, reply 4 keeps both files
 	assertSameValue(['7:0', '4:2', '2:1', '1:1'], $summary, 'posts with attachments');
-	assertSameValue(4, $search->countPostsByFullText(['com' => 'hello'], [1], false), 'count');
+	assertSameValue(4, $search->countPostsByFullText(['com' => $terms('hello')], [1], false), 'count');
 });
 
 echo "\n";

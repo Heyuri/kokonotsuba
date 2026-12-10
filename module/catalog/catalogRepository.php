@@ -5,10 +5,12 @@ namespace Kokonotsuba\Modules\catalog;
 use Kokonotsuba\database\baseRepository;
 use Kokonotsuba\database\databaseConnection;
 use Kokonotsuba\database\OrderFieldWhitelistTrait;
+use Kokonotsuba\database\filter\likePattern;
 use Kokonotsuba\database\query\conditionGroup;
 use Kokonotsuba\database\query\postVisibility;
 use Kokonotsuba\database\query\queryBuilder;
 use Kokonotsuba\database\query\sql;
+use Kokonotsuba\database\query\sqlExpr;
 
 /**
  * Lightweight repository for catalog-specific queries.
@@ -57,6 +59,8 @@ class catalogRepository extends baseRepository {
 	 * @param int    $offset     Pagination offset.
 	 * @param string $orderBy    Column to sort by (validated against allowlist).
 	 * @param string $direction  Sort direction ('ASC' or 'DESC').
+	 * @param string[] $needles  Text the OP subject or comment must contain, any one of them; empty for every thread.
+	 * @param bool   $caseSensitive Compare bytes instead of the column collation.
 	 * @return array Array of associative arrays with catalog entry data.
 	 */
 	public function getCatalogEntries(
@@ -64,7 +68,9 @@ class catalogRepository extends baseRepository {
 		int $limit,
 		int $offset = 0,
 		string $orderBy = 'last_bump_time',
-		string $direction = 'DESC'
+		string $direction = 'DESC',
+		array $needles = [],
+		bool $caseSensitive = false
 	): array {
 		$limit = max(0, $limit);
 		$offset = max(0, $offset);
@@ -87,6 +93,9 @@ class catalogRepository extends baseRepository {
 		$query->join($this->postTable, 'op', 'op.post_uid', '=', 't.post_op_post_uid')
 			->leftJoin($this->fileTable, 'f', fn(conditionGroup $on) => $this->firstFileOn($on))
 			->where('t.boardUID', $boardUID);
+
+		// catalog search
+		$this->applyOpTextSearch($query, $needles, $caseSensitive);
 
 		// live threads, stickies first
 		postVisibility::whereThreadVisible($query, $this->deletedPostsTable)
@@ -152,12 +161,81 @@ class catalogRepository extends baseRepository {
 	/**
 	 * Count total visible threads for a board.
 	 *
-	 * @param int $boardUID Board UID.
+	 * @param int      $boardUID      Board UID.
+	 * @param string[] $needles       Text the OP subject or comment must contain; empty for every thread.
+	 * @param bool     $caseSensitive Compare bytes instead of the column collation.
 	 * @return int Thread count.
 	 */
-	public function countCatalogEntries(int $boardUID): int {
+	public function countCatalogEntries(int $boardUID, array $needles = [], bool $caseSensitive = false): int {
 		$query = $this->from(null, 't')->where('t.boardUID', $boardUID);
 
+		// the OP is only joined when its text is searched
+		if ($needles !== []) {
+			$query->join($this->postTable, 'op', 'op.post_uid', '=', 't.post_op_post_uid');
+
+			$this->applyOpTextSearch($query, $needles, $caseSensitive);
+		}
+
 		return postVisibility::whereThreadVisible($query, $this->deletedPostsTable)->count();
+	}
+
+	/**
+	 * Narrow to threads whose OP subject or comment contains any needle.
+	 *
+	 * @param queryBuilder $query         Catalog query with the OP joined as op.
+	 * @param string[]     $needles       Substrings to look for.
+	 * @param bool         $caseSensitive Compare bytes instead of the column collation.
+	 * @return void
+	 */
+	private function applyOpTextSearch(queryBuilder $query, array $needles, bool $caseSensitive): void {
+		// no search
+		if ($needles === []) {
+			return;
+		}
+
+		$query->whereGroup(fn(conditionGroup $any) => $this->matchOpText($any, $needles, $caseSensitive));
+	}
+
+	/**
+	 * OR every needle over the OP subject and comment.
+	 *
+	 * @param conditionGroup $any           Group to fill.
+	 * @param string[]       $needles       Substrings to look for.
+	 * @param bool           $caseSensitive Compare bytes instead of the column collation.
+	 * @return void
+	 */
+	private function matchOpText(conditionGroup $any, array $needles, bool $caseSensitive): void {
+		// both searched columns
+		$columns = [$this->searchColumn('op.sub', $caseSensitive), $this->searchColumn('op.com', $caseSensitive)];
+
+		foreach ($needles as $needle) {
+			$this->matchColumns($any, $columns, likePattern::contains($needle));
+		}
+	}
+
+	/**
+	 * OR one LIKE pattern over several columns.
+	 *
+	 * @param conditionGroup $any     Group to fill.
+	 * @param array          $columns Column references or expressions.
+	 * @param string         $pattern LIKE pattern.
+	 * @return void
+	 */
+	private function matchColumns(conditionGroup $any, array $columns, string $pattern): void {
+		foreach ($columns as $column) {
+			$any->orWhere($column, 'LIKE', $pattern);
+		}
+	}
+
+	/**
+	 * A searched column, cast to BINARY when case matters.
+	 *
+	 * @param string $column        Column reference.
+	 * @param bool   $caseSensitive Compare bytes instead of the column collation.
+	 * @return sqlExpr|string
+	 */
+	private function searchColumn(string $column, bool $caseSensitive): sqlExpr|string {
+		// the collation is case-insensitive, bytes are not
+		return $caseSensitive ? sql::cast($column, 'BINARY') : $column;
 	}
 }

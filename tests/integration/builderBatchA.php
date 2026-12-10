@@ -37,6 +37,7 @@ use Kokonotsuba\Modules\fileBan\fileBanRepository;
 use Kokonotsuba\Modules\perceptualBan\perceptualBanRepository;
 use Kokonotsuba\Modules\privateMessage\messageRepository;
 use Kokonotsuba\post\postSearchRepository;
+use Kokonotsuba\post\postSearchTerms;
 
 $passed = 0;
 $failed = [];
@@ -131,50 +132,58 @@ $pdo->exec("INSERT INTO `{$t('DELETED_POSTS_TABLE')}` (post_uid) VALUES (4)");
 echo "\npost search\n";
 
 $search = new postSearchRepository($db, $t('POST_TABLE'), $t('THREAD_TABLE'), $t('DELETED_POSTS_TABLE'), $t('FILE_TABLE'), $t('SOUDANE_TABLE'), $t('NOTE_TABLE'), $t('ACCOUNT_TABLE'));
+
+// one field's terms, as postSearchService compiles them
+$terms = static function (string $word): postSearchTerms {
+	$terms = new postSearchTerms();
+	$terms->addWord($word, false);
+
+	return $terms;
+};
 $uids = static fn(array|false $rows): array => $rows === false ? [] : array_map(static fn($post): int => $post->getUid(), array_values($rows));
 
-testCase('comment search skips deleted posts, newest first, scoped to boards', function () use ($search, $uids) {
-	assertSameValue([3, 1], $uids($search->fetchPostsByFullText(['com' => 'zebra'], [1], false, 10, 0)), 'board 1');
-	assertSameValue(2, $search->countPostsByFullText(['com' => 'zebra'], [1], false), 'count');
-	assertSameValue([10, 3, 1], $uids($search->fetchPostsByFullText(['com' => 'zebra'], [], false, 10, 0)), 'all boards');
-	assertSameValue([3], $uids($search->fetchPostsByFullText(['com' => 'zebra'], [1], false, 1, 0)), 'page size');
-	assertSameValue([1], $uids($search->fetchPostsByFullText(['com' => 'zebra'], [1], true, 10, 0)), 'OPs only');
-	assertSameValue(false, $search->fetchPostsByFullText(['com' => 'nothinghere'], [1], false, 10, 0), 'no hits');
+testCase('comment search skips deleted posts, newest first, scoped to boards', function () use ($search, $uids, $terms) {
+	assertSameValue([3, 1], $uids($search->fetchPostsByFullText(['com' => $terms('zebra')], [1], false, 10, 0)), 'board 1');
+	assertSameValue(2, $search->countPostsByFullText(['com' => $terms('zebra')], [1], false), 'count');
+	assertSameValue([10, 3, 1], $uids($search->fetchPostsByFullText(['com' => $terms('zebra')], [], false, 10, 0)), 'all boards');
+	assertSameValue([3], $uids($search->fetchPostsByFullText(['com' => $terms('zebra')], [1], false, 1, 0)), 'page size');
+	assertSameValue([1], $uids($search->fetchPostsByFullText(['com' => $terms('zebra')], [1], true, 10, 0)), 'OPs only');
+	assertSameValue(false, $search->fetchPostsByFullText(['com' => $terms('nothinghere')], [1], false, 10, 0), 'no hits');
 });
 
-testCase('equality, tripcode, file name and date filters', function () use ($search, $uids) {
+testCase('equality, tripcode, file name and date filters', function () use ($search, $uids, $terms) {
 	assertSameValue([2], $uids($search->fetchPostsByFullText(['no' => 2], [1], false, 10, 0)), 'post number');
 	assertSameValue([2], $uids($search->fetchPostsByFullText(['tag' => 'news'], [1], false, 10, 0)), 'tag');
 	assertSameValue([2], $uids($search->fetchPostsByFullText(['name_tripcode' => '◆trip'], [1], false, 10, 0)), 'tripcode');
-	assertSameValue([2], $uids($search->fetchPostsByFullText(['file_name' => 'giraffe'], [1], false, 10, 0)), 'file name');
-	assertSameValue(1, $search->countPostsByFullText(['file_name' => 'giraffe'], [1], false), 'file name count');
-	assertSameValue([3], $uids($search->fetchPostsByFullText(['com' => 'zebra', 'root_after' => '2026-01-02 00:00:00', 'root_before' => '2026-01-04 00:00:00'], [1], false, 10, 0)), 'date range');
+	assertSameValue([2], $uids($search->fetchPostsByFullText(['file_name' => $terms('giraffe')], [1], false, 10, 0)), 'file name');
+	assertSameValue(1, $search->countPostsByFullText(['file_name' => $terms('giraffe')], [1], false), 'file name count');
+	assertSameValue([3], $uids($search->fetchPostsByFullText(['com' => $terms('zebra'), 'root_after' => '2026-01-02 00:00:00', 'root_before' => '2026-01-04 00:00:00'], [1], false, 10, 0)), 'date range');
 });
 
-testCase('general search unions post text and file names', function () use ($search, $uids) {
-	assertSameValue([3, 1], $uids($search->fetchPostsByFullText(['general' => 'zebra'], [1], false, 10, 0)), 'text branch');
-	assertSameValue([2], $uids($search->fetchPostsByFullText(['general' => 'giraffe'], [1], false, 10, 0)), 'file branch');
-	assertSameValue(2, $search->countPostsByFullText(['general' => 'zebra'], [1], false), 'count');
-	assertSameValue(1, $search->countPostsByFullText(['general' => 'zebra'], [1], true), 'OPs only count');
-	assertSameValue(false, $search->fetchPostsByFullText(['general' => 'zebra'], [1], false, 10, 5), 'past the end');
+testCase('general search unions post text and file names', function () use ($search, $uids, $terms) {
+	assertSameValue([3, 1], $uids($search->fetchPostsByFullText(['general' => $terms('zebra')], [1], false, 10, 0)), 'text branch');
+	assertSameValue([2], $uids($search->fetchPostsByFullText(['general' => $terms('giraffe')], [1], false, 10, 0)), 'file branch');
+	assertSameValue(2, $search->countPostsByFullText(['general' => $terms('zebra')], [1], false), 'count');
+	assertSameValue(1, $search->countPostsByFullText(['general' => $terms('zebra')], [1], true), 'OPs only count');
+	assertSameValue(false, $search->fetchPostsByFullText(['general' => $terms('zebra')], [1], false, 10, 5), 'past the end');
 });
 
-testCase('thread matches page and exclude', function () use ($search, $pdo, $t) {
+testCase('thread matches page and exclude', function () use ($search, $pdo, $t, $terms) {
 	$pdo->exec("UPDATE `{$t('THREAD_TABLE')}` SET last_bump_time = IF(thread_uid = 'tA', '2026-02-01', '2026-01-01')");
-	assertSameValue(['tA', 'tB'], $search->fetchMatchingThreadUids(['com' => 'zebra'], [], 'last_bump_time', 10, 0), 'by bump');
-	assertSameValue(['tA', 'tB'], $search->fetchMatchingThreadUids(['com' => 'zebra'], [], 'last_bump_time; DROP', 10, 0), 'bad order falls back');
-	assertSameValue(['tB'], $search->fetchMatchingThreadUids(['com' => 'zebra'], [], 'last_bump_time', 1, 1), 'paged');
-	assertSameValue(['tA'], $search->fetchMatchingThreadUids(['com' => 'zebra'], [], 'last_bump_time', 10, 0, 'tB'), 'excluded');
-	assertSameValue(2, $search->countMatchingThreads(['com' => 'zebra'], []), 'count');
-	assertSameValue(1, $search->countMatchingThreads(['com' => 'zebra'], [2]), 'board count');
+	assertSameValue(['tA', 'tB'], $search->fetchMatchingThreadUids(['com' => $terms('zebra')], [], 'last_bump_time', 10, 0), 'by bump');
+	assertSameValue(['tA', 'tB'], $search->fetchMatchingThreadUids(['com' => $terms('zebra')], [], 'last_bump_time; DROP', 10, 0), 'bad order falls back');
+	assertSameValue(['tB'], $search->fetchMatchingThreadUids(['com' => $terms('zebra')], [], 'last_bump_time', 1, 1), 'paged');
+	assertSameValue(['tA'], $search->fetchMatchingThreadUids(['com' => $terms('zebra')], [], 'last_bump_time', 10, 0, 'tB'), 'excluded');
+	assertSameValue(2, $search->countMatchingThreads(['com' => $terms('zebra')], []), 'count');
+	assertSameValue(1, $search->countMatchingThreads(['com' => $terms('zebra')], [2]), 'board count');
 });
 
-testCase('thread search by file name, one row per thread with several files', function () use ($search, $pdo, $t) {
+testCase('thread search by file name, one row per thread with several files', function () use ($search, $pdo, $t, $terms) {
 	$pdo->exec("INSERT INTO `{$t('FILE_TABLE')}` (post_uid, file_name, stored_filename, file_ext, file_md5) VALUES (10, 'okapi', 's10a', 'png', 'm10a'), (10, 'okapi', 's10b', 'png', 'm10b')");
-	assertSameValue(['tB'], $search->fetchMatchingThreadUids(['file_name' => 'okapi'], [], 'last_bump_time', 10, 0), 'by file name');
-	assertSameValue(1, $search->countMatchingThreads(['file_name' => 'okapi'], []), 'counted once');
-	assertSameValue([], $search->fetchMatchingThreadUids(['file_name' => 'giraffe'], [], 'last_bump_time', 10, 0), 'reply files do not match threads');
-	assertSameValue(1, $search->countPostsByFullText(['file_name' => 'okapi'], [], false), 'post count once');
+	assertSameValue(['tB'], $search->fetchMatchingThreadUids(['file_name' => $terms('okapi')], [], 'last_bump_time', 10, 0), 'by file name');
+	assertSameValue(1, $search->countMatchingThreads(['file_name' => $terms('okapi')], []), 'counted once');
+	assertSameValue([], $search->fetchMatchingThreadUids(['file_name' => $terms('giraffe')], [], 'last_bump_time', 10, 0), 'reply files do not match threads');
+	assertSameValue(1, $search->countPostsByFullText(['file_name' => $terms('okapi')], [], false), 'post count once');
 });
 
 echo "\nbans and appeals\n";

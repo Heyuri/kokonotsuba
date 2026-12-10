@@ -20,6 +20,9 @@ use Kokonotsuba\module_classes\traits\listeners\StaffAlertsListenerTrait;
 use Kokonotsuba\module_classes\traits\listeners\StaffNavListenerTrait;
 use Kokonotsuba\post\managePostsLink;
 use Kokonotsuba\post\Post;
+use Kokonotsuba\database\databaseConnection;
+use Kokonotsuba\Modules\notes\noteRepository;
+use Kokonotsuba\Modules\notes\noteService;
 use Kokonotsuba\userRole;
 
 use function Kokonotsuba\libraries\_T;
@@ -314,6 +317,9 @@ class moduleAdmin extends abstractModuleAdmin {
 			$rejectsAppeals
 		);
 
+		// Mirror the staff note onto the banned post as a regular post note
+		$this->mirrorStaffNoteToPost($post, (string) $request->getParameter('staffmsg', 'POST', ''));
+
 		// The notice is rendered from the ban rather than written into the comment, but a board
 		// served as static HTML still has to be regenerated for anyone to see it.
 		if ($publicReason !== '' && $post) {
@@ -457,6 +463,54 @@ class moduleAdmin extends abstractModuleAdmin {
 		}
 
 		$this->redirectBack();
+	}
+
+	/**
+	 * Copy a ban's staff note onto the post it was filed for, as a notes-module note.
+	 *
+	 * Skipped when there is no post, no note, or the notes module is off for the post's board.
+	 *
+	 * @param Post|false $post      The banned post, or false when the ban has none.
+	 * @param string     $staffNote Raw staff note text as submitted.
+	 * @return void
+	 */
+	private function mirrorStaffNoteToPost(Post|false $post, string $staffNote): void {
+		// Notes store raw text and escape it when drawn
+		$staffNote = trim($staffNote);
+
+		// Nothing to mirror without both a post and a note
+		if (!$post || $staffNote === '') {
+			return;
+		}
+
+		// Respect the notes module toggle of the board the post lives on
+		$board = searchBoardArrayForBoard($post->getBoardUID());
+
+		if (!$board || !$board->getConfigValue('ModuleList.notes', false)) {
+			return;
+		}
+
+		// Write the note through the notes module's own service
+		$this->createNoteService()->addNote($post->getUid(), $staffNote, $this->currentAccountId);
+	}
+
+	/**
+	 * Build the notes module's service against the shared connection.
+	 *
+	 * @return noteService
+	 */
+	private function createNoteService(): noteService {
+		// The notes module may be off for the current board, so load its classes here
+		require_once __DIR__ . '/../notes/noteRepository.php';
+		require_once __DIR__ . '/../notes/noteService.php';
+
+		// Same wiring the notes module uses
+		$noteRepository = new noteRepository(
+			databaseConnection::getInstance(),
+			$this->moduleContext->getTableName('NOTE_TABLE')
+		);
+
+		return new noteService($noteRepository, $this->moduleContext->transactionManager);
 	}
 
 	/** Regenerate the board a post lives on, so a static render picks the change up. */

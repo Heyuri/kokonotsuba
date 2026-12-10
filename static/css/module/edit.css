@@ -31,7 +31,6 @@
 /* A post's edit history: one block per version, the current one on top. */
 
 .postRevision {
-	border: 1px solid var(--color-border, rgba(128, 128, 128, 0.4));
 	margin-bottom: 0.8em;
 	padding: 0.4em;
 }

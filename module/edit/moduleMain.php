@@ -20,6 +20,7 @@ use Kokonotsuba\module_classes\traits\listeners\ModuleHeaderListenerTrait;
 use Kokonotsuba\module_classes\traits\listeners\PostsPrefetchListenerTrait;
 use Kokonotsuba\module_classes\traits\listeners\PostWidgetListenerTrait;
 use Kokonotsuba\post\Post;
+use Kokonotsuba\post\postTextCleaner;
 use Kokonotsuba\post\textFormat;
 use Kokonotsuba\renderers\post\postMenu;
 use Kokonotsuba\userRole;
@@ -43,7 +44,6 @@ use function Puchiko\json\renderPrivateJsonPage;
 use function Puchiko\json\sendAjaxAndDetach;
 use function Puchiko\request\redirect;
 use function Puchiko\strings\sanitizeStr;
-use function Puchiko\strings\strlenUnicode;
 
 /**
  * The post editor, for readers and staff alike.
@@ -417,13 +417,19 @@ class moduleMain extends abstractModuleMain {
 		$this->assertEditable($post);
 		$this->assertPasswordMatches($post);
 
-		$name = (string)$request->getParameter('postUserName', 'POST', '');
-		$email = (string)$request->getParameter('postEmail', 'POST', '');
-		$subject = (string)$request->getParameter('subject', 'POST', '');
-		$comment = (string)$request->getParameter('comment', 'POST', '');
-		$tag = (string)$request->getParameter('tag', 'POST', '');
+		// read, screened, limited and cleaned exactly as the post form does it
+		$textFields = $this->prepareTextFields($post, [
+			'name' => postTextCleaner::readText($request->getParameter('postUserName', 'POST', '')),
+			'email' => postTextCleaner::readText($request->getParameter('postEmail', 'POST', '')),
+			'sub' => postTextCleaner::readText($request->getParameter('subject', 'POST', '')),
+			'com' => postTextCleaner::readText($request->getParameter('comment', 'POST', '')),
+		], true);
 
-		$this->assertFieldLengths($name, $email, $subject, $comment);
+		$name = $textFields['name'];
+		$email = $textFields['email'];
+		$subject = $textFields['sub'];
+		$comment = $textFields['com'];
+		$tag = postTextCleaner::readText($request->getParameter('tag', 'POST', ''));
 
 		// worked out before anything is written: an upload this board would refuse has to be
 		// refused while the post is still untouched
@@ -441,14 +447,20 @@ class moduleMain extends abstractModuleMain {
 			// what the post said before this edit, filed against nobody: the poster made it
 			$this->revisions->record($post, null);
 
+			// the comment as it is stored, markers kept from the original
+			$storedComment = editPostFields::editableTextToComment($comment, $post->getTextFormat(), $post->getComment());
+
 			$this->moduleContext->postRepository->updatePost($postUid, $nameFields + [
 				'email' => $email,
 				'sub' => $subject,
-				'com' => editPostFields::editableTextToComment($comment, $post->getTextFormat(), $post->getComment()),
+				'com' => $storedComment,
 				'tag' => $tag,
 			]);
 
 			$this->attachments->commit($post, $attachmentPlan, null);
+
+			// the edited comment's quotes replace the old ones
+			$this->relinkQuotes($post, $storedComment);
 
 			// read the post back so the response and the redirect describe what was actually saved
 			$editedPost = $this->getEditablePost($postUid);
@@ -475,13 +487,10 @@ class moduleMain extends abstractModuleMain {
 		$this->moduleContext->transactionManager->run(function() use ($request, $postUid, $accountId, $attachmentPlan, &$editedPost) {
 			$post = $this->getStaffPost($postUid);
 
-			$fields = array_filter([
-				'name' => $request->getParameter('postUserName', 'POST'),
-				'email' => $request->getParameter('postEmail', 'POST'),
-				'sub' => $request->getParameter('subject', 'POST'),
-				'com' => $request->getParameter('comment', 'POST'),
-				'tag' => $request->getParameter('tag', 'POST'),
-			], static fn($value) => $value !== null);
+			$fields = $this->readSentStaffFields();
+
+			// screened and cleaned as the post form does it, without the field limits
+			$fields = $this->prepareTextFields($post, $fields, false);
 
 			// a raw-HTML comment is drawn as markup, so only raw-HTML staff may rewrite it
 			if (isset($fields['com'])) {
@@ -502,6 +511,11 @@ class moduleMain extends abstractModuleMain {
 			}
 
 			$this->attachments->commit($post, $attachmentPlan, $accountId);
+
+			// a sent comment's quotes replace the old ones
+			if (isset($fields['com'])) {
+				$this->relinkQuotes($post, $fields['com']);
+			}
 
 			$editedPost = $this->getStaffPost($postUid);
 		});
@@ -725,28 +739,76 @@ class moduleMain extends abstractModuleMain {
 		return (string)$this->getConfig('DEFAULT_NONAME', '');
 	}
 
-	/** Hold an edit to the same field limits the post form enforces. */
-	private function assertFieldLengths(string $name, string $email, string $subject, string $comment): void {
-		$inputMax = (int)$this->getConfig('INPUT_MAX', 100);
+	// ─── Helpers ──────────────────────────────────────────────────
 
-		if (strlenUnicode($name) > $inputMax) {
-			$this->fail(_T('regist_nametoolong'), 400);
-		}
+	/**
+	 * Screen and clean an edit's text fields with the post form's own postTextCleaner, so an
+	 * edited post obeys every rule a new one does. A refusal is answered as any edit error is.
+	 *
+	 * @param Post                  $post          The post being edited; its board's limits apply.
+	 * @param array<string, string> $fields        Text fields by post column; others pass through.
+	 * @param bool                  $enforceLimits Whether the field length limits apply.
+	 * @return array<string, string> The fields, cleaned.
+	 */
+	private function prepareTextFields(Post $post, array $fields, bool $enforceLimits): array {
+		$cleaner = new postTextCleaner($this->boardOfPost($post));
 
-		if (strlenUnicode($email) > $inputMax) {
-			$this->fail(_T('regist_emailtoolong'), 400);
-		}
+		try {
+			// blocked text is refused for everyone, as on the post form
+			$cleaner->screen($fields);
 
-		if (strlenUnicode($subject) > $inputMax) {
-			$this->fail(_T('regist_topictoolong'), 400);
-		}
-
-		if (strlenUnicode($comment) > (int)$this->getConfig('COMM_MAX', 5000)) {
-			$this->fail(_T('regist_commenttoolong'), 400);
+			return $enforceLimits ? $cleaner->finalize($fields) : $cleaner->clean($fields);
+		} catch (BoardException $e) {
+			$this->fail($e->getMessage(), 400);
 		}
 	}
 
-	// ─── Helpers ──────────────────────────────────────────────────
+	/**
+	 * The fields a staff edit sent, as text; a field the form left out is not in the array.
+	 *
+	 * @return array<string, string> Sent fields by post column.
+	 */
+	private function readSentStaffFields(): array {
+		$request = $this->moduleContext->request;
+
+		// form field => post column
+		$fieldMap = ['postUserName' => 'name', 'postEmail' => 'email', 'subject' => 'sub', 'comment' => 'com', 'tag' => 'tag'];
+
+		$fields = [];
+
+		// only what the form sent
+		foreach ($fieldMap as $formField => $column) {
+			$value = $request->getParameter($formField, 'POST');
+
+			if ($value !== null) {
+				$fields[$column] = postTextCleaner::readText($value);
+			}
+		}
+
+		return $fields;
+	}
+
+	/**
+	 * Replace a post's quote-links with the ones its saved comment holds, as the post form
+	 * records them for a new post.
+	 *
+	 * @param Post   $post          The post being edited.
+	 * @param string $storedComment Its comment as saved by the edit.
+	 * @return void
+	 */
+	private function relinkQuotes(Post $post, string $storedComment): void {
+		$this->moduleContext->quoteLinkService->relinkQuotesInComment($this->boardOfPost($post), $post->getUid(), $storedComment);
+	}
+
+	/**
+	 * The board a post is on, falling back to the request's board.
+	 *
+	 * @param Post $post Any post.
+	 * @return board Its board.
+	 */
+	private function boardOfPost(Post $post): board {
+		return searchBoardArrayForBoard($post->getBoardUID()) ?? $this->moduleContext->board;
+	}
 
 	private function userEditingEnabled(): bool {
 		return (bool)$this->getModuleConfig('ALLOW_USER_EDIT', true);
@@ -944,7 +1006,7 @@ class moduleMain extends abstractModuleMain {
 	}
 
 	/** Edit rejected: JSON error for the window, a board exception for the plain form. */
-	private function fail(string $message, int $statusCode): void {
+	private function fail(string $message, int $statusCode): never {
 		if ($this->moduleContext->request->isAjax()) {
 			renderJsonErrorPage($message, $statusCode);
 			exit;
@@ -955,7 +1017,7 @@ class moduleMain extends abstractModuleMain {
 
 	/** Send the reader back to the post they just edited. */
 	private function redirectToPost(Post $post): void {
-		$board = searchBoardArrayForBoard($post->getBoardUID()) ?? $this->moduleContext->board;
+		$board = $this->boardOfPost($post);
 		$postNumber = $post->getNumber();
 
 		if (!$postNumber) {

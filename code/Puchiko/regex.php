@@ -53,6 +53,32 @@ function regexMatchOrNull(string $pattern, string $subject): ?bool {
 }
 
 /**
+ * Where a pattern first matches, telling a miss apart from the engine giving up.
+ *
+ * @param string $pattern Pattern with delimiters.
+ * @param string $subject Text to search.
+ * @return array{start: int, length: int}|false|null Byte span of the match, false on no match, null when the engine gave up.
+ */
+function regexFindOrNull(string $pattern, string $subject): array|false|null {
+	// a failed match returns false
+	$result = @preg_match($pattern, $subject, $match, PREG_OFFSET_CAPTURE);
+
+	// the engine gave up on this input
+	if ($result === false) {
+		error_log('regex gave no answer (' . preg_last_error_msg() . ') on pattern ' . $pattern);
+
+		return null;
+	}
+
+	// no match
+	if ($result === 0) {
+		return false;
+	}
+
+	return ['start' => $match[0][1], 'length' => strlen($match[0][0])];
+}
+
+/**
  * Whether a compiling pattern finishes on every sample without hitting an engine limit.
  *
  * @param string $pattern Pattern with delimiters.

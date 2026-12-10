@@ -5,12 +5,15 @@ namespace Kokonotsuba\Modules\antiSpam;
 require_once __DIR__ . '/antiSpamRepository.php';
 require_once __DIR__ . '/antiSpamService.php';
 require_once __DIR__ . '/antiSpamLib.php';
+require_once __DIR__ . '/spamHitRepository.php';
+require_once __DIR__ . '/spamHitView.php';
 
 use Kokonotsuba\error\BoardException;
 use Kokonotsuba\module_classes\abstractModuleAdmin;
 use Kokonotsuba\module_classes\traits\AuditableTrait;
 use Kokonotsuba\module_classes\traits\listeners\PostControlHooksTrait;
 use Kokonotsuba\post\Post;
+use Kokonotsuba\post\helper\postDateFormatter;
 use Kokonotsuba\userRole;
 
 use function Kokonotsuba\libraries\_T;
@@ -25,12 +28,15 @@ use function Puchiko\regex\wrapRegexBody;
 use function Puchiko\json\sendJsonResponse;
 use function Puchiko\request\redirect;
 use function Puchiko\strings\sanitizeStr;
+use function Kokonotsuba\Modules\antiSpam\getSpamHitRepository;
 
 class moduleAdmin extends abstractModuleAdmin {
 	use AuditableTrait;
 	use PostControlHooksTrait;
 
 	private antiSpamService $antiSpamService;
+
+	private spamHitRepository $hitRepository;
 	private string $moduleUrl;
 
 	public function getRequiredRole(): userRole {
@@ -60,8 +66,15 @@ class moduleAdmin extends abstractModuleAdmin {
 		// makes a tripped filter clickable in the action log
 		$this->registerActionReference('spamrule', fn(string $id): string => $this->getEntryUrl((int)$id));
 
+		// and the hit record it left
+		$this->registerActionReference('spamhit', fn(string $id): string => $this->getHitUrl((int)$id));
+
 		// set antispam service instance
 		$this->antiSpamService = getAntiSpamService();
+
+		// filter hit records
+		$this->hitRepository = getSpamHitRepository();
+
 		$this->moduleContext->moduleEngine->addRoleProtectedListener($this->getRequiredRole(), 'ModuleHeader', function (string &$moduleHeader): void {
 			$this->includeStylesheet('antiSpam.css', $moduleHeader);
 		});
@@ -382,6 +395,14 @@ class moduleAdmin extends abstractModuleAdmin {
 		elseif($viewPage === 'view') {
 			$this->drawView();
 		}
+		// filter hits, all or one rule's
+		elseif($viewPage === 'hits') {
+			$this->drawHits();
+		}
+		// one filter hit
+		elseif($viewPage === 'hit') {
+			$this->drawHit();
+		}
 
 		// handle index
 		else {
@@ -447,6 +468,9 @@ class moduleAdmin extends abstractModuleAdmin {
 		// add module url
 		$templateValues['{$MODULE_URL}'] = sanitizeStr($this->moduleUrl);
 		$templateValues['{$CSRF_TOKEN}'] = getCsrfHiddenInput();
+
+		// this rule's hits
+		$templateValues['{$RULE_HITS_URL}'] = sanitizeStr($this->getHitsUrl((int)$entry['id']));
 
 		// add the edit form-specific templates
 		$templateValues = array_merge(
@@ -544,6 +568,7 @@ class moduleAdmin extends abstractModuleAdmin {
 			'{$ROWS}' => $templateRows,
 			'{$MODULE_URL}' => sanitizeStr($this->moduleUrl),
 			'{$CSRF_TOKEN}' => getCsrfHiddenInput(),
+			'{$HITS_URL}' => sanitizeStr($this->getHitsUrl()),
 		];
 	}
 
@@ -578,6 +603,138 @@ class moduleAdmin extends abstractModuleAdmin {
 			'viewPage' => 'view',
 			'id' => $entryId
 		], false);
+	}
+
+	/**
+	 * List filter hits, newest first, optionally only one rule's.
+	 *
+	 * @return void
+	 */
+	private function drawHits(): void {
+		// same page size as the rule list
+		$hitsPerPage = (int)$this->getConfig('ACTIONLOG_MAX_PER_PAGE');
+
+		$page = max(1, (int)$this->moduleContext->request->getParameter('page', 'GET', 1));
+
+		// only one rule's hits when asked
+		$ruleId = $this->requestedRuleId();
+
+		$hits = $this->hitRepository->getHits($hitsPerPage, ($page - 1) * $hitsPerPage, $ruleId);
+
+		// the list
+		$listHtml = $this->moduleContext->adminPageRenderer->ParseBlock('SPAM_HIT_LIST', $this->hitListValues($hits, $ruleId));
+
+		// pager over the same filter
+		$pagerHtml = drawPager($hitsPerPage, $this->hitRepository->countHits($ruleId), $this->getHitsUrl($ruleId), $this->moduleContext->request);
+
+		$this->renderPage($listHtml, $pagerHtml);
+	}
+
+	/**
+	 * Show one filter hit.
+	 *
+	 * @return void
+	 * @throws BoardException When there is no such hit.
+	 */
+	private function drawHit(): void {
+		$id = (int)$this->moduleContext->request->getParameter('id', 'GET', 0);
+
+		$hit = $this->hitRepository->getHit($id);
+
+		// pruned, or never was
+		if (!$hit) {
+			throw new BoardException('Filter hit not found.', 404);
+		}
+
+		// a list of one, so it draws the same as on the list page
+		$hitHtml = $this->moduleContext->adminPageRenderer->ParseBlock('SPAM_HIT_LIST', $this->hitListValues([$hit], null));
+
+		$this->renderPage($hitHtml);
+	}
+
+	/**
+	 * The rule id the hit list is narrowed to, if any.
+	 *
+	 * @return int|null
+	 */
+	private function requestedRuleId(): ?int {
+		$ruleId = (int)$this->moduleContext->request->getParameter('rule', 'GET', 0);
+
+		return $ruleId > 0 ? $ruleId : null;
+	}
+
+	/**
+	 * Template values for the hit list.
+	 *
+	 * @param array<int, array<string, mixed>> $hits   Hit rows.
+	 * @param int|null                         $ruleId Rule the list is narrowed to, or null.
+	 * @return array<string, mixed>
+	 */
+	private function hitListValues(array $hits, ?int $ruleId): array {
+		// hit times drawn like post dates
+		$view = new spamHitView(new postDateFormatter($this->getConfig('TIME_ZONE', 0)));
+
+		$rows = [];
+
+		// each hit's values
+		foreach ($hits as $hit) {
+			$rows[] = $view->templateValues($hit, $this->getHitUrl((int)$hit['id']), $this->ruleUrlOf($hit));
+		}
+
+		return [
+			'{$MODULE_URL}' => sanitizeStr($this->moduleUrl),
+			'{$HITS}' => $rows,
+			'{$FILTER_NOTE}' => $this->hitFilterNote($ruleId),
+			'{$EMPTY_NOTE}' => $rows ? '' : '<p>No hits recorded.</p>',
+		];
+	}
+
+	/**
+	 * Note above a list narrowed to one rule, with a way back to all hits.
+	 *
+	 * @param int|null $ruleId Rule id or null.
+	 * @return string HTML.
+	 */
+	private function hitFilterNote(?int $ruleId): string {
+		// not narrowed
+		if ($ruleId === null) {
+			return '';
+		}
+
+		return '<p>Showing hits of <a href="' . sanitizeStr($this->getEntryUrl($ruleId)) . '">rule #' . $ruleId . '</a> only. [<a href="' . sanitizeStr($this->getHitsUrl()) . '">All hits</a>]</p>';
+	}
+
+	/**
+	 * Link to a hit's rule, or null once the rule is deleted.
+	 *
+	 * @param array<string, mixed> $hit Hit row.
+	 * @return string|null
+	 */
+	private function ruleUrlOf(array $hit): ?string {
+		return $hit['rule_id'] === null ? null : $this->getEntryUrl((int)$hit['rule_id']);
+	}
+
+	/**
+	 * URL of the hit list, optionally one rule's.
+	 *
+	 * @param int|null $ruleId Rule id or null.
+	 * @return string
+	 */
+	private function getHitsUrl(?int $ruleId = null): string {
+		// the rule filter only when narrowing
+		$params = $ruleId === null ? ['viewPage' => 'hits'] : ['viewPage' => 'hits', 'rule' => $ruleId];
+
+		return $this->getModulePageURL($params, false);
+	}
+
+	/**
+	 * URL of one hit.
+	 *
+	 * @param int $hitId Hit id.
+	 * @return string
+	 */
+	private function getHitUrl(int $hitId): string {
+		return $this->getModulePageURL(['viewPage' => 'hit', 'id' => $hitId], false);
 	}
 
 	private function generateAppliedFields(array $entry): string {

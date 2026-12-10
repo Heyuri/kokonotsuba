@@ -3,10 +3,28 @@ const kkcat = {
 	name: "KK Catalog Functions",
 	cat: null,
 
+	/** Fetched pages by URL, so going back over a search or page is instant */
+	cache: {},
+	cacheKeys: [],
+	cacheLimit: 30,
+
+	/** The request in flight, aborted when a newer one starts */
+	xhr: null,
+
+	/** Pending debounced search */
+	debounceTimer: null,
+	debounceMs: 200,
+
+	/** The page as served without a search, put back without a fetch when the box is cleared */
+	pristine: null,
+
+	/** The search the grid currently shows */
+	shownQuery: "",
+	shownCase: false,
+
 	/**
 	 * Initialize the catalog module.
-	 * Hooks into server-rendered controls (search, settings, sort)
-	 * that are already present in the HTML with the 'js-only' class.
+	 * Hooks into the server-rendered controls (search, settings, sort).
 	 */
 	startup: function () {
 		kkcat.cat = $id("catalog");
@@ -18,23 +36,12 @@ const kkcat = {
 		// Apply display settings immediately so classes match cookie state
 		kkcat.applyDisplaySettings();
 
-		// Restore search query from localStorage
-		var searchInput = $id("sett_ss");
-		if (searchInput) {
-			searchInput.value = localStorage.getItem("cat_search") || "";
-			searchInput.addEventListener("input", function () {
-				kkcat.search(this.value);
-			});
-		}
+		// the server already drew the search in the URL
+		kkcat._rememberServedPage();
 
-		// Hook the case-insensitive checkbox
-		var caseCheckbox = $id("sett_sscase");
-		if (caseCheckbox) {
-			caseCheckbox.addEventListener("change", function () {
-				localStorage.setItem("sett_sscase", this.checked);
-				kkcat.search();
-			});
-		}
+		kkcat._bindSearch();
+
+		kkcat._bindPager();
 
 		// Apply full-width and column settings live on change
 		var fwCheckbox = $id("sett_fw");
@@ -54,16 +61,14 @@ const kkcat = {
 			});
 		}
 
-		// Hook the sort dropdown for automatic re-sorting via JSON
+		// Re-sort through the fragment endpoint, keeping the search
 		var sortSelect = $id("catalogSortSelect");
 		if (sortSelect) {
 			sortSelect.addEventListener("change", function () {
-				kkcat.sortViaJson(this.value);
+				kkjs.set_cookie("cat_sort_by", this.value, 365 * 24 * 60 * 60 * 1000);
+				kkcat.loadPage(1);
 			});
 		}
-
-		// Run initial search filter (in case hash has a query)
-		kkcat.search();
 
 		return true;
 	},
@@ -80,12 +85,6 @@ const kkcat = {
 		var colsInput = $id("sett_cols");
 		if (colsInput) {
 			colsInput.value = localStorage.getItem("cat_cols") || "";
-		}
-
-		var caseCheckbox = $id("sett_sscase");
-		if (caseCheckbox) {
-			var saved = localStorage.getItem("sett_sscase");
-			caseCheckbox.checked = saved === null ? true : saved === "true";
 		}
 	},
 
@@ -126,128 +125,315 @@ const kkcat = {
 	},
 
 	/**
-	 * Filter catalog threads by search string.
-	 * Hides threads whose text content does not match the query.
-	 *
-	 * @param {string} str Search query (defaults to the search input value).
+	 * Note what the server drew, and keep the unsearched page for an instant restore.
 	 */
-	search: function (str) {
-		var searchInput = $id("sett_ss");
-		if (typeof str === "undefined" || str === null) {
-			str = searchInput ? searchInput.value : "";
-		}
-
+	_rememberServedPage: function () {
+		var input = $id("sett_ss");
 		var caseCheckbox = $id("sett_sscase");
-		var caseInsensitive = caseCheckbox ? caseCheckbox.checked : true;
-		if (caseInsensitive) str = str.toLowerCase();
 
-		var threads = $q("#catalog .thread");
-		for (var i = 0; i < threads.length; i++) {
-			var text = threads[i].innerText;
-			if (caseInsensitive) text = text.toLowerCase();
-			threads[i].style.display = text.includes(str) ? "" : "none";
-		}
+		kkcat.shownQuery = input ? input.value.trim() : "";
+		kkcat.shownCase = caseCheckbox ? !caseCheckbox.checked : false;
 
-		localStorage.setItem("cat_search", str);
+		// a page with a search in it has no unsearched copy to keep
+		if (kkcat.shownQuery !== "") return;
+
+		kkcat.pristine = {
+			cells: kkcat._row().innerHTML,
+			pager: kkcat._pager().innerHTML,
+			page: kkcat._currentPageParam(),
+			sort: kkcat._sort()
+		};
 	},
 
 	/**
-	 * Fetch re-sorted catalog entries from the JSON endpoint
-	 * and rebuild the catalog table body without a full page reload.
-	 *
-	 * @param {string} sortBy Sort key: 'bump' or 'time'.
+	 * Live search: filter the shown cells at once, then fetch matches from every page.
 	 */
-	sortViaJson: function (sortBy) {
-		var meta = document.querySelector('meta[name="catalogJsonUrl"]');
-		if (!meta) return;
+	_bindSearch: function () {
+		var input = $id("sett_ss");
+		var caseCheckbox = $id("sett_sscase");
 
-		var url = meta.getAttribute("content") + "&sort_by=" + encodeURIComponent(sortBy);
+		if (input) {
+			input.addEventListener("input", kkcat.onSearchInput);
+		}
+
+		if (caseCheckbox) {
+			caseCheckbox.addEventListener("change", kkcat.onSearchInput);
+		}
+
+		// Enter searches now instead of submitting the settings form around the box
+		if (input) {
+			input.addEventListener("keydown", function (event) {
+				if (event.key !== "Enter") return;
+
+				event.preventDefault();
+				clearTimeout(kkcat.debounceTimer);
+				kkcat.loadPage(kkcat._searchStartPage());
+			});
+		}
+	},
+
+	/**
+	 * Pager links and buttons load their page in place.
+	 */
+	_bindPager: function () {
+		var pager = kkcat._pager();
+		if (!pager) return;
+
+		pager.addEventListener("click", function (event) {
+			var link = event.target.closest("a[href]");
+			if (!link) return;
+
+			var page = new URL(link.href, location.href).searchParams.get("page");
+			if (!page) return;
+
+			event.preventDefault();
+			kkcat.loadPage(parseInt(page, 10) || 1, true);
+		});
+
+		pager.addEventListener("submit", function (event) {
+			var pageInput = event.target.querySelector("input[name=page]");
+			if (!pageInput) return;
+
+			event.preventDefault();
+			kkcat.loadPage(parseInt(pageInput.value, 10) || 1, true);
+		});
+	},
+
+	/**
+	 * Typing: hide non-matching cells right away, fetch the full result after a pause.
+	 */
+	onSearchInput: function () {
+		kkcat.filterShown();
+
+		clearTimeout(kkcat.debounceTimer);
+		kkcat.debounceTimer = setTimeout(function () {
+			kkcat.loadPage(kkcat._searchStartPage());
+		}, kkcat.debounceMs);
+	},
+
+	/**
+	 * A new search starts on page 1; clearing it returns to the page first served.
+	 *
+	 * @returns {number} One-based page.
+	 */
+	_searchStartPage: function () {
+		var p = kkcat.pristine;
+		var cleared = kkcat._searchState().q === "";
+
+		return cleared && p && p.sort === kkcat._sort() ? p.page : 1;
+	},
+
+	/**
+	 * Hide the shown cells that do not contain the typed text, until the server answers.
+	 */
+	filterShown: function () {
+		var search = kkcat._searchState();
+		var needle = search.cs ? search.q : search.q.toLowerCase();
+
+		// the grid already shows exactly this search
+		var settled = search.q === kkcat.shownQuery && search.cs === kkcat.shownCase;
+
+		var threads = $q("#catalog .thread");
+		for (var i = 0; i < threads.length; i++) {
+			var text = search.cs ? threads[i].innerText : threads[i].innerText.toLowerCase();
+			threads[i].style.display = settled || text.includes(needle) ? "" : "none";
+		}
+	},
+
+	/**
+	 * Show one page of the current search and sort, from cache or the fragment endpoint.
+	 *
+	 * @param {number} page One-based page.
+	 * @param {boolean} scroll Scroll back to the catalog top afterwards.
+	 */
+	loadPage: function (page, scroll) {
+		var search = kkcat._searchState();
+		var sort = kkcat._sort();
+
+		// back to the unsearched page as served
+		var p = kkcat.pristine;
+		if (p && search.q === "" && page === p.page && sort === p.sort) {
+			kkcat._show({ html: p.cells, pager: p.pager }, search, page, scroll);
+			return;
+		}
+
+		var url = kkcat._fragmentUrl(search, sort, page);
+		if (!url) return;
+
+		// already fetched
+		if (kkcat.cache[url]) {
+			kkcat._show(kkcat.cache[url], search, page, scroll);
+			return;
+		}
+
+		kkcat._fetch(url, function (data) {
+			kkcat._remember(url, data);
+			kkcat._show(data, search, page, scroll);
+		});
+	},
+
+	/**
+	 * GET a fragment, dropping any older request still running.
+	 *
+	 * @param {string} url Fragment URL.
+	 * @param {Function} done Called with the parsed response.
+	 */
+	_fetch: function (url, done) {
+		if (kkcat.xhr) kkcat.xhr.abort();
+
+		var table = $id("catalogTable");
+		if (table) table.classList.add("loading");
 
 		var xhr = new XMLHttpRequest();
+		kkcat.xhr = xhr;
 		xhr.open("GET", url, true);
 		xhr.onreadystatechange = function () {
-			if (xhr.readyState !== 4) return;
+			if (xhr.readyState !== 4 || kkcat.xhr !== xhr) return;
+
+			kkcat.xhr = null;
+			if (table) table.classList.remove("loading");
 			if (xhr.status !== 200) return;
 
 			try {
-				var entries = JSON.parse(xhr.responseText);
+				var data = JSON.parse(xhr.responseText);
 			} catch (e) {
 				return;
 			}
 
-			kkcat._rebuildTable(entries);
-
-			// Persist sort choice to cookie
-			kkjs.set_cookie("cat_sort_by", sortBy);
-
-			// Re-apply search filter after rebuild
-			kkcat.search();
+			done(data);
 		};
 		xhr.send();
 	},
 
 	/**
-	 * Rebuild the catalog table body from a JSON entries array.
+	 * Keep a fetched fragment, forgetting the oldest past the limit.
 	 *
-	 * @param {Array} entries Array of catalog entry objects from the JSON endpoint.
+	 * @param {string} url Fragment URL.
+	 * @param {Object} data Response.
 	 */
-	_rebuildTable: function (entries) {
-		var table = $id("catalogTable");
-		if (!table) return;
+	_remember: function (url, data) {
+		kkcat.cache[url] = data;
+		kkcat.cacheKeys.push(url);
 
-		var tbody = table.querySelector("tbody");
-		if (!tbody) return;
-
-		var tpl = $id("catalogThreadTpl");
-		if (!tpl) return;
-
-		// Grab the replies icon URL from the page before clearing
-		var existingIcon = table.querySelector(".icon");
-		var iconSrc = existingIcon ? existingIcon.src : "";
-
-		var tr = document.createElement("tr");
-
-		for (var i = 0; i < entries.length; i++) {
-			var e = entries[i];
-			var cell = tpl.content.firstElementChild.cloneNode(true);
-
-			// Set thread links (thumb link + title link)
-			var links = cell.querySelectorAll("a");
-			links[0].href = e.url;
-			links[1].href = e.url;
-
-			// Build thumbnail image (template has empty THUMB_HTML placeholder)
-			var img = document.createElement("img");
-			img.className = "thumb";
-			img.src = e.thumb;
-			if (e.tw) img.width = e.tw;
-			links[0].appendChild(img);
-
-			// Set subject, reply count, comment, and replies icon
-			cell.querySelector(".title").textContent = e.sub;
-			cell.querySelector(".replyCount").textContent = e.r;
-			cell.querySelector(".catComment").innerHTML = e.com;
-			var icon = cell.querySelector(".icon");
-			if (icon) icon.src = iconSrc;
-
-			tr.appendChild(cell);
+		if (kkcat.cacheKeys.length > kkcat.cacheLimit) {
+			delete kkcat.cache[kkcat.cacheKeys.shift()];
 		}
-
-		tbody.innerHTML = "";
-		tbody.appendChild(tr);
 	},
 
 	/**
-	 * Basic HTML attribute escaping.
+	 * Put a fragment in the grid and pager, and the search in the address bar.
 	 *
-	 * @param {string} str String to escape.
-	 * @returns {string} Escaped string.
+	 * @param {Object} data {html, pager}.
+	 * @param {Object} search {q, cs} it was fetched for.
+	 * @param {number} page One-based page.
+	 * @param {boolean} scroll Scroll back to the catalog top.
 	 */
-	_esc: function (str) {
-		if (!str) return "";
-		var div = document.createElement("div");
-		div.appendChild(document.createTextNode(str));
-		return div.innerHTML;
+	_show: function (data, search, page, scroll) {
+		var row = kkcat._row();
+		var pager = kkcat._pager();
+		if (!row || !pager) return;
+
+		row.innerHTML = data.html;
+		pager.innerHTML = data.pager;
+
+		kkcat.shownQuery = search.q;
+		kkcat.shownCase = search.cs;
+
+		// the box may have moved on while this was loading
+		kkcat.filterShown();
+
+		kkcat._updateAddress(search, page);
+
+		if (scroll) kkcat.cat.scrollIntoView();
+	},
+
+	/**
+	 * Mirror the search and page in the URL, so reload and back show the same.
+	 *
+	 * @param {Object} search {q, cs}.
+	 * @param {number} page One-based page.
+	 */
+	_updateAddress: function (search, page) {
+		var url = new URL(location.href);
+		var params = url.searchParams;
+
+		kkcat._setParam(params, "q", search.q);
+		kkcat._setParam(params, "cs", search.q !== "" && search.cs ? "1" : "");
+		kkcat._setParam(params, "page", page > 1 ? String(page) : "");
+
+		history.replaceState(history.state, "", url.toString());
+	},
+
+	/**
+	 * Set a query parameter, or drop it when empty.
+	 *
+	 * @param {URLSearchParams} params Parameters to change.
+	 * @param {string} key Name.
+	 * @param {string} value Value, "" to remove.
+	 */
+	_setParam: function (params, key, value) {
+		if (value === "") {
+			params.delete(key);
+			return;
+		}
+
+		params.set(key, value);
+	},
+
+	/**
+	 * The fragment endpoint URL for a search, sort and page.
+	 *
+	 * @returns {string|null} URL, or null when the page has no endpoint.
+	 */
+	_fragmentUrl: function (search, sort, page) {
+		var meta = document.querySelector('meta[name="catalogFragmentUrl"]');
+		if (!meta) return null;
+
+		var url = new URL(meta.getAttribute("content"), location.href);
+		var params = url.searchParams;
+
+		params.set("sort_by", sort);
+		params.set("page", String(page));
+		kkcat._setParam(params, "q", search.q);
+		kkcat._setParam(params, "cs", search.q !== "" && search.cs ? "1" : "");
+
+		return url.toString();
+	},
+
+	/**
+	 * The typed search, and whether case matters (the box is "Case insensitive").
+	 *
+	 * @returns {{q: string, cs: boolean}}
+	 */
+	_searchState: function () {
+		var input = $id("sett_ss");
+		var caseCheckbox = $id("sett_sscase");
+
+		return {
+			q: input ? input.value.trim().slice(0, 100) : "",
+			cs: caseCheckbox ? !caseCheckbox.checked : false
+		};
+	},
+
+	/** @returns {string} The chosen sort, 'bump' or 'time'. */
+	_sort: function () {
+		var sortSelect = $id("catalogSortSelect");
+		return sortSelect ? sortSelect.value : "bump";
+	},
+
+	/** @returns {number} The page in the address bar. */
+	_currentPageParam: function () {
+		return parseInt(new URL(location.href).searchParams.get("page"), 10) || 1;
+	},
+
+	/** @returns {HTMLElement|null} The row holding the thread cells. */
+	_row: function () {
+		return document.querySelector("#catalogTable tbody tr");
+	},
+
+	/** @returns {HTMLElement|null} The pager box. */
+	_pager: function () {
+		return $id("catalogPager");
 	},
 
 	/**

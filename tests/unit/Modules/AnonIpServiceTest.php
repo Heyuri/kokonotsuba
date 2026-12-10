@@ -32,6 +32,7 @@ final class AnonIpServiceTest extends TestCase {
 		return [
 			'POST_TABLE' => 'posts',
 			'ACTIONLOG_TABLE' => 'actionlog',
+			'SPAM_HIT_TABLE' => 'spam_hits',
 			'SOUDANE_TABLE' => 'soudane_votes',
 			'REPORT_TABLE' => 'reports',
 			'PRIVATE_MESSAGE_TABLE' => 'private_messages',
@@ -170,7 +171,7 @@ final class AnonIpServiceTest extends TestCase {
 		$this->assertSame($keys, array_values(array_unique($keys)));
 		$this->assertSame(
 			[
-				'posts', 'postTokens', 'actionLog', 'soudane', 'reports', 'privateMessages',
+				'posts', 'postTokens', 'actionLog', 'spamHits', 'soudane', 'reports', 'privateMessages',
 				'banAppeals', 'bannerAds', 'loginAttempts', 'bans', 'hostNotes', 'displayIp',
 			],
 			$keys

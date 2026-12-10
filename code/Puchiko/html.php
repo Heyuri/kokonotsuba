@@ -6,6 +6,8 @@ use DOMDocument;
 use DOMNode;
 use DOMXPath;
 
+use function Puchiko\strings\sanitizeStr;
+
 function drawAlert($message) {
 	$escapedMessage = addslashes($message);
 	$escapedMessage = str_replace(array("\r", "\n"), '', $escapedMessage);	
@@ -319,4 +321,52 @@ function replaceInTextNodes(string $html, callable $replace): string {
 	}
 
 	return implode('', $pieces);
+}
+
+/** Private-use characters that stand in for the <mark> tags while the text is escaped. */
+const HIGHLIGHT_OPEN = "\u{E000}";
+
+const HIGHLIGHT_CLOSE = "\u{E001}";
+
+/**
+ * Escape a text and wrap one byte span of it in a <mark> element.
+ *
+ * The text is escaped in one piece, so spaces either side of the span survive sanitizeStr's
+ * trim. The span is clamped to the text; an empty span gives the plain escaped text.
+ *
+ * @param string $text   Plain text.
+ * @param int    $start  Byte offset of the span.
+ * @param int    $length Byte length of the span.
+ * @param string $class  Class for the <mark> element.
+ * @return string HTML.
+ */
+function highlightSpan(string $text, int $start, int $length, string $class): string {
+	// keep the span inside the text
+	$start = max(0, min($start, strlen($text)));
+
+	$length = max(0, min($length, strlen($text) - $start));
+
+	// nothing to mark
+	if ($length === 0) {
+		return sanitizeStr($text);
+	}
+
+	// the three pieces, any stand-in characters of their own dropped
+	$pieces = array_map(stripHighlightMarkers(...), [substr($text, 0, $start), substr($text, $start, $length), substr($text, $start + $length)]);
+
+	// escape once with the stand-ins in place
+	$html = sanitizeStr($pieces[0] . HIGHLIGHT_OPEN . $pieces[1] . HIGHLIGHT_CLOSE . $pieces[2]);
+
+	// stand-ins become the tags
+	return strtr($html, [HIGHLIGHT_OPEN => '<mark class="' . sanitizeStr($class) . '">', HIGHLIGHT_CLOSE => '</mark>']);
+}
+
+/**
+ * Remove the highlight stand-in characters from a text.
+ *
+ * @param string $text Text.
+ * @return string
+ */
+function stripHighlightMarkers(string $text): string {
+	return str_replace([HIGHLIGHT_OPEN, HIGHLIGHT_CLOSE], '', $text);
 }

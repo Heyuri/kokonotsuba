@@ -123,7 +123,7 @@ $language['admin_stop_btn']				= 'Stop';
 $language['admin_totalsize']			= '[Total size of images: <b>%1$s</b> KB ]';
 $language['search_disabled']			= 'Search is disabled!';
 $language['search_top']					= 'Search';
-$language['search_notice']				= '<li>Enter keywords into the desired fields, then press the <q>Search</q> button.</li><li>The <i>General</i> field will search all available text fields.</li><li>Separate multiple keywords with spaces. <i>Match mode</i> chooses whether posts must contain <q>all</q> (AND) or <q>any</q> (OR) of them.</li><li>Prefix a keyword with <q>-</q> to exclude posts that contain it (e.g. <q>cat -dog</q>).</li><li>You can choose to match whole words, and also choose which boards to return posts from.</li><li>The <i>From</i> and <i>To</i> dates limit results to posts made in that range (both days included). A date range works on its own, without any keywords.</li><li>Note: words shorter than 3 letters and very common words may be ignored, and only letters and numbers are searched - punctuation and other symbols are skipped.</li>';
+$language['search_notice']				= '<li>Enter keywords into the desired fields, then press the <q>Search</q> button.</li><li>The <i>General</i> field will search all available text fields.</li><li>Separate multiple keywords with spaces. <i>Match mode</i> chooses whether posts must contain <q>all</q> (AND) or <q>any</q> (OR) of them.</li><li>Prefix a keyword with <q>-</q> to exclude posts that contain it (e.g. <q>cat -dog</q>).</li><li>You can choose to match whole words, and also choose which boards to return posts from.</li><li>The <i>From</i> and <i>To</i> dates limit results to posts made in that range (both days included). A date range works on its own, without any keywords.</li><li>Note: keywords shorter than 3 characters and very common words are ignored.</li>';
 $language['search_keyword']				= 'Keyword';
 $language['search_target']				= 'Target';
 $language['search_target_comment']		= 'Comment';
@@ -949,6 +949,7 @@ $language['config_desc_modules.antiFlood.ALLOWED_COMMENT_REPETITIONS'] = 'How ma
 
 // module/antiSpam/config.php
 $language['config_desc_modules.antiSpam.FILTER_BAN_TIME'] = 'Ban duration when a spam filter triggers, in hours.';
+$language['config_desc_modules.antiSpam.HIT_RETENTION_DAYS'] = 'How long a record of a post the spam filter refused is kept for review, in days. 0 keeps them all.';
 
 // module/blotter/config.php
 $language['config_desc_modules.blotter.BLOTTER_PREVIEW_AMOUNT'] = 'Number of blotter entries previewed on the index and thread view.';
@@ -1283,6 +1284,7 @@ $language['config_label_modules.antiFlood.ALLOWED_COMMENT_REPETITIONS'] = 'Allow
 
 // module/antiSpam/config.php
 $language['config_label_modules.antiSpam.FILTER_BAN_TIME'] = 'Filter ban time (h)';
+$language['config_label_modules.antiSpam.HIT_RETENTION_DAYS'] = 'Keep filter hits (days)';
 $language['config_label_modules.antiSpam.PostMenu.filterPost'] = 'Post menu: Filter post';
 
 // module/bbCode/config.php
