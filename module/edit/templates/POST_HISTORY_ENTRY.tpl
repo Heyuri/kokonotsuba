@@ -6,5 +6,5 @@
 					<span class="postRevisionWhen">{$REVISION_TIME}</span>
 					<i class="postRevisionWho">{$REVISION_BY}</i>
 				</div>
-				{$REVISION_POST}
+				<div class="modPagePostContainer">{$REVISION_POST}</div>
 			</div>
