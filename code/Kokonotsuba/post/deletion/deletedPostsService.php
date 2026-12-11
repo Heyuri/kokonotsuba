@@ -287,7 +287,7 @@ class deletedPostsService {
 			// if we're doing attachment-only pruning then only purge the attachment
 			// leave the post intact
 			if($attachmentsOnly) {
-				$this->purgeAttachmentOnly($id);
+				$this->purgeAttachmentOnly($id, false);
 			}
 			// otherwise just purge the whole post
 			else {
@@ -400,13 +400,14 @@ class deletedPostsService {
 	/**
 	 * Permanently purge only the attachment from a file-only deletion entry.
 	 *
-	 * @param int $deletedPostId Deletion record ID (file-only entry).
+	 * @param int  $deletedPostId Deletion record ID (file-only entry).
+	 * @param bool $logAction     Whether to log the purge; pruning is not a staff action.
 	 * @return void
 	 * @throws BoardException If the attachment data is missing.
 	 */
-	public function purgeAttachmentOnly(int $deletedPostId): void {
+	public function purgeAttachmentOnly(int $deletedPostId, bool $logAction = true): void {
 		// run transaction
-		$this->inTransaction(function() use($deletedPostId) {
+		$this->inTransaction(function() use($deletedPostId, $logAction) {
 			// get deletion row
 			$row = $this->deletedPostsRepository->getDeletedPostRowById($deletedPostId);
 
@@ -455,6 +456,11 @@ class deletedPostsService {
 
 			// purge attachment
 			$this->fileService->purgeAttachmentsFromPurgatory([$attachmentToPurge]);
+
+			// pruning purges without a staff member behind it
+			if(!$logAction) {
+				return;
+			}
 
 			// generate the logging string for the file purge
 			$purgeActionString = $this->generateFilePurgeLoggingString($row->getNumber());
