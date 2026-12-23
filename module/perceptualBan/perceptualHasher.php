@@ -217,7 +217,7 @@ class perceptualHasher {
 			return null;
 		}
 
-		// refuse what would not fit memory_limit, or a JPEG built to make the decoder loop
+		// refuse what is over the pixel budget, or a JPEG built to make the decoder loop
 		if (!decodeBudget::imageFits($filePath) || !decodeBudget::jpegScansFit($filePath)) {
 			return null;
 		}

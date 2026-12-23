@@ -16,8 +16,10 @@ final class decodeBudget {
 	/** Share of memory_limit one decoded frame may use; the rest is the request itself. */
 	private const MEMORY_SHARE = 0.5;
 
-	/** Ceiling when memory_limit is unlimited. */
-	private const UNLIMITED_PIXELS = 100000000;
+	/**
+	 * Largest width x height any decoder is handed
+	 */
+	public const MAX_PIXELS = 50000000;
 
 	/** Progressive JPEGs use around ten scans; each extra one is a full pass over the image. */
 	public const MAX_JPEG_SCANS = 32;
@@ -26,23 +28,57 @@ final class decodeBudget {
 	private const READ_CHUNK = 65536;
 
 	/**
-	 * Largest width x height a decoder may be handed under this request's memory_limit.
+	 * Largest width x height a decoder may be handed under MAX_PIXELS
 	 *
 	 * @return int
 	 */
 	public static function maxPixels(): int {
+		// system libgd allocates outside PHP's heap, so memory_limit says nothing about it
+		if (!self::gdCountsAgainstMemoryLimit()) {
+			return self::MAX_PIXELS;
+		}
+
 		// the configured limit in bytes, 0 when unlimited or unreadable
 		$limitBytes = systemRequirements::parseByteSize((string)ini_get('memory_limit'));
 
+		return self::pixelsForMemory($limitBytes);
+	}
+
+	/**
+	 * Pixel cap for a memory_limit in bytes: half the limit at a few bytes a pixel, never
+	 * above MAX_PIXELS. A limit of 0 or less means unlimited.
+	 *
+	 * @param int $limitBytes memory_limit in bytes.
+	 * @return int
+	 */
+	public static function pixelsForMemory(int $limitBytes): int {
 		// nothing to derive from
 		if ($limitBytes <= 0) {
-			return self::UNLIMITED_PIXELS;
+			return self::MAX_PIXELS;
 		}
 
 		// half the limit, a few bytes a pixel
 		$pixels = (int)(($limitBytes * self::MEMORY_SHARE) / self::BYTES_PER_PIXEL);
 
-		return min($pixels, self::UNLIMITED_PIXELS);
+		return min($pixels, self::MAX_PIXELS);
+	}
+
+	/**
+	 * Whether decoded frames count against memory_limit. Only PHP's bundled libgd allocates
+	 * through the engine; a system libgd uses malloc and is bounded by MAX_PIXELS alone.
+	 *
+	 * @return bool
+	 */
+	public static function gdCountsAgainstMemoryLimit(): bool {
+		// no GD, nothing of its allocations to account for
+		if (!function_exists('gd_info')) {
+			return false;
+		}
+
+		// the bundled build reports itself as such
+		$version = (string)(gd_info()['GD Version'] ?? '');
+
+		return stripos($version, 'bundled') !== false;
 	}
 
 	/**
