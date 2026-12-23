@@ -19,7 +19,7 @@ final class decodeBudget {
 	/**
 	 * Largest width x height any decoder is handed
 	 */
-	public const MAX_PIXELS = 50000000;
+	public const MAX_PIXELS = 100000000;
 
 	/** Progressive JPEGs use around ten scans; each extra one is a full pass over the image. */
 	public const MAX_JPEG_SCANS = 32;
