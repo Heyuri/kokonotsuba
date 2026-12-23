@@ -43,7 +43,7 @@ final class uploadPrecheck {
 
 	/**
 	 * Refuse an image a decoder could not open within the request's memory and time: too many
-	 * pixels for memory_limit, or a JPEG with more scans than any real encoder writes.
+	 * pixels for the decode budget, or a JPEG with more scans than any real encoder writes.
 	 *
 	 * @param string $file File path.
 	 * @return void

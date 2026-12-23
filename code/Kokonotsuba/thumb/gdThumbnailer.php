@@ -61,7 +61,7 @@ final class gdThumbnailer implements thumbnailerInterface {
 			return false;
 		}
 
-		// GD holds the whole frame, so the source has to fit memory_limit; larger goes to ffmpeg
+		// GD holds the whole frame, so the source has to fit the pixel budget; larger goes to ffmpeg
 		return decodeBudget::imageFits($sourceFile) && decodeBudget::jpegScansFit($sourceFile);
 	}
 

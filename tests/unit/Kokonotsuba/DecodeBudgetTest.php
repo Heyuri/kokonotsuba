@@ -72,12 +72,21 @@ final class DecodeBudgetTest extends TestCase {
 		$this->assertFalse(decodeBudget::jpegScansFit($this->jpegWithExtraScans(400)));
 	}
 
-	public function testPixelCapFollowsMemoryLimit(): void {
-		$previous = ini_get('memory_limit');
-		ini_set('memory_limit', '128M');
-
+	public function testPixelCapForMemoryLimit(): void {
 		// half of 128M at five bytes a pixel
-		$this->assertSame((int)(128 * 1024 * 1024 * 0.5 / 5), decodeBudget::maxPixels());
+		$this->assertSame((int)(128 * 1024 * 1024 * 0.5 / 5), decodeBudget::pixelsForMemory(128 * 1024 * 1024));
+
+		// unlimited and very large limits stop at the fixed cap
+		$this->assertSame(decodeBudget::MAX_PIXELS, decodeBudget::pixelsForMemory(0));
+		$this->assertSame(decodeBudget::MAX_PIXELS, decodeBudget::pixelsForMemory(4 * 1024 * 1024 * 1024));
+	}
+
+	public function testPixelCapNeverExceedsFixedMaximum(): void {
+		$previous = ini_get('memory_limit');
+		ini_set('memory_limit', '-1');
+
+		// unlimited memory still stops at MAX_PIXELS
+		$this->assertSame(decodeBudget::MAX_PIXELS, decodeBudget::maxPixels());
 		$this->assertFalse(decodeBudget::pixelsFit(10000, 10000));
 		$this->assertTrue(decodeBudget::pixelsFit(3000, 3000));
 
