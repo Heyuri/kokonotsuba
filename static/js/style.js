@@ -73,10 +73,10 @@ function kkApplyStyle(title) {
 }
 
 /** Whether user CSS is safe to inject: a sibling subdomain can plant it through the hub,
- * so anything that can load remote resources or read input values is refused. */
+ * so selectors that read input values are refused. Fetches (@import, url()) are allowed. */
 function kkUserCssSafe(css) {
-	// @import and url() fetch remote resources, [value selectors leak typed input
-	return !/@import|url\(|\[value/i.test(css);
+	// [value selectors leak typed input
+	return !/\[value/i.test(css);
 }
 
 /** The stored user CSS, or '' when it fails kkUserCssSafe. */
